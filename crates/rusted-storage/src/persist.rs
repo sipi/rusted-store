@@ -487,9 +487,9 @@ fn read_checkpoint(
     check_sorted(&graphs)?;
     check_sorted(&triples)?;
     check_sorted(&quads)?;
-    state.apply_triples(triples, Vec::new());
-    state.apply_quads(quads, Vec::new());
-    state.apply_graphs(graphs, Vec::new());
+    state.apply_triples(triples, Vec::new())?;
+    state.apply_quads(quads, Vec::new())?;
+    state.apply_graphs(graphs, Vec::new())?;
     Ok(sequence)
 }
 
@@ -542,7 +542,7 @@ fn replay_wal(
         }
         for change in changes {
             check_change(&change)?;
-            change.apply(state);
+            change.apply(state)?;
         }
         position += 8 + length;
     }
@@ -628,7 +628,8 @@ impl CommitHook for Persistence {
     fn on_commit(
         &mut self,
         dictionary: &Dictionary,
-        state: &State,
+        _writer: &mut DictWriter,
+        state: &mut State,
         changes: Option<&[Change]>,
     ) -> Result<(), StorageError> {
         match changes {

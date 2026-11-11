@@ -54,6 +54,15 @@ pub struct Tuning {
     pub pending_limit: usize,
     /// Taille des tampons de lecture et d'écriture des fusions, en octets.
     pub io_buffer: usize,
+    /// Nombre de quads modifiés au-delà duquel une transaction n'est plus journalisée :
+    /// elle est alors validée par le manifeste seul.
+    pub log_limit: usize,
+    /// Octets de texte créés au-delà desquels une transaction n'est plus journalisée.
+    pub log_text_bytes: usize,
+    /// Capacité du niveau 0 d'un index, en entrées.
+    pub level_base: usize,
+    /// Rapport de capacité entre deux niveaux successifs, en bits (4 : un facteur 16).
+    pub level_fanout_bits: u32,
 }
 
 impl Tuning {
@@ -70,7 +79,26 @@ impl Tuning {
         // copies permutées et triées.
         let pending_limit = ((write - reserve) / 256).clamp(4096, 1 << 22) as usize;
         let io_buffer = (write / 64).clamp(32 * 1024, 512 * 1024) as usize;
-        Self { cache_bytes: (budget - write) as usize, memory_levels, pending_limit, io_buffer }
+        Self {
+            cache_bytes: (budget - write) as usize,
+            memory_levels,
+            pending_limit,
+            io_buffer,
+            log_limit: pending_limit.min(1 << 20),
+            log_text_bytes: (write / 4).min(16 * MIB) as usize,
+            level_base: crate::lsm::BASE_CAPACITY,
+            level_fanout_bits: crate::lsm::FANOUT_BITS,
+        }
+    }
+
+    /// Nombre d'entrées que le niveau `level` d'un index peut contenir.
+    pub fn level_capacity(&self, level: usize) -> usize {
+        let shift = self.level_fanout_bits * level as u32;
+        if shift >= usize::BITS || self.level_base.leading_zeros() < shift {
+            usize::MAX
+        } else {
+            self.level_base << shift
+        }
     }
 }
 
@@ -226,6 +254,14 @@ mod tests {
         assert_eq!((t.cache_bytes, t.memory_levels, t.io_buffer), (4096 * MIB - 256 * MIB, 2, 512 * 1024));
         // En deçà du minimum, le minimum s'applique.
         assert_eq!(Tuning::from_budget(1), Tuning::from_budget(MIN_MEMORY));
+        // Limites de journalisation : celles du mode mémoire au plus.
+        let t = Tuning::from_budget(16 << 20);
+        assert_eq!((t.log_limit, t.log_text_bytes), (8192, MIB));
+        let t = Tuning::from_budget(8 << 30);
+        assert_eq!((t.pending_limit, t.log_limit, t.log_text_bytes), (966_656, 966_656, 16 * MIB));
+        // Capacités des niveaux : celles du mode mémoire.
+        assert_eq!((t.level_capacity(0), t.level_capacity(1), t.level_capacity(3)), (4096, 65_536, 16_777_216));
+        assert_eq!(t.level_capacity(40), usize::MAX);
     }
 
     #[test]

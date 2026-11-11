@@ -8,6 +8,7 @@
 //!   dictionnaire inutilisés.
 
 use crate::dict::{DictWriter, Dictionary, Interner};
+use crate::disk::context::DiskContext;
 use crate::id::{self, Id};
 use crate::lsm::Key;
 use crate::state::{GraphSelector, QuadIds, State};
@@ -61,8 +62,9 @@ pub enum Change {
 }
 
 impl Change {
-    /// Applique la modification à un état.
-    pub fn apply(self, state: &mut State) {
+    /// Applique la modification à un état. Un état en mémoire n'échoue jamais ; en
+    /// mode disque, après une erreur d'écriture, l'état ne doit plus être publié.
+    pub fn apply(self, state: &mut State) -> Result<(), StorageError> {
         match self {
             Change::Triples { adds, dels } => state.apply_triples(adds, dels),
             Change::Quads { adds, dels } => state.apply_quads(adds, dels),
@@ -71,18 +73,22 @@ impl Change {
                 dels.into_iter().map(|g| [g]).collect(),
             ),
             Change::ClearDefault => {
-                state.spo = Default::default();
-                state.pos = Default::default();
-                state.osp = Default::default();
+                state.clear_default();
+                Ok(())
             }
             Change::ClearNamed => {
-                state.gspo = Default::default();
-                state.gpos = Default::default();
-                state.gosp = Default::default();
-                state.spog = Default::default();
-                state.posg = Default::default();
-                state.ospg = Default::default();
+                state.clear_named();
+                Ok(())
             }
+        }
+    }
+
+    /// Famille d'index que la modification touche (mode disque : repères de rejeu).
+    pub fn family(&self) -> Family {
+        match self {
+            Change::Triples { .. } | Change::ClearDefault => Family::Default,
+            Change::Quads { .. } | Change::ClearNamed => Family::Named,
+            Change::Graphs { .. } => Family::Graphs,
         }
     }
 
@@ -96,15 +102,33 @@ impl Change {
     }
 }
 
+/// Familles d'index qui évoluent ensemble (mode disque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Graphe par défaut : SPO, POS, OSP.
+    Default,
+    /// Graphes nommés : les six permutations.
+    Named,
+    /// Ensemble des graphes nommés.
+    Graphs,
+    /// Index texte → identifiant du dictionnaire.
+    Dictionary,
+}
+
 /// Destinataire des transactions validées (journal, point de reprise).
 pub trait CommitHook: Send {
     /// Appelé à la validation, avant la publication du nouvel état. `changes` vaut
     /// `None` lorsque la transaction était trop volumineuse pour être journalisée :
     /// l'état complet doit alors être sauvegardé.
+    ///
+    /// En mode disque, le destinataire peut modifier la forme de l'état (écrire ses
+    /// niveaux volatils dans des fichiers) et consulter l'écrivain du dictionnaire ;
+    /// le contenu de l'état ne change pas.
     fn on_commit(
         &mut self,
         dictionary: &Dictionary,
-        state: &State,
+        writer: &mut DictWriter,
+        state: &mut State,
         changes: Option<&[Change]>,
     ) -> Result<(), StorageError>;
 
@@ -117,11 +141,23 @@ pub(crate) struct WriterState {
     hook: Option<Box<dyn CommitHook>>,
 }
 
-/// Magasin de quads en mémoire.
+/// Limites d'une transaction, selon le mode de stockage.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Nombre de quads en attente au-delà duquel ils sont appliqués à l'état de travail.
+    pending: usize,
+    /// Nombre de quads modifiés au-delà duquel la transaction n'est plus journalisée.
+    logged: usize,
+}
+
+/// Magasin de quads : état courant, dictionnaire, écrivain unique.
 pub struct Storage {
     dictionary: Arc<Dictionary>,
     current: RwLock<Arc<State>>,
     writer: Mutex<WriterState>,
+    /// Contexte du mode disque ; `None` pour un magasin en mémoire.
+    disk: Option<Arc<DiskContext>>,
+    limits: Limits,
 }
 
 /// Vue immuable et cohérente du magasin.
@@ -160,6 +196,41 @@ impl Storage {
             dictionary: Arc::new(dictionary),
             current: RwLock::new(Arc::new(state)),
             writer: Mutex::new(WriterState { dict_writer, hook: None }),
+            disk: None,
+            limits: Limits { pending: usize::MAX, logged: MAX_LOGGED_CHANGES },
+        }
+    }
+
+    /// Assemble un magasin en mode disque : les transactions appliquent leurs quads en
+    /// attente par lots, pour que leur mémoire reste dans le budget de `context`.
+    pub fn from_disk_parts(
+        dictionary: Dictionary,
+        dict_writer: DictWriter,
+        state: State,
+        context: Arc<DiskContext>,
+    ) -> Self {
+        let tuning = context.tuning();
+        let limits = Limits { pending: tuning.pending_limit.max(1), logged: tuning.log_limit.min(MAX_LOGGED_CHANGES) };
+        Self {
+            dictionary: Arc::new(dictionary),
+            current: RwLock::new(Arc::new(state)),
+            writer: Mutex::new(WriterState { dict_writer, hook: None }),
+            disk: Some(context),
+            limits,
+        }
+    }
+
+    /// Contexte du mode disque, si le magasin travaille sur disque.
+    pub fn disk_context(&self) -> Option<&Arc<DiskContext>> {
+        self.disk.as_ref()
+    }
+
+    /// Erreur si une lecture sur disque a échoué depuis l'ouverture : les résultats
+    /// produits depuis peuvent être incomplets (toujours `Ok` en mode mémoire).
+    pub fn health(&self) -> Result<(), StorageError> {
+        match &self.disk {
+            Some(context) => context.health(),
+            None => Ok(()),
         }
     }
 
@@ -181,6 +252,15 @@ impl Storage {
     /// Écrit un point de contrôle de l'état courant. Renvoie `false` si le magasin
     /// n'est pas persistant. Attend la fin de la transaction en cours.
     pub fn checkpoint(&self) -> Result<bool, StorageError> {
+        if self.disk.is_some() {
+            // Mode disque : une transaction sans modification, validée par le manifeste,
+            // écrit dans les fichiers tout ce que seul le journal protégeait.
+            let mut transaction = self.transaction();
+            transaction.changes = None;
+            transaction.dirty = true;
+            transaction.commit()?;
+            return Ok(true);
+        }
         let mut writer = self.lock_writer();
         let writer = &mut *writer;
         self.dictionary.publish(&mut writer.dict_writer);
@@ -215,6 +295,8 @@ impl Storage {
             changes: record.then(Vec::new),
             changes_weight: 0,
             dirty: false,
+            failure: None,
+            limits: self.limits,
         }
     }
 }
@@ -236,6 +318,10 @@ pub struct Transaction<'a> {
     changes: Option<Vec<Change>>,
     changes_weight: usize,
     dirty: bool,
+    /// Première erreur d'écriture (mode disque) : les opérations suivantes sont
+    /// ignorées et la validation rend l'erreur.
+    failure: Option<StorageError>,
+    limits: Limits,
 }
 
 impl<'a> Transaction<'a> {
@@ -264,6 +350,9 @@ impl<'a> Transaction<'a> {
             self.triples.push([s, p, o]);
         } else {
             self.quads.push([g, s, p, o]);
+        }
+        if self.triples.len() + self.quads.len() >= self.limits.pending {
+            self.flush();
         }
     }
 
@@ -297,6 +386,19 @@ impl<'a> Transaction<'a> {
     }
 
     fn push_batch(&mut self, triples: Vec<Key<3>>, quads: Vec<Key<4>>) {
+        if triples.len() + quads.len() > self.limits.pending {
+            // Mode disque : un lot plus grand que le seuil est appliqué par tranches.
+            self.flush();
+            for chunk in triples.chunks(self.limits.pending) {
+                self.triples = chunk.to_vec();
+                self.flush();
+            }
+            for chunk in quads.chunks(self.limits.pending) {
+                self.quads = chunk.to_vec();
+                self.flush();
+            }
+            return;
+        }
         if self.triples.is_empty() {
             self.triples = triples;
         } else {
@@ -306,6 +408,9 @@ impl<'a> Transaction<'a> {
             self.quads = quads;
         } else {
             self.quads.extend(quads);
+        }
+        if self.triples.len() + self.quads.len() >= self.limits.pending {
+            self.flush();
         }
     }
 
@@ -318,7 +423,7 @@ impl<'a> Transaction<'a> {
         self.dirty = true;
         if let Some(changes) = &mut self.changes {
             self.changes_weight += change.weight();
-            if self.changes_weight > MAX_LOGGED_CHANGES {
+            if self.changes_weight > self.limits.logged {
                 self.changes = None;
             } else {
                 changes.push(change);
@@ -327,16 +432,32 @@ impl<'a> Transaction<'a> {
     }
 
     fn apply(&mut self, change: Change) {
+        if self.failure.is_some() {
+            return;
+        }
         if self.changes.is_some() {
             self.record(change.clone());
         } else {
             self.dirty = true;
         }
-        change.apply(&mut self.state);
+        if let Err(error) = change.apply(&mut self.state) {
+            self.failure = Some(error);
+        }
+    }
+
+    /// Erreur d'écriture rencontrée par la transaction, s'il y en a une : sa validation
+    /// échouera.
+    pub fn failure(&self) -> Option<&StorageError> {
+        self.failure.as_ref()
     }
 
     /// Applique les opérations en attente à l'état de travail.
     pub fn flush(&mut self) {
+        if self.failure.is_some() {
+            self.triples.clear();
+            self.quads.clear();
+            return;
+        }
         if !self.triples.is_empty() {
             let mut keys = std::mem::take(&mut self.triples);
             sort_dedup(&mut keys);
@@ -412,9 +533,18 @@ impl<'a> Transaction<'a> {
                 }
             }
             GraphSelector::Named(graph) => {
-                let dels: Vec<Key<4>> = self.state.gspo.prefix(&[graph]).collect();
-                if !dels.is_empty() {
-                    self.apply(Change::Quads { adds: Vec::new(), dels });
+                // Par tranches : en mode disque, le contenu du graphe ne tient pas
+                // nécessairement en mémoire (en mode mémoire, une seule tranche).
+                let slice = self.limits.pending;
+                loop {
+                    let dels: Vec<Key<4>> = self.state.gspo.prefix(&[graph]).take(slice).collect();
+                    let last = dels.len() < slice;
+                    if !dels.is_empty() {
+                        self.apply(Change::Quads { adds: Vec::new(), dels });
+                    }
+                    if last || self.failure.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -433,16 +563,32 @@ impl<'a> Transaction<'a> {
     /// Supprime tous les graphes nommés et leur contenu.
     pub fn drop_named_graphs(&mut self) {
         self.clear(GraphSelector::AnyNamed);
-        let graphs: Vec<Id> = self.state.graph_names().collect();
-        if !graphs.is_empty() {
-            self.apply(Change::Graphs { adds: Vec::new(), dels: graphs });
+        let slice = self.limits.pending;
+        loop {
+            let graphs: Vec<Id> = self.state.graph_names().take(slice).collect();
+            let last = graphs.len() < slice;
+            if !graphs.is_empty() {
+                self.apply(Change::Graphs { adds: Vec::new(), dels: graphs });
+            }
+            if last || self.failure.is_some() {
+                break;
+            }
         }
     }
 
     /// Fusionne les niveaux des index de l'état de travail.
     pub fn compact(&mut self) {
         self.flush();
-        self.state.compact();
+        if self.failure.is_some() {
+            return;
+        }
+        if let Err(error) = self.state.compact() {
+            self.failure = Some(error);
+        }
+        if self.storage.disk.is_some() {
+            // Les fichiers ont changé : la validation doit écrire le manifeste.
+            self.dirty = true;
+        }
     }
 
     /// Valide la transaction : l'état de travail devient l'état courant du magasin.
@@ -450,9 +596,15 @@ impl<'a> Transaction<'a> {
         self.flush();
         let storage = self.storage;
         storage.dictionary.publish(&mut self.writer.dict_writer);
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        // Une lecture a échoué : ce que la transaction a calculé peut être faux.
+        storage.health()?;
         if self.dirty {
-            if let Some(hook) = &mut self.writer.hook {
-                hook.on_commit(&storage.dictionary, &self.state, self.changes.as_deref())?;
+            let WriterState { dict_writer, hook } = &mut *self.writer;
+            if let Some(hook) = hook {
+                hook.on_commit(&storage.dictionary, dict_writer, &mut self.state, self.changes.as_deref())?;
             }
         }
         let state = Arc::new(std::mem::take(&mut self.state));
@@ -819,7 +971,8 @@ mod tests {
             fn on_commit(
                 &mut self,
                 _: &Dictionary,
-                _: &State,
+                _: &mut DictWriter,
+                _: &mut State,
                 changes: Option<&[Change]>,
             ) -> Result<(), StorageError> {
                 self.0.lock().unwrap().push(changes.unwrap_or(&[]).to_vec());
@@ -858,7 +1011,7 @@ mod tests {
         // Rejouer le journal reconstruit l'état.
         let mut replayed = State::new();
         for change in log.iter().flatten() {
-            change.clone().apply(&mut replayed);
+            change.clone().apply(&mut replayed).unwrap();
         }
         assert_eq!(all(&replayed), all(storage.snapshot().state()));
     }

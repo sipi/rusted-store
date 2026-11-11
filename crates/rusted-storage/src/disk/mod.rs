@@ -7,6 +7,7 @@
 //! * [`cache`] : cache de blocs à capacité fixe ;
 //! * [`io`] : lectures et écritures positionnées ;
 //! * [`run`] : tranches triées immuables (fichiers `run-<n>.dat`) ;
+//! * [`merge`] : fusion en flux de niveaux d'index ;
 //! * [`strings`] : fichier des textes du dictionnaire (`strings.dat`) ;
 //! * [`manifest`] : liste durable des fichiers du magasin (`MANIFEST`) ;
 //! * [`store`] : ouverture, reprise, journal segmenté, validation.
@@ -16,6 +17,7 @@
 pub mod cache;
 pub mod context;
 pub mod io;
+pub mod merge;
 pub mod run;
 
 pub use context::{DiskContext, DiskOptions, Tuning};

@@ -270,16 +270,29 @@ impl RunFile {
         Ok(keys)
     }
 
-    /// Bloc de données contenant la plus grande clé inférieure ou égale à `key` ;
-    /// `None` si toutes les clés sont plus grandes.
-    fn data_block_for<const N: usize>(&self, key: &Key<N>) -> Result<Option<(u64, Arc<[u64]>)>, StorageError> {
+    /// Bloc de données où se range `key` : celui dont la première clé est la plus
+    /// grande clé de tête inférieure ou égale à `key` ; `None` si toutes les clés de
+    /// la tranche sont plus grandes. `memo` retient le dernier bloc d'index consulté :
+    /// des recherches voisines s'épargnent un accès au cache.
+    fn locate<const N: usize>(
+        &self,
+        key: &Key<N>,
+        memo: &mut Option<(u64, Arc<[u64]>)>,
+    ) -> Result<Option<(u64, Arc<[u64]>)>, StorageError> {
         debug_assert_eq!(N, self.layout.width);
         let above = partition(&self.root, N, |k| k <= &key[..]);
         if above == 0 {
             return Ok(None);
         }
         let index_block = (above - 1) as u64;
-        let index = self.block(self.layout.data_blocks + index_block)?;
+        let index = match memo {
+            Some((number, index)) if *number == index_block => Arc::clone(index),
+            _ => {
+                let index = self.block(self.layout.data_blocks + index_block)?;
+                *memo = Some((index_block, Arc::clone(&index)));
+                index
+            }
+        };
         // La première entrée du bloc d'index est sa clé du sommet : au moins une
         // entrée est inférieure ou égale à `key`.
         let within = partition(&index, N, |k| k <= &key[..]).max(1);
@@ -290,7 +303,7 @@ impl RunFile {
     /// Rang de `key` : nombre de clés strictement inférieures, ou inférieures ou
     /// égales si `inclusive`.
     pub fn rank<const N: usize>(&self, key: &Key<N>, inclusive: bool) -> Result<u64, StorageError> {
-        let Some((block, keys)) = self.data_block_for(key)? else { return Ok(0) };
+        let Some((block, keys)) = self.locate(key, &mut None)? else { return Ok(0) };
         let position =
             if inclusive { partition(&keys, N, |k| k <= &key[..]) } else { partition(&keys, N, |k| k < &key[..]) };
         Ok(block * self.layout.per_block as u64 + position as u64)
@@ -298,27 +311,89 @@ impl RunFile {
 
     /// Vrai si la tranche contient `key`.
     pub fn contains<const N: usize>(&self, key: &Key<N>) -> Result<bool, StorageError> {
-        let Some((_, keys)) = self.data_block_for(key)? else { return Ok(false) };
+        let Some((_, keys)) = self.locate(key, &mut None)? else { return Ok(false) };
         let position = partition(&keys, N, |k| k < &key[..]);
         Ok(position < keys.len() / N && keys[position * N..(position + 1) * N] == key[..])
+    }
+
+    /// Rangs de début et de fin (exclue) des clés de l'intervalle fermé `[low, high]`,
+    /// avec le bloc de données du début quand il a été lu. Un intervalle contenu dans
+    /// un bloc — le cas d'un motif sélectif — ne coûte que deux accès au cache.
+    #[allow(clippy::type_complexity)]
+    fn bounds<const N: usize>(
+        &self,
+        low: &Key<N>,
+        high: &Key<N>,
+    ) -> Result<(u64, u64, Option<(u64, Arc<[u64]>)>), StorageError> {
+        let per_block = self.layout.per_block as u64;
+        let mut memo = None;
+        let Some((block, keys)) = self.locate(low, &mut memo)? else {
+            // Toutes les clés sont au-delà de `low`.
+            let end = match self.locate(high, &mut memo)? {
+                Some((block, keys)) => block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64,
+                None => 0,
+            };
+            return Ok((0, end, None));
+        };
+        let start = block * per_block + partition(&keys, N, |k| k < &low[..]) as u64;
+        let count = keys.len() / N;
+        let end = if keys[(count - 1) * N..] >= high[..] {
+            block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64
+        } else {
+            match self.locate(high, &mut memo)? {
+                Some((block, keys)) => block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64,
+                None => 0,
+            }
+        };
+        Ok((start, end.max(start), Some((block, keys))))
+    }
+
+    /// Nombre de clés de l'intervalle fermé `[low, high]`.
+    pub fn count_range<const N: usize>(&self, low: &Key<N>, high: &Key<N>) -> Result<u64, StorageError> {
+        let (start, end, _) = self.bounds(low, high)?;
+        Ok(end - start)
     }
 
     /// Curseur sur les clés de rang `start` à `end` (exclu).
     pub fn cursor<const N: usize>(&self, start: u64, end: u64) -> RunCursor<'_, N> {
         debug_assert_eq!(N, self.layout.width);
         let end = end.min(self.layout.len);
-        RunCursor { run: self, position: start.min(end), end, block: None, block_start: 0 }
+        RunCursor { run: self, position: start.min(end), end, block: None, block_start: 0, index: None }
     }
 
-    /// Curseur sur les clés de l'intervalle fermé `[low, high]`.
+    /// Curseur sur toutes les clés.
+    pub fn iter<const N: usize>(&self) -> RunCursor<'_, N> {
+        self.cursor(0, self.layout.len)
+    }
+
+    /// Curseur sur les clés de l'intervalle fermé `[low, high]`. Une lecture qui
+    /// échoue arme le verrou de défaillance et rend un curseur vide.
     pub fn range<const N: usize>(&self, low: &Key<N>, high: &Key<N>) -> RunCursor<'_, N> {
-        match (self.rank(low, false), self.rank(high, true)) {
-            (Ok(start), Ok(end)) => self.cursor(start, end.max(start)),
-            (Err(error), _) | (_, Err(error)) => {
+        match self.bounds(low, high) {
+            Ok((start, end, held)) => {
+                let mut cursor = self.cursor(start, end);
+                if let Some((block, keys)) = held {
+                    cursor.block_start = block * self.layout.per_block as u64;
+                    cursor.block = Some(keys);
+                }
+                cursor
+            }
+            Err(error) => {
                 self.context.fail(&error);
                 self.cursor(0, 0)
             }
         }
+    }
+
+    /// Lit toutes les clés (essais, petites tranches).
+    pub fn read_all<const N: usize>(self: &Arc<Self>) -> Result<Vec<Key<N>>, StorageError> {
+        let mut reader = RunReader::<N>::new(self)?;
+        let mut keys = Vec::with_capacity(self.layout.len as usize);
+        while let Some(key) = reader.peek() {
+            keys.push(key);
+            reader.advance()?;
+        }
+        Ok(keys)
     }
 }
 
@@ -342,6 +417,8 @@ pub struct RunCursor<'a, const N: usize> {
     block: Option<Arc<[u64]>>,
     /// Rang de la première clé de `block`.
     block_start: u64,
+    /// Dernier bloc d'index consulté par [`RunCursor::seek`].
+    index: Option<(u64, Arc<[u64]>)>,
 }
 
 impl<const N: usize> Clone for RunCursor<'_, N> {
@@ -352,6 +429,7 @@ impl<const N: usize> Clone for RunCursor<'_, N> {
             end: self.end,
             block: self.block.clone(),
             block_start: self.block_start,
+            index: self.index.clone(),
         }
     }
 }
@@ -368,18 +446,31 @@ impl<const N: usize> RunCursor<'_, N> {
         self.position >= self.end
     }
 
+    /// Vrai si le bloc retenu contient la position courante.
+    #[inline]
+    fn holds_position(&self) -> bool {
+        match &self.block {
+            Some(block) => {
+                self.position >= self.block_start && self.position < self.block_start + (block.len() / N) as u64
+            }
+            None => false,
+        }
+    }
+
     /// Charge le bloc de la position courante ; faux en fin de parcours.
     #[inline]
     fn load(&mut self) -> bool {
         if self.position >= self.end {
             return false;
         }
-        let per_block = self.run.layout.per_block as u64;
-        if let Some(block) = &self.block {
-            if self.position >= self.block_start && self.position < self.block_start + (block.len() / N) as u64 {
-                return true;
-            }
+        if self.holds_position() {
+            return true;
         }
+        self.load_block()
+    }
+
+    fn load_block(&mut self) -> bool {
+        let per_block = self.run.layout.per_block as u64;
         let number = self.position / per_block;
         match self.run.block(number) {
             Ok(block) => {
@@ -414,25 +505,45 @@ impl<const N: usize> RunCursor<'_, N> {
     /// Avance jusqu'à la première clé supérieure ou égale à `key` (sans jamais
     /// reculer).
     pub fn seek(&mut self, key: &Key<N>) {
-        if !self.load() {
+        if self.position >= self.end {
             return;
         }
-        let block = self.block.as_ref().expect("bloc chargé");
-        let count = block.len() / N;
-        // La clé cherchée est-elle dans le bloc courant ?
-        if block[(count - 1) * N..] >= key[..] {
-            let from = (self.position - self.block_start) as usize;
-            let within = partition(&block[from * N..], N, |k| k < &key[..]);
-            self.position = (self.position + within as u64).min(self.end);
-            return;
+        if self.holds_position() {
+            let block = self.block.as_ref().expect("bloc retenu");
+            let count = block.len() / N;
+            // La clé cherchée est-elle dans le bloc retenu ?
+            if block[(count - 1) * N..] >= key[..] {
+                let from = (self.position - self.block_start) as usize;
+                let within = partition(&block[from * N..], N, |k| k < &key[..]);
+                self.position = (self.position + within as u64).min(self.end);
+                return;
+            }
         }
-        match self.run.rank(key, false) {
-            Ok(rank) => self.position = rank.max(self.position).min(self.end),
+        match self.run.locate(key, &mut self.index) {
+            // Toutes les clés sont au-delà : la position ne change pas.
+            Ok(None) => {}
+            Ok(Some((number, block))) => {
+                let start = number * self.run.layout.per_block as u64;
+                let rank = start + partition(&block, N, |k| k < &key[..]) as u64;
+                if rank > self.position {
+                    self.position = rank.min(self.end);
+                    self.block_start = start;
+                    self.block = Some(block);
+                }
+            }
             Err(error) => {
                 self.run.context.fail(&error);
                 self.position = self.end;
             }
         }
+    }
+
+    /// Vrai si `key` est la première clé supérieure ou égale à `key` : avance comme
+    /// [`RunCursor::seek`], puis compare.
+    #[inline]
+    pub fn seek_exact(&mut self, key: &Key<N>) -> bool {
+        self.seek(key);
+        self.peek() == Some(*key)
     }
 }
 
@@ -715,12 +826,12 @@ pub(crate) mod tests {
 
     /// Contexte d'essai : petits blocs, petit cache.
     pub(crate) fn test_context(directory: &TempDir, block_bytes: usize, cache_bytes: usize) -> Arc<DiskContext> {
-        let options = DiskOptions {
-            sync: false,
-            block_bytes,
-            tuning: Some(Tuning { cache_bytes, memory_levels: 1, pending_limit: 1000, io_buffer: 4096 }),
-            ..DiskOptions::default()
-        };
+        test_context_with(directory, block_bytes, Tuning { cache_bytes, io_buffer: 4096, ..Tuning::from_budget(0) })
+    }
+
+    /// Contexte d'essai aux réglages imposés.
+    pub(crate) fn test_context_with(directory: &TempDir, block_bytes: usize, tuning: Tuning) -> Arc<DiskContext> {
+        let options = DiskOptions { sync: false, block_bytes, tuning: Some(tuning), ..DiskOptions::default() };
         Arc::new(DiskContext::new(&directory.0, &options))
     }
 
