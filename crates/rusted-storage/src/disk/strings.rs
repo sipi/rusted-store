@@ -124,6 +124,41 @@ fn hex_crc(bytes: &[u8]) -> [u8; TRAILER] {
     trailer
 }
 
+/// Parcourt les enregistrements d'une zone du fichier : `bytes` est le contenu du
+/// fichier à partir de la position `position`, qui est une frontière d'enregistrement.
+/// Chaque enregistrement est présenté avec son identifiant (sa position) et son texte.
+///
+/// C'est ainsi que le rejeu du journal retrouve les chaînes créées par une
+/// transaction : le journal ne conserve que les octets ajoutés au fichier.
+pub fn for_each_record(position: u64, bytes: &[u8], mut visit: impl FnMut(u64, &str)) -> Result<(), StorageError> {
+    let invalid = || StringFile::corrupted("journal : textes illisibles");
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let id = position + offset as u64;
+        let in_page = (id % PAGE as u64) as usize;
+        if in_page >= PAGE_CAPACITY || bytes[offset] == 0 {
+            // Remplissage et somme de contrôle : la suite est à la page suivante.
+            offset += PAGE - in_page;
+            continue;
+        }
+        let (start, end) = record_bounds(bytes, offset).ok_or_else(invalid)?;
+        let text = std::str::from_utf8(&bytes[start..end]).map_err(|_| invalid())?;
+        visit(id, text);
+        if end - offset > PAGE_CAPACITY {
+            // Bloc long : des pages entières, closes par leur somme de contrôle.
+            if in_page != 0 {
+                return Err(invalid());
+            }
+            offset += (end - offset + TRAILER).div_ceil(PAGE) * PAGE;
+        } else if in_page + (end - offset) > PAGE_CAPACITY {
+            return Err(invalid());
+        } else {
+            offset = end;
+        }
+    }
+    Ok(())
+}
+
 /// Page de fin publiée : son numéro et son contenu, du début de la page à la fin
 /// publiée.
 struct Tail {
@@ -169,10 +204,11 @@ impl StringFile {
     }
 
     /// Ouvre le fichier et le ramène à sa fin durable `end`, dont le manifeste connaît
-    /// la somme de contrôle de la dernière page (`tail_crc`).
+    /// la somme de contrôle de la dernière page (`tail_crc`). Un fichier absent est
+    /// créé si aucun texte n'est durable.
     pub fn open(context: &Arc<DiskContext>, end: u64, tail_crc: u32) -> Result<(Self, StringWriter), StorageError> {
         let path: &Path = &context.directory().join(FILE_NAME);
-        let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| match e.kind() {
+        let file = OpenOptions::new().read(true).write(true).create(end == 0).truncate(false).open(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Self::corrupted("fichier manquant"),
             _ => StorageError::Io(e),
         })?;
@@ -288,7 +324,7 @@ impl StringFile {
         write_all_at(&self.file, &writer.buffer, start)?;
         // Un bloc long laisse le fichier à une frontière de page ; rien ne doit suivre.
         self.file.set_len(writer.end())?;
-        if self.context.sync() {
+        if self.context.sync_files() {
             self.file.sync_all()?;
         }
         Ok((writer.end(), crc32(&writer.buffer)))
@@ -595,6 +631,16 @@ mod tests {
         strings.append(&mut writer, "jamais validé").unwrap();
         strings.sync(&writer).unwrap();
         drop((strings, writer));
+
+        // Les octets journalisés redonnent les chaînes créées, avec leurs identifiants.
+        let mut seen: Vec<(u64, String)> = Vec::new();
+        for_each_record(end, &first, |id, text| seen.push((id, text.to_owned()))).unwrap();
+        for_each_record(middle, &second, |id, text| seen.push((id, text.to_owned()))).unwrap();
+        let mut expected: Vec<(u64, String)> = ids[500..].iter().copied().zip(texts[500..].iter().cloned()).collect();
+        expected.push((long_id, long.clone()));
+        expected.sort();
+        assert_eq!(seen, expected);
+        assert!(for_each_record(end, &first[..first.len() - 3], |_, _| ()).is_err(), "zone tronquée");
 
         // Réouverture : retour à la fin durable, puis rejeu.
         let context = test_context(&directory, 1024, 1 << 20);

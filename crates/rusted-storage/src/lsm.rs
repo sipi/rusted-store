@@ -1036,7 +1036,7 @@ impl<const N: usize> Iterator for Scan<'_, N> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeSet;
 

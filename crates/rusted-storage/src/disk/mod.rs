@@ -17,8 +17,10 @@
 pub mod cache;
 pub mod context;
 pub mod io;
+pub mod manifest;
 pub mod merge;
 pub mod run;
+pub mod store;
 pub mod strings;
 
 pub use context::{DiskContext, DiskOptions, Tuning};

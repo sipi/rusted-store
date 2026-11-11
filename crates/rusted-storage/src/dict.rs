@@ -622,8 +622,10 @@ impl Dictionary {
         }
     }
 
-    /// Crée le dictionnaire d'un magasin neuf en mode disque : ses textes iront dans
-    /// le répertoire de `context`.
+    /// Crée un dictionnaire neuf en mode disque : ses textes iront dans le répertoire
+    /// de `context`. (Un magasin neuf passe par un manifeste vide et
+    /// [`Dictionary::open_on_disk`].)
+    #[cfg(test)]
     pub(crate) fn create_on_disk(context: &Arc<DiskContext>) -> Result<(Self, DictWriter), StorageError> {
         let (strings, strings_writer) = StringFile::create(context)?;
         let index = LsmIndex::with_disk(context);
@@ -689,6 +691,11 @@ impl Dictionary {
     /// Graine du hachage des textes (mode disque : conservée par le manifeste).
     pub(crate) fn seed(&self) -> u64 {
         self.seed
+    }
+
+    /// Mode disque : hachage sous lequel le texte `s` figure dans l'index.
+    pub(crate) fn disk_hash(&self, s: &str) -> u64 {
+        self.hash(s) & self.disk.as_ref().map_or(u64::MAX, |disk| disk.hash_mask)
     }
 
     /// Essais : réduit les hachages à quelques bits pour provoquer des collisions.

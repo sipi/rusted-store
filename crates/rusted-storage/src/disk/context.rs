@@ -18,8 +18,14 @@ pub const DEFAULT_BLOCK_BYTES: usize = 16 * 1024;
 pub struct DiskOptions {
     /// Budget mémoire du stockage, en octets (voir [`Tuning::from_budget`]).
     pub memory: u64,
-    /// Synchronise les fichiers (`fsync`) à chaque étape d'une validation.
+    /// Synchronise le journal (`fsync`) à chaque validation. Sans cela, une transaction
+    /// acquittée peut être perdue lors d'une panne du système (pas lors d'un simple
+    /// arrêt du processus).
     pub sync: bool,
+    /// Synchronise les fichiers de données avant que le manifeste ne les cite. À ne
+    /// désactiver que pour des essais : sans cela, une panne du système peut laisser
+    /// un magasin inutilisable.
+    pub sync_files: bool,
     /// Taille du journal conservé au-delà de laquelle la validation suivante vide
     /// tous les niveaux volatils et repart d'un journal vide.
     pub checkpoint_wal_bytes: u64,
@@ -35,6 +41,7 @@ impl Default for DiskOptions {
         Self {
             memory: DEFAULT_MEMORY,
             sync: true,
+            sync_files: true,
             checkpoint_wal_bytes: 64 << 20,
             tuning: None,
             block_bytes: DEFAULT_BLOCK_BYTES,
@@ -118,6 +125,8 @@ pub struct DiskContext {
     cache: BlockCache,
     tuning: Tuning,
     sync: bool,
+    sync_files: bool,
+    checkpoint_wal_bytes: u64,
     block_bytes: usize,
     next_file: AtomicU64,
     failed: AtomicBool,
@@ -135,6 +144,8 @@ impl DiskContext {
             cache: BlockCache::new(tuning.cache_bytes),
             tuning,
             sync: options.sync,
+            sync_files: options.sync_files,
+            checkpoint_wal_bytes: options.checkpoint_wal_bytes,
             block_bytes: options.block_bytes.max(64),
             next_file: AtomicU64::new(1),
             failed: AtomicBool::new(false),
@@ -157,9 +168,21 @@ impl DiskContext {
         &self.tuning
     }
 
-    /// Vrai si les fichiers doivent être synchronisés sur le disque.
+    /// Vrai si le journal est synchronisé à chaque validation.
     pub fn sync(&self) -> bool {
         self.sync
+    }
+
+    /// Vrai si les fichiers de données sont synchronisés avant d'être cités par le
+    /// manifeste.
+    pub fn sync_files(&self) -> bool {
+        self.sync_files
+    }
+
+    /// Taille du journal conservé au-delà de laquelle une validation vide tous les
+    /// niveaux volatils.
+    pub fn checkpoint_wal_bytes(&self) -> u64 {
+        self.checkpoint_wal_bytes
     }
 
     /// Nombre de clés de `width` composants par bloc.

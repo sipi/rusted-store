@@ -412,7 +412,7 @@ fn check_sorted<const N: usize>(keys: &[Key<N>]) -> Result<(), StorageError> {
     }
 }
 
-fn check_change(change: &Change) -> Result<(), StorageError> {
+pub(crate) fn check_change(change: &Change) -> Result<(), StorageError> {
     match change {
         Change::Triples { adds, dels } => check_sorted(adds).and(check_sorted(dels)),
         Change::Quads { adds, dels } => check_sorted(adds).and(check_sorted(dels)),
@@ -530,7 +530,9 @@ fn replay_wal(
         let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let Some(payload) = bytes.get(position + 8..position + 8 + length) else { break };
-        if crc32(payload) != crc {
+        // Un enregistrement n'est jamais vide : une fin de fichier remplie de zéros
+        // (allongement du fichier sans ses données, lors d'une panne) n'en est pas un.
+        if length == 0 || crc32(payload) != crc {
             break;
         }
         // L'enregistrement est intact : une incohérence serait une vraie corruption.
@@ -645,15 +647,46 @@ impl CommitHook for Persistence {
     }
 }
 
+/// Prend le verrou du répertoire de données : un seul magasin l'ouvre à la fois. Le
+/// verrou est relâché à la fermeture du fichier rendu.
+pub(crate) fn lock_directory(directory: &Path) -> Result<File, StorageError> {
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).open(directory.join(LOCK_FILE))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(StorageError::Locked(directory.to_owned())),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Vrai si `directory` contient un magasin en mode mémoire : un point de contrôle, ou
+/// des journaux sans manifeste.
+pub fn is_memory_store(directory: &Path) -> bool {
+    if directory.join(crate::disk::manifest::FILE_NAME).exists() {
+        return false;
+    }
+    if directory.join(CHECKPOINT_FILE).exists() {
+        return true;
+    }
+    fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("wal-") && name.ends_with(".log")
+        })
+    })
+}
+
 /// Ouvre (ou crée) un magasin persistant dans `directory` : restaure le dernier point
 /// de contrôle, rejoue le journal, puis journalise toute transaction validée.
 pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, StorageError> {
     fs::create_dir_all(directory)?;
-    let lock = OpenOptions::new().write(true).create(true).truncate(false).open(directory.join(LOCK_FILE))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(StorageError::Locked(directory.to_owned())),
-        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    let lock = lock_directory(directory)?;
+    if directory.join(crate::disk::manifest::FILE_NAME).exists() {
+        // Ouvrir ce répertoire ici effacerait ses journaux : il appartient au mode disque.
+        return Err(StorageError::Mode(format!(
+            "le répertoire {} contient un magasin en mode disque ; il ne s'ouvre pas en mode mémoire",
+            directory.display()
+        )));
     }
     // Un fichier temporaire est le reste d'un point de contrôle interrompu.
     let _ = fs::remove_file(directory.join(CHECKPOINT_TMP));
@@ -713,7 +746,7 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dict::BlankNodeMap;
     use crate::state::{GraphSelector, QuadIds};
@@ -723,10 +756,10 @@ mod tests {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     /// Répertoire temporaire supprimé en fin de test.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("rusted-persist-{label}-{}-{unique}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
@@ -750,7 +783,7 @@ mod tests {
     }
 
     /// Quad numéro `n`, de forme variée : littéraux, langues, termes-triplets, graphes.
-    fn quad(n: usize) -> Quad {
+    pub(crate) fn quad(n: usize) -> Quad {
         let subject = if n % 5 == 0 {
             Subject::BlankNode(BlankNode::new_unchecked(format!("b{}", n % 3)))
         } else {
@@ -775,7 +808,7 @@ mod tests {
         Quad { subject, predicate: iri(&format!("p{}", n % 4)), object, graph_name }
     }
 
-    fn encode(tx: &mut crate::Transaction<'_>, quad: &Quad, blank_nodes: &mut BlankNodeMap) -> QuadIds {
+    pub(crate) fn encode(tx: &mut crate::Transaction<'_>, quad: &Quad, blank_nodes: &mut BlankNodeMap) -> QuadIds {
         let mut interner = tx.interner();
         [
             interner.subject(&quad.subject, blank_nodes),
@@ -786,7 +819,7 @@ mod tests {
     }
 
     /// Contenu décodé d'un magasin, trié : indépendant des identifiants.
-    fn content(storage: &Storage) -> Vec<String> {
+    pub(crate) fn content(storage: &Storage) -> Vec<String> {
         let snapshot = storage.snapshot();
         let dictionary = snapshot.dictionary();
         let mut lines: Vec<String> = snapshot
@@ -821,7 +854,7 @@ mod tests {
     }
 
     /// Exécute une suite de transactions variées ; renvoie le contenu après chacune.
-    fn run_transactions(storage: &Storage, count: usize) -> Vec<Vec<String>> {
+    pub(crate) fn run_transactions(storage: &Storage, count: usize) -> Vec<Vec<String>> {
         let mut blank_nodes = BlankNodeMap::default();
         let mut states = Vec::new();
         for t in 0..count {
@@ -951,7 +984,7 @@ mod tests {
         (lengths, states)
     }
 
-    fn copy_directory(from: &Path, to: &Path) {
+    pub(crate) fn copy_directory(from: &Path, to: &Path) {
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
@@ -1023,6 +1056,47 @@ mod tests {
                 assert_eq!(content(&storage), expected, "enregistrement {record}, octet {position}");
             }
         }
+    }
+
+    #[test]
+    fn zero_filled_tail_is_not_a_record() {
+        let dir = TempDir::new("zeros");
+        let (lengths, states) = journal_lengths(&dir.0, 0, 3);
+        let journal = fs::read(dir.0.join(wal_name(0))).unwrap();
+        // Après une panne, le fichier peut s'être allongé sans que ses données soient
+        // écrites : la fin remplie de zéros n'est pas un enregistrement.
+        for padding in [1usize, 7, 8, 9, 100] {
+            let copy = TempDir::new("zeros-copy");
+            let mut padded = journal.clone();
+            padded.resize(journal.len() + padding, 0);
+            fs::write(copy.0.join(wal_name(0)), &padded).unwrap();
+            let storage = open(&copy.0, fast()).unwrap();
+            assert_eq!(&content(&storage), states.last().unwrap(), "{padding} octets nuls");
+            // La suite se raccorde à la fin du dernier enregistrement valide.
+            let mut tx = storage.transaction();
+            let ids = encode(&mut tx, &quad(2000 + padding), &mut BlankNodeMap::default());
+            tx.insert(ids);
+            tx.commit().unwrap();
+            let after = content(&storage);
+            drop(storage);
+            assert!(fs::metadata(copy.0.join(wal_name(0))).unwrap().len() > *lengths.last().unwrap());
+            assert_eq!(content(&open(&copy.0, fast()).unwrap()), after, "reprise après {padding} octets nuls");
+        }
+    }
+
+    #[test]
+    fn disk_mode_directories_are_refused() {
+        let dir = TempDir::new("mode");
+        fs::write(dir.0.join(crate::disk::manifest::FILE_NAME), b"manifeste").unwrap();
+        fs::write(dir.0.join(wal_name(3)), b"journal du mode disque").unwrap();
+        assert!(!is_memory_store(&dir.0));
+        assert!(matches!(open(&dir.0, fast()), Err(StorageError::Mode(_))));
+        // Rien n'a été touché.
+        assert!(dir.0.join(wal_name(3)).exists());
+        let memory = TempDir::new("mode-memoire");
+        assert!(!is_memory_store(&memory.0), "un répertoire vide n'a pas encore de mode");
+        drop(open(&memory.0, fast()).unwrap());
+        assert!(is_memory_store(&memory.0));
     }
 
     #[test]

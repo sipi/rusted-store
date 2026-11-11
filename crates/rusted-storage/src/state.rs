@@ -12,7 +12,7 @@
 use crate::disk::context::DiskContext;
 use crate::id::{self, Id};
 use crate::lsm::{Key, LsmIndex, Scan};
-use crate::storage::StorageError;
+use crate::storage::{Family, StorageError};
 use std::sync::Arc;
 
 /// Quad encodé : `[sujet, prédicat, objet, graphe]`, le graphe par défaut valant
@@ -378,6 +378,74 @@ impl State {
     /// Applique à l'ensemble des graphes nommés un lot normalisé.
     pub(crate) fn apply_graphs(&mut self, adds: Vec<Key<1>>, dels: Vec<Key<1>>) -> Result<(), StorageError> {
         self.graphs.apply(adds, dels)
+    }
+
+    /// Nombre d'entrées que les index d'une famille tiennent en mémoire seulement
+    /// (mode disque : ce que le journal protège).
+    pub(crate) fn volatile_len(&self, family: Family) -> usize {
+        match family {
+            Family::Default => self.spo.volatile_len() + self.pos.volatile_len() + self.osp.volatile_len(),
+            Family::Named => {
+                self.gspo.volatile_len()
+                    + self.gpos.volatile_len()
+                    + self.gosp.volatile_len()
+                    + self.spog.volatile_len()
+                    + self.posg.volatile_len()
+                    + self.ospg.volatile_len()
+            }
+            Family::Graphs => self.graphs.volatile_len(),
+            Family::Dictionary => 0,
+        }
+    }
+
+    /// Écrit dans des fichiers les niveaux volatils des index d'une famille : après
+    /// l'appel, la famille est tout entière dans ses fichiers. Sans effet en mode
+    /// mémoire. Le contenu de l'état ne change pas.
+    pub(crate) fn flush_family(&mut self, family: Family) -> Result<(), StorageError> {
+        let parallel = self.volatile_len(family) >= PARALLEL_THRESHOLD;
+        match family {
+            Family::Default => {
+                let State { spo, pos, osp, .. } = self;
+                if parallel {
+                    let (first, second) = std::thread::scope(|scope| {
+                        let first = scope.spawn(|| pos.flush_volatile());
+                        let second = osp.flush_volatile();
+                        (first.join().expect("fil d'écriture d'un index"), second)
+                    });
+                    first?;
+                    second?;
+                } else {
+                    pos.flush_volatile()?;
+                    osp.flush_volatile()?;
+                }
+                spo.flush_volatile()
+            }
+            Family::Named => {
+                let State { gspo, gpos, gosp, spog, posg, ospg, .. } = self;
+                if parallel {
+                    let (first, second) = std::thread::scope(|scope| {
+                        let first = scope.spawn(|| {
+                            gpos.flush_volatile()?;
+                            gosp.flush_volatile()?;
+                            spog.flush_volatile()
+                        });
+                        let second = posg.flush_volatile().and_then(|()| ospg.flush_volatile());
+                        (first.join().expect("fil d'écriture d'un index"), second)
+                    });
+                    first?;
+                    second?;
+                } else {
+                    gpos.flush_volatile()?;
+                    gosp.flush_volatile()?;
+                    spog.flush_volatile()?;
+                    posg.flush_volatile()?;
+                    ospg.flush_volatile()?;
+                }
+                gspo.flush_volatile()
+            }
+            Family::Graphs => self.graphs.flush_volatile(),
+            Family::Dictionary => Ok(()),
+        }
     }
 
     /// Vide le graphe par défaut.

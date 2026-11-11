@@ -23,6 +23,8 @@ pub enum StorageError {
     Corrupted(String),
     /// Le répertoire de données est déjà ouvert par un autre magasin.
     Locked(std::path::PathBuf),
+    /// Le répertoire de données appartient à l'autre mode de stockage.
+    Mode(String),
 }
 
 impl fmt::Display for StorageError {
@@ -33,6 +35,7 @@ impl fmt::Display for StorageError {
             StorageError::Locked(path) => {
                 write!(f, "le répertoire {} est déjà ouvert par un autre processus", path.display())
             }
+            StorageError::Mode(message) => write!(f, "mode de stockage : {message}"),
         }
     }
 }
@@ -280,6 +283,13 @@ impl Storage {
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Essais : numéros des tranches de l'index de travail du dictionnaire.
+    #[cfg(test)]
+    pub(crate) fn dictionary_run_ids(&self) -> Vec<u64> {
+        let writer = self.lock_writer();
+        writer.dict_writer.disk.as_ref().map_or_else(Vec::new, |disk| disk.index.runs().map(|run| run.id()).collect())
+    }
+
     /// Ouvre une transaction d'écriture ; attend la fin de la transaction en cours.
     pub fn transaction(&self) -> Transaction<'_> {
         let writer = self.lock_writer();
@@ -451,6 +461,12 @@ impl<'a> Transaction<'a> {
         self.failure.as_ref()
     }
 
+    /// Vrai si la transaction ne pourra pas être validée : une écriture de ses index ou
+    /// du dictionnaire a échoué (mode disque). Un chargement peut s'arrêter là.
+    pub fn has_failed(&self) -> bool {
+        self.failure.is_some() || self.writer.dict_writer.failure().is_some()
+    }
+
     /// Applique les opérations en attente à l'état de travail.
     pub fn flush(&mut self) {
         if self.failure.is_some() {
@@ -599,12 +615,19 @@ impl<'a> Transaction<'a> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
+        // Le dictionnaire n'a pas pu être écrit : des identifiants ne désignent rien.
+        if let Some(error) = self.writer.dict_writer.failure() {
+            return Err(error);
+        }
         // Une lecture a échoué : ce que la transaction a calculé peut être faux.
         storage.health()?;
         if self.dirty {
             let WriterState { dict_writer, hook } = &mut *self.writer;
             if let Some(hook) = hook {
                 hook.on_commit(&storage.dictionary, dict_writer, &mut self.state, self.changes.as_deref())?;
+                // Mode disque : la validation a pu changer la forme de l'index du
+                // dictionnaire (niveaux écrits dans des fichiers).
+                storage.dictionary.publish(dict_writer);
             }
         }
         let state = Arc::new(std::mem::take(&mut self.state));

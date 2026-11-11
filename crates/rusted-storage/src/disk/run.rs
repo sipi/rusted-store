@@ -227,6 +227,16 @@ impl RunFile {
         &self.context
     }
 
+    /// Rend le contenu du fichier durable. Une tranche n'est synchronisée qu'au moment
+    /// où un manifeste va la citer : celles qu'une transaction crée puis remplace ne le
+    /// sont jamais.
+    pub fn sync(&self) -> Result<(), StorageError> {
+        if self.context.sync_files() {
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Le manifeste en vigueur cite ce fichier : il survit à la disparition de ses
     /// lecteurs.
     pub fn mark_live(&self) {
@@ -763,9 +773,6 @@ impl<const N: usize> RunWriter<N> {
             out.write_all(&tail)?;
             let file = out.into_inner().map_err(|e| StorageError::Io(e.into_error()))?;
             write_all_at(&file, &header, 0)?;
-            if self.context.sync() {
-                file.sync_all()?;
-            }
             Ok(file)
         })();
         let file = match finished {
@@ -831,7 +838,7 @@ pub(crate) mod tests {
 
     /// Contexte d'essai aux réglages imposés.
     pub(crate) fn test_context_with(directory: &TempDir, block_bytes: usize, tuning: Tuning) -> Arc<DiskContext> {
-        let options = DiskOptions { sync: false, block_bytes, tuning: Some(tuning), ..DiskOptions::default() };
+        let options = DiskOptions { sync: false, sync_files: false, block_bytes, tuning: Some(tuning), ..DiskOptions::default() };
         Arc::new(DiskContext::new(&directory.0, &options))
     }
 
