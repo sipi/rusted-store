@@ -1,0 +1,15 @@
+[package]
+name = "rusted-store"
+description = "Magasin de quads RDF 1.2 interrogeable en SPARQL 1.2 : API publique"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusted-model.workspace = true
+rusted-io.workspace = true
+rusted-storage.workspace = true
+rusted-sparql.workspace = true
+
+[dev-dependencies]
+rusted-storage.workspace = true

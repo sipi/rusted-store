@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rusted-model",
+    "crates/rusted-io",
+    "crates/rusted-testsuite",
+    "crates/rusted-storage",
+    "crates/rusted-sparql",
+    "crates/rusted-store",
+    "crates/rusted-server",
+    "crates/rusted-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+repository = "https://github.com/sipi/rusted-store"
+
+[workspace.dependencies]
+rusted-model = { path = "crates/rusted-model" }
+rusted-io = { path = "crates/rusted-io" }
+rusted-storage = { path = "crates/rusted-storage" }
+rusted-sparql = { path = "crates/rusted-sparql" }
+rusted-store = { path = "crates/rusted-store" }
+rusted-server = { path = "crates/rusted-server" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+codegen-units = 4
+lto = "thin"

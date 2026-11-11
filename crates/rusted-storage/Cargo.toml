@@ -1,0 +1,9 @@
+[package]
+name = "rusted-storage"
+description = "Moteur de stockage de rusted-store : dictionnaire de termes, index LSM en mémoire, instantanés, transactions, journal et points de reprise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusted-model.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "rusted-model"
+description = "Modèle de données RDF 1.2 de rusted-store : termes, IRI, valeurs XSD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

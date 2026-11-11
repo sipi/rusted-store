@@ -1,0 +1,865 @@
+//! Magasin : dictionnaire partagé, instantané courant et écrivain unique.
+//!
+//! * Les lecteurs prennent un [`Snapshot`] : une référence partagée sur un [`State`]
+//!   immuable. Ils ne bloquent jamais l'écrivain et ne sont jamais bloqués par lui.
+//! * Un seul écrivain à la fois ouvre une [`Transaction`]. Il travaille sur une copie
+//!   (en temps constant) de l'état courant et la publie atomiquement à la validation.
+//!   Abandonner la transaction ne laisse aucune trace, hormis des identifiants de
+//!   dictionnaire inutilisés.
+
+use crate::dict::{DictWriter, Dictionary, Interner};
+use crate::id::{self, Id};
+use crate::lsm::Key;
+use crate::state::{GraphSelector, QuadIds, State};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+/// Erreur du moteur de stockage.
+#[derive(Debug)]
+pub enum StorageError {
+    Io(std::io::Error),
+    /// Fichier de données illisible ou incohérent.
+    Corrupted(String),
+    /// Le répertoire de données est déjà ouvert par un autre magasin.
+    Locked(std::path::PathBuf),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::Io(e) => write!(f, "erreur d'entrée-sortie : {e}"),
+            StorageError::Corrupted(message) => write!(f, "données corrompues : {message}"),
+            StorageError::Locked(path) => {
+                write!(f, "le répertoire {} est déjà ouvert par un autre processus", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<std::io::Error> for StorageError {
+    fn from(e: std::io::Error) -> Self {
+        StorageError::Io(e)
+    }
+}
+
+/// Modification élémentaire, normalisée, appliquée par une transaction. La suite des
+/// modifications d'une transaction suffit à la rejouer (journalisation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Triplets du graphe par défaut, clés dans l'ordre SPO.
+    Triples { adds: Vec<Key<3>>, dels: Vec<Key<3>> },
+    /// Quads des graphes nommés, clés dans l'ordre GSPO.
+    Quads { adds: Vec<Key<4>>, dels: Vec<Key<4>> },
+    /// Ensemble des graphes nommés.
+    Graphs { adds: Vec<Id>, dels: Vec<Id> },
+    /// Vidage du graphe par défaut.
+    ClearDefault,
+    /// Vidage de tous les graphes nommés (qui continuent d'exister).
+    ClearNamed,
+}
+
+impl Change {
+    /// Applique la modification à un état.
+    pub fn apply(self, state: &mut State) {
+        match self {
+            Change::Triples { adds, dels } => state.apply_triples(adds, dels),
+            Change::Quads { adds, dels } => state.apply_quads(adds, dels),
+            Change::Graphs { adds, dels } => state.apply_graphs(
+                adds.into_iter().map(|g| [g]).collect(),
+                dels.into_iter().map(|g| [g]).collect(),
+            ),
+            Change::ClearDefault => {
+                state.spo = Default::default();
+                state.pos = Default::default();
+                state.osp = Default::default();
+            }
+            Change::ClearNamed => {
+                state.gspo = Default::default();
+                state.gpos = Default::default();
+                state.gosp = Default::default();
+                state.spog = Default::default();
+                state.posg = Default::default();
+                state.ospg = Default::default();
+            }
+        }
+    }
+
+    fn weight(&self) -> usize {
+        match self {
+            Change::Triples { adds, dels } => adds.len() + dels.len(),
+            Change::Quads { adds, dels } => adds.len() + dels.len(),
+            Change::Graphs { adds, dels } => adds.len() + dels.len(),
+            Change::ClearDefault | Change::ClearNamed => 1,
+        }
+    }
+}
+
+/// Destinataire des transactions validées (journal, point de reprise).
+pub trait CommitHook: Send {
+    /// Appelé à la validation, avant la publication du nouvel état. `changes` vaut
+    /// `None` lorsque la transaction était trop volumineuse pour être journalisée :
+    /// l'état complet doit alors être sauvegardé.
+    fn on_commit(
+        &mut self,
+        dictionary: &Dictionary,
+        state: &State,
+        changes: Option<&[Change]>,
+    ) -> Result<(), StorageError>;
+
+    /// Sauvegarde l'état complet (point de contrôle demandé explicitement).
+    fn checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError>;
+}
+
+pub(crate) struct WriterState {
+    dict_writer: DictWriter,
+    hook: Option<Box<dyn CommitHook>>,
+}
+
+/// Magasin de quads en mémoire.
+pub struct Storage {
+    dictionary: Arc<Dictionary>,
+    current: RwLock<Arc<State>>,
+    writer: Mutex<WriterState>,
+}
+
+/// Vue immuable et cohérente du magasin.
+#[derive(Clone)]
+pub struct Snapshot {
+    state: Arc<State>,
+    dictionary: Arc<Dictionary>,
+}
+
+impl Snapshot {
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn dictionary(&self) -> &Dictionary {
+        &self.dictionary
+    }
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Storage {
+    /// Crée un magasin vide.
+    pub fn new() -> Self {
+        let (dictionary, dict_writer) = Dictionary::new();
+        Self::from_parts(dictionary, dict_writer, State::new())
+    }
+
+    /// Assemble un magasin à partir d'un dictionnaire et d'un état restaurés.
+    pub fn from_parts(dictionary: Dictionary, dict_writer: DictWriter, state: State) -> Self {
+        Self {
+            dictionary: Arc::new(dictionary),
+            current: RwLock::new(Arc::new(state)),
+            writer: Mutex::new(WriterState { dict_writer, hook: None }),
+        }
+    }
+
+    /// Installe le destinataire des transactions validées.
+    pub fn set_commit_hook(&self, hook: Option<Box<dyn CommitHook>>) {
+        self.lock_writer().hook = hook;
+    }
+
+    pub fn dictionary(&self) -> &Arc<Dictionary> {
+        &self.dictionary
+    }
+
+    /// Instantané de l'état courant.
+    pub fn snapshot(&self) -> Snapshot {
+        let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        Snapshot { state, dictionary: Arc::clone(&self.dictionary) }
+    }
+
+    /// Écrit un point de contrôle de l'état courant. Renvoie `false` si le magasin
+    /// n'est pas persistant. Attend la fin de la transaction en cours.
+    pub fn checkpoint(&self) -> Result<bool, StorageError> {
+        let mut writer = self.lock_writer();
+        let writer = &mut *writer;
+        self.dictionary.publish(&mut writer.dict_writer);
+        let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        match &mut writer.hook {
+            Some(hook) => hook.checkpoint(&self.dictionary, &state).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Vrai si les transactions validées sont transmises à un journal.
+    pub fn is_persistent(&self) -> bool {
+        self.lock_writer().hook.is_some()
+    }
+
+    fn lock_writer(&self) -> MutexGuard<'_, WriterState> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ouvre une transaction d'écriture ; attend la fin de la transaction en cours.
+    pub fn transaction(&self) -> Transaction<'_> {
+        let writer = self.lock_writer();
+        let state = State::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        let record = writer.hook.is_some();
+        Transaction {
+            storage: self,
+            writer,
+            state,
+            triples: Vec::new(),
+            quads: Vec::new(),
+            removing: false,
+            changes: record.then(Vec::new),
+            changes_weight: 0,
+            dirty: false,
+        }
+    }
+}
+
+/// Au-delà de ce nombre de quads modifiés, une transaction n'est plus journalisée :
+/// sa validation sauvegarde l'état complet.
+const MAX_LOGGED_CHANGES: usize = 1 << 20;
+
+/// Transaction d'écriture. Sans appel à [`Transaction::commit`], rien n'est publié.
+pub struct Transaction<'a> {
+    storage: &'a Storage,
+    writer: MutexGuard<'a, WriterState>,
+    state: State,
+    /// Opérations en attente sur le graphe par défaut (ordre SPO) et sur les graphes
+    /// nommés (ordre GSPO) : toutes des ajouts, ou toutes des suppressions.
+    triples: Vec<Key<3>>,
+    quads: Vec<Key<4>>,
+    removing: bool,
+    changes: Option<Vec<Change>>,
+    changes_weight: usize,
+    dirty: bool,
+}
+
+impl<'a> Transaction<'a> {
+    /// Dictionnaire du magasin. La référence ne dépend pas de l'emprunt de la
+    /// transaction : un dictionnaire de requête peut ainsi coexister avec la session
+    /// d'encodage ([`Transaction::interner`]).
+    pub fn dictionary(&self) -> &'a Dictionary {
+        &self.storage.dictionary
+    }
+
+    /// Session d'encodage des termes à écrire.
+    pub fn interner(&mut self) -> Interner<'_> {
+        self.storage.dictionary.interner(&mut self.writer.dict_writer)
+    }
+
+    fn set_mode(&mut self, removing: bool) {
+        if self.removing != removing {
+            self.flush();
+            self.removing = removing;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, [s, p, o, g]: QuadIds) {
+        if g == id::NONE {
+            self.triples.push([s, p, o]);
+        } else {
+            self.quads.push([g, s, p, o]);
+        }
+    }
+
+    /// Ajoute un quad (sans effet s'il est déjà présent).
+    #[inline]
+    pub fn insert(&mut self, quad: QuadIds) {
+        self.set_mode(false);
+        self.push(quad);
+    }
+
+    /// Supprime un quad (sans effet s'il est absent).
+    #[inline]
+    pub fn remove(&mut self, quad: QuadIds) {
+        self.set_mode(true);
+        self.push(quad);
+    }
+
+    /// Ajoute d'un coup des quads rangés comme la transaction les attend : `triples`
+    /// pour le graphe par défaut (`[s, p, o]`), `quads` pour les graphes nommés
+    /// (`[g, s, p, o]`). Quand rien n'est en attente, les deux vecteurs sont repris tels
+    /// quels : un lot volumineux n'est pas copié.
+    pub fn insert_batch(&mut self, triples: Vec<[Id; 3]>, quads: Vec<[Id; 4]>) {
+        self.set_mode(false);
+        self.push_batch(triples, quads);
+    }
+
+    /// Supprime d'un coup des quads, rangés comme pour [`Transaction::insert_batch`].
+    pub fn remove_batch(&mut self, triples: Vec<[Id; 3]>, quads: Vec<[Id; 4]>) {
+        self.set_mode(true);
+        self.push_batch(triples, quads);
+    }
+
+    fn push_batch(&mut self, triples: Vec<Key<3>>, quads: Vec<Key<4>>) {
+        if self.triples.is_empty() {
+            self.triples = triples;
+        } else {
+            self.triples.extend(triples);
+        }
+        if self.quads.is_empty() {
+            self.quads = quads;
+        } else {
+            self.quads.extend(quads);
+        }
+    }
+
+    /// Nombre d'opérations en attente d'application.
+    pub fn pending(&self) -> usize {
+        self.triples.len() + self.quads.len()
+    }
+
+    fn record(&mut self, change: Change) {
+        self.dirty = true;
+        if let Some(changes) = &mut self.changes {
+            self.changes_weight += change.weight();
+            if self.changes_weight > MAX_LOGGED_CHANGES {
+                self.changes = None;
+            } else {
+                changes.push(change);
+            }
+        }
+    }
+
+    fn apply(&mut self, change: Change) {
+        if self.changes.is_some() {
+            self.record(change.clone());
+        } else {
+            self.dirty = true;
+        }
+        change.apply(&mut self.state);
+    }
+
+    /// Applique les opérations en attente à l'état de travail.
+    pub fn flush(&mut self) {
+        if !self.triples.is_empty() {
+            let mut keys = std::mem::take(&mut self.triples);
+            sort_dedup(&mut keys);
+            let removing = self.removing;
+            let mut prober = self.state.spo.prober();
+            keys.retain(|key| prober.contains(key) == removing);
+            if !keys.is_empty() {
+                self.apply(if removing {
+                    Change::Triples { adds: Vec::new(), dels: keys }
+                } else {
+                    Change::Triples { adds: keys, dels: Vec::new() }
+                });
+            }
+        }
+        if !self.quads.is_empty() {
+            let mut keys = std::mem::take(&mut self.quads);
+            sort_dedup(&mut keys);
+            let removing = self.removing;
+            let mut prober = self.state.gspo.prober();
+            keys.retain(|key| prober.contains(key) == removing);
+            if keys.is_empty() {
+                return;
+            }
+            if removing {
+                self.apply(Change::Quads { adds: Vec::new(), dels: keys });
+            } else {
+                // Tout graphe recevant un quad existe.
+                let mut graphs: Vec<Id> = Vec::new();
+                for key in &keys {
+                    if graphs.last() != Some(&key[0]) && !self.state.contains_graph(key[0]) {
+                        graphs.push(key[0]);
+                    }
+                }
+                self.apply(Change::Quads { adds: keys, dels: Vec::new() });
+                if !graphs.is_empty() {
+                    self.apply(Change::Graphs { adds: graphs, dels: Vec::new() });
+                }
+            }
+        }
+    }
+
+    /// État de travail, opérations en attente appliquées : c'est sur lui que s'évaluent
+    /// les requêtes internes à la transaction.
+    pub fn state(&mut self) -> &State {
+        self.flush();
+        self.storage.dictionary.publish(&mut self.writer.dict_writer);
+        &self.state
+    }
+
+    /// Crée un graphe nommé vide ; renvoie `false` s'il existait déjà.
+    pub fn create_graph(&mut self, graph: Id) -> bool {
+        self.flush();
+        if graph == id::NONE || self.state.contains_graph(graph) {
+            return false;
+        }
+        self.apply(Change::Graphs { adds: vec![graph], dels: Vec::new() });
+        true
+    }
+
+    /// Supprime tous les quads des graphes visés ; les graphes nommés continuent
+    /// d'exister.
+    pub fn clear(&mut self, graphs: GraphSelector) {
+        self.flush();
+        match graphs {
+            GraphSelector::Default => {
+                if self.state.default_graph_len() > 0 {
+                    self.apply(Change::ClearDefault);
+                }
+            }
+            GraphSelector::AnyNamed => {
+                if self.state.named_graphs_len() > 0 {
+                    self.apply(Change::ClearNamed);
+                }
+            }
+            GraphSelector::Named(graph) => {
+                let dels: Vec<Key<4>> = self.state.gspo.prefix(&[graph]).collect();
+                if !dels.is_empty() {
+                    self.apply(Change::Quads { adds: Vec::new(), dels });
+                }
+            }
+        }
+    }
+
+    /// Supprime un graphe nommé et son contenu ; renvoie `false` s'il n'existait pas.
+    pub fn drop_graph(&mut self, graph: Id) -> bool {
+        self.clear(GraphSelector::Named(graph));
+        if !self.state.contains_graph(graph) {
+            return false;
+        }
+        self.apply(Change::Graphs { adds: Vec::new(), dels: vec![graph] });
+        true
+    }
+
+    /// Supprime tous les graphes nommés et leur contenu.
+    pub fn drop_named_graphs(&mut self) {
+        self.clear(GraphSelector::AnyNamed);
+        let graphs: Vec<Id> = self.state.graph_names().collect();
+        if !graphs.is_empty() {
+            self.apply(Change::Graphs { adds: Vec::new(), dels: graphs });
+        }
+    }
+
+    /// Fusionne les niveaux des index de l'état de travail.
+    pub fn compact(&mut self) {
+        self.flush();
+        self.state.compact();
+    }
+
+    /// Valide la transaction : l'état de travail devient l'état courant du magasin.
+    pub fn commit(mut self) -> Result<(), StorageError> {
+        self.flush();
+        let storage = self.storage;
+        storage.dictionary.publish(&mut self.writer.dict_writer);
+        if self.dirty {
+            if let Some(hook) = &mut self.writer.hook {
+                hook.on_commit(&storage.dictionary, &self.state, self.changes.as_deref())?;
+            }
+        }
+        let state = Arc::new(std::mem::take(&mut self.state));
+        *storage.current.write().unwrap_or_else(|e| e.into_inner()) = state;
+        Ok(())
+    }
+
+    /// Abandonne la transaction.
+    pub fn rollback(self) {}
+}
+
+fn sort_dedup<const N: usize>(keys: &mut Vec<Key<N>>) {
+    const PARALLEL_SORT_THRESHOLD: usize = 200_000;
+    if keys.len() >= PARALLEL_SORT_THRESHOLD {
+        // Tri des deux moitiés en parallèle, puis fusion.
+        let middle = keys.len() / 2;
+        let (left, right) = keys.split_at_mut(middle);
+        std::thread::scope(|scope| {
+            scope.spawn(|| left.sort_unstable());
+            right.sort_unstable();
+        });
+        let mut merged = Vec::with_capacity(keys.len());
+        let (mut i, mut j) = (0, middle);
+        while i < middle && j < keys.len() {
+            if keys[i] <= keys[j] {
+                merged.push(keys[i]);
+                i += 1;
+            } else {
+                merged.push(keys[j]);
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&keys[i..middle]);
+        merged.extend_from_slice(&keys[j..]);
+        *keys = merged;
+    } else {
+        keys.sort_unstable();
+    }
+    keys.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict::BlankNodeMap;
+    use rusted_model::{Literal, NamedNode, Term};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn iri(n: u64) -> Id {
+        id::iri(1000 + n, false)
+    }
+
+    fn all(state: &State) -> BTreeSet<QuadIds> {
+        state.quads().collect()
+    }
+
+    #[test]
+    fn commit_and_rollback() {
+        let storage = Storage::new();
+        let before = storage.snapshot();
+        let mut tx = storage.transaction();
+        tx.insert([iri(1), iri(2), iri(3), id::NONE]);
+        tx.insert([iri(1), iri(2), iri(3), id::NONE]);
+        tx.insert([iri(1), iri(2), iri(4), iri(9)]);
+        assert_eq!(tx.pending(), 3);
+        assert_eq!(tx.state().len(), 2);
+        assert!(tx.state().contains_graph(iri(9)));
+        tx.commit().unwrap();
+        assert!(before.state().is_empty());
+        assert_eq!(storage.snapshot().state().len(), 2);
+
+        let mut tx = storage.transaction();
+        tx.remove([iri(1), iri(2), iri(3), id::NONE]);
+        tx.insert([iri(7), iri(7), iri(7), id::NONE]);
+        assert_eq!(tx.state().len(), 2);
+        tx.rollback();
+        let snapshot = storage.snapshot();
+        assert_eq!(snapshot.state().len(), 2);
+        assert!(snapshot.state().contains(&[iri(1), iri(2), iri(3), id::NONE]));
+    }
+
+    #[test]
+    fn batches_behave_like_single_operations() {
+        let storage = Storage::new();
+        let (g, h) = (iri(50), iri(51));
+        // Lots non triés, avec doublons, mêlés à des opérations unitaires.
+        let mut tx = storage.transaction();
+        tx.insert([iri(9), iri(2), iri(3), id::NONE]);
+        tx.insert_batch(
+            vec![[iri(4), iri(2), iri(3)], [iri(1), iri(2), iri(3)], [iri(4), iri(2), iri(3)]],
+            vec![[h, iri(1), iri(2), iri(3)], [g, iri(1), iri(2), iri(3)]],
+        );
+        tx.insert_batch(vec![[iri(5), iri(2), iri(3)]], Vec::new());
+        assert_eq!(tx.pending(), 7);
+        assert_eq!(tx.state().len(), 6);
+        assert!(tx.state().contains_graph(g) && tx.state().contains_graph(h));
+        tx.commit().unwrap();
+        let expected = BTreeSet::from([
+            [iri(1), iri(2), iri(3), id::NONE],
+            [iri(4), iri(2), iri(3), id::NONE],
+            [iri(5), iri(2), iri(3), id::NONE],
+            [iri(9), iri(2), iri(3), id::NONE],
+            [iri(1), iri(2), iri(3), g],
+            [iri(1), iri(2), iri(3), h],
+        ]);
+        assert_eq!(all(storage.snapshot().state()), expected);
+        // Suppressions par lot : un quad absent est sans effet ; l'ordre des opérations
+        // est respecté d'un lot à l'autre.
+        let mut tx = storage.transaction();
+        tx.remove_batch(
+            vec![[iri(4), iri(2), iri(3)], [iri(7), iri(7), iri(7)]],
+            vec![[g, iri(1), iri(2), iri(3)], [g, iri(8), iri(8), iri(8)]],
+        );
+        tx.insert_batch(vec![[iri(4), iri(2), iri(3)]], Vec::new());
+        tx.remove_batch(vec![[iri(9), iri(2), iri(3)]], Vec::new());
+        tx.commit().unwrap();
+        let mut expected = expected;
+        expected.remove(&[iri(9), iri(2), iri(3), id::NONE]);
+        expected.remove(&[iri(1), iri(2), iri(3), g]);
+        assert_eq!(all(storage.snapshot().state()), expected);
+        // Un lot vide ne change rien.
+        let mut tx = storage.transaction();
+        tx.insert_batch(Vec::new(), Vec::new());
+        tx.remove_batch(Vec::new(), Vec::new());
+        assert_eq!(tx.pending(), 0);
+        tx.commit().unwrap();
+        assert_eq!(all(storage.snapshot().state()), expected);
+    }
+
+    #[test]
+    fn operation_order_is_respected() {
+        let storage = Storage::new();
+        let quad = [iri(1), iri(2), iri(3), id::NONE];
+        let mut tx = storage.transaction();
+        tx.insert(quad);
+        tx.remove(quad);
+        assert!(!tx.state().contains(&quad));
+        tx.remove(quad);
+        tx.insert(quad);
+        assert!(tx.state().contains(&quad));
+        tx.insert(quad);
+        tx.remove(quad);
+        tx.insert(quad);
+        tx.remove([iri(5), iri(5), iri(5), id::NONE]);
+        tx.commit().unwrap();
+        assert_eq!(all(storage.snapshot().state()), BTreeSet::from([quad]));
+    }
+
+    #[test]
+    fn graph_management() {
+        let storage = Storage::new();
+        let (g1, g2, g3) = (iri(50), iri(51), iri(52));
+        let mut tx = storage.transaction();
+        for i in 0..10 {
+            tx.insert([iri(i), iri(2), iri(3), id::NONE]);
+            tx.insert([iri(i), iri(2), iri(3), g1]);
+            tx.insert([iri(i), iri(2), iri(3), g2]);
+        }
+        assert!(tx.create_graph(g3));
+        assert!(!tx.create_graph(g3));
+        assert!(!tx.create_graph(g1));
+        assert_eq!(tx.state().graph_names().collect::<Vec<_>>(), [g1, g2, g3]);
+        tx.commit().unwrap();
+
+        let mut tx = storage.transaction();
+        tx.clear(GraphSelector::Named(g1));
+        assert_eq!(tx.state().count(GraphSelector::Named(g1), 0, 0, 0), 0);
+        assert!(tx.state().contains_graph(g1));
+        assert!(tx.drop_graph(g2));
+        assert!(!tx.drop_graph(g2));
+        assert!(tx.drop_graph(g3));
+        assert_eq!(tx.state().graph_names().collect::<Vec<_>>(), [g1]);
+        assert_eq!(tx.state().len(), 10);
+        tx.clear(GraphSelector::Default);
+        assert!(tx.state().is_empty());
+        tx.insert([iri(1), iri(1), iri(1), g2]);
+        tx.drop_named_graphs();
+        assert_eq!(tx.state().graph_count(), 0);
+        assert!(tx.state().is_empty());
+        tx.commit().unwrap();
+        assert!(storage.snapshot().state().is_empty());
+    }
+
+    #[test]
+    fn terms_round_trip_through_a_transaction() {
+        let storage = Storage::new();
+        let mut blank_nodes = BlankNodeMap::default();
+        let subject = Term::NamedNode(NamedNode::new_unchecked("http://e/s"));
+        let object = Term::Literal(Literal::new_simple("valeur"));
+        let mut tx = storage.transaction();
+        let quad = {
+            let mut interner = tx.interner();
+            let s = interner.term(&subject, &mut blank_nodes);
+            let p = interner.iri("http://e/p");
+            let o = interner.term(&object, &mut blank_nodes);
+            [s, p, o, id::NONE]
+        };
+        tx.insert(quad);
+        tx.commit().unwrap();
+        let snapshot = storage.snapshot();
+        let dictionary = snapshot.dictionary();
+        let o = dictionary.lookup(&object).unwrap();
+        let found: Vec<QuadIds> = snapshot.state().scan(GraphSelector::Default, 0, 0, o).collect();
+        assert_eq!(found, [quad]);
+        assert_eq!(dictionary.decode(found[0][0]), Some(subject));
+    }
+
+    #[test]
+    fn large_batches() {
+        let storage = Storage::new();
+        let mut tx = storage.transaction();
+        let n = 300_000u64;
+        for i in 0..n {
+            // Ordre d'insertion mélangé, avec des doublons.
+            let j = (i * 7919) % n;
+            tx.insert([iri(j / 50), iri(j % 7), iri(j), id::NONE]);
+            if i % 10 == 0 {
+                tx.insert([iri(j / 50), iri(j % 7), iri(j), iri(1_000_000 + j % 3)]);
+            }
+        }
+        tx.insert([iri(0), iri(0), iri(0), id::NONE]);
+        tx.commit().unwrap();
+        let snapshot = storage.snapshot();
+        let state = snapshot.state();
+        assert_eq!(state.default_graph_len(), n as usize);
+        assert_eq!(state.named_graphs_len(), (n / 10) as usize);
+        assert_eq!(state.graph_count(), 3);
+        assert_eq!(state.count(GraphSelector::Default, iri(3), 0, 0), 50);
+        let with_predicate_3 = (0..n).filter(|j| j % 7 == 3).count();
+        assert_eq!(state.count(GraphSelector::Default, 0, iri(3), 0), with_predicate_3);
+        assert_eq!(state.scan(GraphSelector::Default, 0, 0, iri(12345)).count(), 1);
+        let mut tx = storage.transaction();
+        for i in (0..n).step_by(2) {
+            tx.remove([iri(i / 50), iri(i % 7), iri(i), id::NONE]);
+        }
+        tx.commit().unwrap();
+        let snapshot = storage.snapshot();
+        assert_eq!(snapshot.state().default_graph_len(), (n / 2) as usize);
+        assert_eq!(snapshot.state().count(GraphSelector::Default, iri(3), 0, 0), 25);
+    }
+
+    /// Les tableaux de l'index n'occupent que la place de leurs clés : ni la capacité
+    /// laissée par la croissance d'une liste d'attente, ni celle des clés supprimées.
+    #[test]
+    fn index_memory_follows_the_content() {
+        let key = 3 * 3 * std::mem::size_of::<Id>(); // trois permutations de trois identifiants
+        let storage = Storage::new();
+        // Insertions une à une, chaque quad deux fois, par lots de tailles diverses.
+        let mut total = 0u64;
+        for batch in [1u64, 5, 100, 3_000, 70_000, 150_000] {
+            let mut tx = storage.transaction();
+            for i in total..total + batch {
+                tx.insert([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+                tx.insert([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+            }
+            tx.commit().unwrap();
+            total += batch;
+            let state = storage.snapshot();
+            assert_eq!(state.state().len(), total as usize);
+            let bytes = state.state().memory_bytes();
+            assert_eq!(bytes, total as usize * key, "après un lot de {batch} quads");
+        }
+        // Suppression d'un quad sur deux : la place des clés supprimées est rendue, à
+        // celle près des suppressions encore en attente de fusion (aucune ici : le lot
+        // est fusionné dans le niveau qui porte les clés).
+        let mut tx = storage.transaction();
+        for i in (0..total).step_by(2) {
+            tx.remove([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+        }
+        tx.commit().unwrap();
+        let state = storage.snapshot();
+        let left = total as usize - total.div_ceil(2) as usize;
+        assert_eq!(state.state().len(), left);
+        assert_eq!(state.state().memory_bytes(), left * key);
+        // Suppression de tout le reste : il ne reste rien.
+        let mut tx = storage.transaction();
+        for i in 0..total {
+            tx.remove([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+        }
+        tx.commit().unwrap();
+        let state = storage.snapshot();
+        assert!(state.state().is_empty());
+        assert_eq!(state.state().memory_bytes(), 0);
+
+        // Quelques suppressions dans un gros niveau restent en attente dans un niveau
+        // récent : elles n'occupent que leur place, elles aussi.
+        let storage = Storage::new();
+        let mut tx = storage.transaction();
+        for i in 0..100_000 {
+            tx.insert([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+        }
+        tx.commit().unwrap();
+        let mut tx = storage.transaction();
+        for i in 0..10 {
+            tx.remove([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+            tx.remove([iri(i), iri(i % 7), iri(i / 3), id::NONE]);
+        }
+        tx.commit().unwrap();
+        let state = storage.snapshot();
+        assert_eq!(state.state().len(), 99_990);
+        assert_eq!(state.state().memory_bytes(), 100_010 * key);
+        // Le compactage fusionne ces suppressions avec les clés qu'elles masquent.
+        let mut tx = storage.transaction();
+        tx.compact();
+        tx.commit().unwrap();
+        let state = storage.snapshot();
+        assert_eq!(state.state().len(), 99_990);
+        assert_eq!(state.state().memory_bytes(), 99_990 * key);
+    }
+
+    #[test]
+    fn readers_see_consistent_snapshots_during_writes() {
+        let storage = Arc::new(Storage::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let storage = Arc::clone(&storage);
+                let stop = Arc::clone(&stop);
+                let checks = Arc::clone(&checks);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let snapshot = storage.snapshot();
+                        let state = snapshot.state();
+                        // Chaque transaction ajoute exactement 3 triplets par sujet.
+                        let count = state.scan(GraphSelector::Default, 0, 0, 0).count();
+                        assert_eq!(count, state.default_graph_len());
+                        assert_eq!(count % 3, 0, "instantané incohérent");
+                        checks.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        // L'écrivain attend, toutes les 250 transactions, qu'un lecteur ait vérifié un
+        // instantané de plus : lectures et écritures s'entrelacent quel que soit
+        // l'ordonnancement des fils.
+        let mut seen = 0;
+        for i in 0..2000u64 {
+            if i % 250 == 0 {
+                while checks.load(Ordering::Relaxed) <= seen {
+                    std::thread::yield_now();
+                }
+                seen = checks.load(Ordering::Relaxed);
+            }
+            let mut tx = storage.transaction();
+            for p in 0..3 {
+                tx.insert([iri(i), iri(p), iri(i), id::NONE]);
+            }
+            tx.commit().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert!(checks.load(Ordering::Relaxed) >= 8);
+        assert_eq!(storage.snapshot().state().default_graph_len(), 6000);
+    }
+
+    #[test]
+    fn commit_hook_receives_changes() {
+        struct Recorder(Arc<Mutex<Vec<Vec<Change>>>>);
+        impl CommitHook for Recorder {
+            fn on_commit(
+                &mut self,
+                _: &Dictionary,
+                _: &State,
+                changes: Option<&[Change]>,
+            ) -> Result<(), StorageError> {
+                self.0.lock().unwrap().push(changes.unwrap_or(&[]).to_vec());
+                Ok(())
+            }
+
+            fn checkpoint(&mut self, _: &Dictionary, _: &State) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+        let storage = Storage::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        storage.set_commit_hook(Some(Box::new(Recorder(Arc::clone(&log)))));
+        let mut tx = storage.transaction();
+        tx.insert([iri(1), iri(2), iri(3), id::NONE]);
+        tx.insert([iri(1), iri(2), iri(3), iri(9)]);
+        tx.commit().unwrap();
+        // Une transaction sans effet n'est pas journalisée.
+        let mut tx = storage.transaction();
+        tx.insert([iri(1), iri(2), iri(3), id::NONE]);
+        tx.commit().unwrap();
+        let mut tx = storage.transaction();
+        tx.clear(GraphSelector::Default);
+        tx.commit().unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            log[0],
+            [
+                Change::Triples { adds: vec![[iri(1), iri(2), iri(3)]], dels: vec![] },
+                Change::Quads { adds: vec![[iri(9), iri(1), iri(2), iri(3)]], dels: vec![] },
+                Change::Graphs { adds: vec![iri(9)], dels: vec![] },
+            ]
+        );
+        assert_eq!(log[1], [Change::ClearDefault]);
+        // Rejouer le journal reconstruit l'état.
+        let mut replayed = State::new();
+        for change in log.iter().flatten() {
+            change.clone().apply(&mut replayed);
+        }
+        assert_eq!(all(&replayed), all(storage.snapshot().state()));
+    }
+}

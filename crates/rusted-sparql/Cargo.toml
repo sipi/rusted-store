@@ -1,0 +1,11 @@
+[package]
+name = "rusted-sparql"
+description = "SPARQL 1.2 pour rusted-store : analyse syntaxique, algèbre, planification, évaluation des requêtes et des mises à jour, formats de résultats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusted-model.workspace = true
+rusted-io.workspace = true
+rusted-storage.workspace = true

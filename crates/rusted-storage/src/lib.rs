@@ -1,0 +1,31 @@
+//! Moteur de stockage de rusted-store.
+//!
+//! * [`id`] : encodage des termes RDF sur 64 bits ;
+//! * [`dict`] : dictionnaire global (termes du magasin), lectures sans verrou ;
+//! * [`local`] : dictionnaire d'une requête (termes calculés, jamais stockés) ;
+//! * [`lsm`] : index ordonné en niveaux immuables et partagés ;
+//! * [`state`] : les neuf index d'un instantané et le choix de l'index d'un motif ;
+//! * [`storage`] : instantanés, transactions à écrivain unique ;
+//! * [`persist`] : journal des transactions et points de contrôle sur disque.
+//!
+//! Tout le code est sûr (`unsafe` interdit) et ne dépend que de la bibliothèque
+//! standard.
+
+#![forbid(unsafe_code)]
+
+pub mod appendvec;
+pub mod dict;
+pub mod hash;
+pub mod id;
+pub mod local;
+pub mod lsm;
+pub mod persist;
+pub mod state;
+pub mod storage;
+
+pub use dict::{BlankNodeMap, Dictionary, Interner};
+pub use id::Id;
+pub use local::{StrRef, TermDict};
+pub use persist::{PersistOptions, open as open_persistent};
+pub use state::{GraphSelector, QuadIds, QuadScan, State};
+pub use storage::{Change, CommitHook, Snapshot, Storage, StorageError, Transaction};

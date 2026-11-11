@@ -1,1 +1,237 @@
-# TODO
+# rusted-store
+
+Magasin de quads **RDF 1.2**, interrogeable en **SPARQL 1.2**, écrit en Rust — sans aucune dépendance
+externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce dépôt.
+
+- Modèle RDF 1.2 complet : termes-triplets, triplets réifiés, annotations, direction de base des littéraux.
+- Lecture de N-Triples, N-Quads, Turtle, TriG et RDF/XML ; écriture de N-Triples, N-Quads, Turtle et TriG.
+- SPARQL 1.2 : requêtes, mises à jour, chemins de propriétés, agrégats, sous-requêtes, `SERVICE`.
+- Stockage en mémoire, **durable sur disque** (journal des transactions, points de contrôle, reprise
+  après arrêt brutal) ; lectures sur instantané, sans verrou ; écritures atomiques.
+- Serveur HTTP : SPARQL Protocol, Graph Store Protocol, description de service.
+- Une bibliothèque (`rusted-store`), un exécutable (`rusted`).
+
+## État
+
+| | |
+|---|---|
+| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP) ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
+| Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
+| Tests | 240 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident. |
+| Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
+
+Ce qui n'est **pas** fait est listé plus bas, sous « Limites connues ».
+
+## Démarrage rapide
+
+Il faut Rust 1.89 ou plus récent (`rustup`) ; aucune autre dépendance. Le projet est développé et testé avec
+Rust 1.95.0 ; la version minimale déclarée n'a pas été vérifiée avec un compilateur 1.89.
+
+```sh
+cargo build --release          # produit target/release/rusted
+```
+
+```sh
+cat > personnes.ttl <<'EOF'
+@prefix : <http://example.org/> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+:alice a foaf:Person ; foaf:name "Alice" ; foaf:knows :bob .
+:bob a foaf:Person ; foaf:name "Bob"@en .
+<< :alice foaf:knows :bob >> :since 2020 .
+EOF
+
+# Charger dans un magasin durable (le dossier est créé).
+rusted load --location data personnes.ttl
+
+# Interroger.
+rusted query --location data \
+  'PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?name WHERE { ?p foaf:name ?name } ORDER BY ?name'
+
+# RDF 1.2 : retrouver un triplet réifié par son terme-triplet.
+rusted query --location data --results-format json \
+  'PREFIX : <http://example.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+   PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+   SELECT ?since WHERE { ?r rdf:reifies <<( :alice foaf:knows :bob )>> ; :since ?since }'
+
+# Mettre à jour, exporter.
+rusted update --location data 'PREFIX : <http://example.org/> INSERT DATA { GRAPH :g { :carol :knows :alice } }'
+rusted dump --location data --format trig
+
+# Sans --location, le magasin est en mémoire.
+rusted query --data personnes.ttl 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+rusted convert personnes.ttl personnes.nt
+```
+
+`rusted help` liste les commandes (`load`, `query`, `update`, `dump`, `serve`, `convert`, `stats`,
+`checkpoint`, `bench`) ; `rusted help <commande>` en détaille les options. Codes de retour : 0 succès,
+1 échec de l'opération, 2 erreur d'usage.
+
+### Serveur
+
+```sh
+rusted serve --location data --bind 127.0.0.1:7878
+```
+
+```sh
+# Requête (SPARQL Protocol).
+curl 'http://127.0.0.1:7878/sparql' --get \
+  --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 5' -H 'Accept: text/csv'
+
+# Mise à jour.
+curl 'http://127.0.0.1:7878/update' -H 'Content-Type: application/sparql-update' \
+  --data 'INSERT DATA { <http://example.org/dave> <http://xmlns.com/foaf/0.1/name> "Dave" }'
+
+# Graphes (Graph Store Protocol) : remplacer, lire, exporter tout le jeu de données.
+curl -X PUT 'http://127.0.0.1:7878/store?graph=http://example.org/h' \
+  -H 'Content-Type: text/turtle' --data-binary @personnes.ttl
+curl 'http://127.0.0.1:7878/store?graph=http://example.org/h' -H 'Accept: application/n-triples'
+curl 'http://127.0.0.1:7878/store' -H 'Accept: application/n-quads'
+```
+
+| Chemin | Rôle |
+|---|---|
+| `/sparql` | requêtes (`GET`, `POST`) et mises à jour (`POST`) ; un `GET` sans paramètre rend la description du service |
+| `/query`, `/update` | l'une ou l'autre opération seulement |
+| `/store` | Graph Store Protocol : `?default`, `?graph=<iri>`, ou `/store/<chemin>` ; sans paramètre, le jeu de données entier |
+
+Résultats de `SELECT` et `ASK` en JSON, XML, CSV ou TSV ; graphes en Turtle, N-Triples, TriG ou N-Quads,
+selon l'en-tête `Accept`. Options utiles : `--read-only`, `--timeout <s>`, `--memory-limit <octets>`,
+`--log`, `--cors`, `--max-body-size`, `--allow-network` (pour `SERVICE` et `LOAD` vers `http://`).
+
+Chaque requête est bornée en durée (`--timeout`, 60 s par défaut) et en mémoire de travail
+(`--memory-limit`, 512 Mio par défaut). Une requête dont le texte ou l'analyse dépasse le plafond est
+refusée avec l'état 413 ; celle qui le dépasse ensuite, ou qui dépasse le délai, échoue avec l'état 503.
+Le serveur continue de répondre. Voir « Limites connues » pour ce que ce plafond compte, ce qu'il ne
+compte pas, et ce qu'il interdit en pratique.
+
+**Le serveur ne chiffre ni n'authentifie.** Il écoute par défaut sur `127.0.0.1` ; pour l'exposer,
+placez-le derrière un frontal (proxy inverse) qui assure TLS et contrôle d'accès, et servez-le en
+`--read-only` si les écritures ne sont pas nécessaires. Les écritures émises par un navigateur pour le
+compte d'une page d'une autre origine sont refusées, sauf avec `--cors`.
+
+### Bibliothèque
+
+```rust
+use rusted_store::{Error, QueryResults, RdfFormat, Store};
+
+fn main() -> Result<(), Error> {
+    let store = Store::open("data")?; // ou Store::new() : en mémoire
+    store.load_str(
+        "<http://example.org/a> <http://example.org/p> \"x\"@fr .",
+        RdfFormat::Turtle,
+        &Default::default(),
+    )?;
+    store.update("INSERT DATA { <http://example.org/b> <http://example.org/p> 42 }")?;
+    match store.query("SELECT ?s WHERE { ?s <http://example.org/p> ?o } ORDER BY ?s")? {
+        QueryResults::Solutions { variables, rows } => println!("{variables:?} : {} lignes", rows.len()),
+        QueryResults::Boolean(found) => println!("{found}"),
+        QueryResults::Graph(triples) => println!("{} triplets", triples.len()),
+    }
+    Ok(())
+}
+```
+
+Un `Store` se clone à coût constant et se partage entre fils d'exécution. Les résultats peuvent aussi
+être écrits en flux (`query_to_results`, `query_to_graph`, `dump`). `LOAD` et `SERVICE` sont refusés tant
+que `StoreOptions` ne les autorise pas. Délai et plafond de mémoire se fixent pour tout le magasin
+(`StoreOptions::timeout`, `StoreOptions::memory_limit`) ou par appel (`QueryOptions`, `UpdateOptions`) ;
+la bibliothèque et les commandes `query` et `update` n'en fixent aucun par défaut : fixez-les avant
+d'évaluer des requêtes dont vous ne maîtrisez pas l'origine. Pour analyser un texte sans l'évaluer,
+`Store::prepare_query` et `Store::prepare_update` appliquent le même plafond dès l'analyse ; les fonctions
+`parse_query` et `parse_update` n'en appliquent aucun.
+La documentation de l'API se lit avec `cargo doc --open`.
+
+## Organisation
+
+```
+crates/
+  rusted-model      termes RDF 1.2, IRI, étiquettes de langue, types XSD
+  rusted-io         N-Triples, N-Quads, Turtle, TriG, RDF/XML ; XML et JSON
+  rusted-storage    dictionnaire, index, instantanés, transactions, journal et points de contrôle
+  rusted-sparql     analyse, planification, évaluation, mises à jour, formats de résultats
+  rusted-store      API publique ; client HTTP de LOAD et SERVICE
+  rusted-server     serveur HTTP
+  rusted-cli        exécutable « rusted », banc de mesure
+  rusted-testsuite  harnais des suites de tests du W3C
+docs/               conception, conformité, performances
+scripts/            mise en place de la chaîne d'outils et des suites de tests
+```
+
+Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
+
+## Tests et conformité
+
+```sh
+cargo test --workspace                      # 240 tests
+scripts/fetch-w3c-tests.sh                  # télécharge w3c/rdf-tests à la révision épinglée
+cargo run -p rusted-testsuite -- all        # 2683 réussis, 0 échec, 147 ignorés
+cargo run --release -p rusted-cli -- bench  # banc de mesure
+```
+
+Sans les suites du W3C, `cargo test` passe et signale que le test de conformité est sans objet.
+
+## Limites connues
+
+- **Le jeu de données doit tenir en mémoire vive** (85 à 87 octets par triplet sur le jeu de mesure) ; le
+  disque n'assure que la durabilité. **Une écriture peut demander en pointe jusqu'à une fois la taille des
+  index en plus** : l'index est fait de niveaux immuables, qu'une écriture — même petite — fusionne de temps
+  en temps, l'ancienne et la nouvelle version coexistant jusqu'à la validation (mesuré : +444 Mio sur un
+  magasin de 5 millions de triplets qui en occupe 722). La mémoire des quads supprimés est rendue au plus
+  tard quand ils dépassent le quart du magasin, ou à la demande (`Store::optimize`) ; celle de leurs termes
+  ne l'est jamais : le dictionnaire n'a pas de ramasse-miettes.
+- **Pas de TLS**, ni côté serveur ni pour `SERVICE` et `LOAD` (`https://` est refusé) ; pas d'authentification.
+- **Pas d'inférence** (RDFS, OWL, régimes d'inférence de SPARQL).
+- **RDF/XML en lecture seulement** ; ni JSON-LD ni RDFa.
+- **Le plafond de mémoire d'une requête est une estimation, non une mesure.**
+  - *Ce qu'il compte* : la requête elle-même (texte, analyse, planification) ; ce que l'évaluation conserve
+    (lignes triées, dédoublonnées ou regroupées, tables intermédiaires, nœuds visités par les chemins,
+    termes calculés) ; les résultats que `Store::query` rend en mémoire ; les réponses de `SERVICE` ; les
+    documents lus par `LOAD` ; les quads qu'une mise à jour s'apprête à écrire et les termes qu'elle ajoute
+    au dictionnaire.
+  - *Sa précision* : les coûts unitaires sont étalonnés sur la mémoire réellement allouée, aux moments où
+    tables et vecteurs viennent de grandir. Sur les formes mesurées, elle vaut de 0,2 à 1,0 fois le plus
+    petit plafond sous lequel la requête aboutit ; la mémoire résidente du processus a dépassé ce plafond
+    sur deux formes, de 9 % au plus ([`docs/performances.md`](docs/performances.md), § 4).
+  - *Ce qu'il ne compte pas* : le magasin, le plan compilé, les tampons de sortie, la fragmentation de
+    l'allocateur, et les fusions de niveaux de l'index décrites ci-dessus.
+  - *Ce qui n'y est pas soumis* : `rusted load`, `Store::load_*` et les corps du Graph Store Protocol
+    (bornés par `--max-body-size`, 1 Gio par défaut), ainsi que `COPY`, `MOVE`, `ADD`, `CLEAR GRAPH` et
+    `DROP GRAPH`. Leur mémoire de travail est proportionnelle au document ou au graphe traité : 150 à
+    580 Mio pour un graphe d'un million de triplets, 14 à 41 fois le texte d'un document RDF/XML.
+  - *Ce qu'il interdit en pratique*, sous les 512 Mio par défaut du serveur : un `INSERT DATA` de plus de
+    370 000 à 440 000 triplets ; un `LOAD` de plus de 1,4 million de triplets environ en N-Triples ou en
+    Turtle, 250 000 en RDF/XML ; un `INSERT … WHERE` qui écrit plus de 3 millions de triplets environ
+    (1,2 million dans un graphe nommé). Pour charger davantage : Graph Store Protocol, `rusted load`, ou
+    un plafond relevé.
+  - Les termes calculés ne sont rendus qu'à la fin de la requête : une requête qui en fabrique des
+    millions peut être refusée alors qu'elle écrit ses résultats au fil de l'eau.
+  - Un `LOAD` ou un `INSERT` refusé ne modifie pas les données, mais les termes qu'il a déjà inscrits au
+    dictionnaire y restent, sans être référencés.
+  - Le serveur peut occuper jusqu'à `--threads` × `--memory-limit` en plus du magasin ; il reste prudent
+    de l'exécuter dans un environnement à mémoire bornée.
+- La réouverture d'un magasin durable prend 1,6 à 3 s pour 10 millions de triplets, selon les exécutions
+  (objectif : 1 s).
+- Turtle, TriG et RDF/XML sont lus en entier avant analyse ; seuls N-Triples et N-Quads sont lus en flux.
+- Non réalisés : `EXPLAIN`, graphe par défaut « union », références arrière dans les expressions
+  rationnelles (dont les classes Unicode `\w`, `\d`, `\p{…}` sont approchées).
+- Bornes : 128 niveaux d'imbrication dans une requête, 100 000 motifs par requête, termes-triplets
+  imbriqués sur 64 niveaux au plus. Au-delà, l'entrée est refusée avec une erreur.
+- Le code n'a pas été passé à `rustfmt` ni à `clippy` (indisponibles dans l'environnement de
+  développement) ; il n'a été compilé et testé que sous Linux x86-64.
+
+## Documentation
+
+| Document | Contenu |
+|---|---|
+| [`docs/01-specifications-fonctionnelles.md`](docs/01-specifications-fonctionnelles.md) | exigences, périmètre, état de réalisation |
+| [`docs/02-etat-de-l-art.md`](docs/02-etat-de-l-art.md) | état de l'art et décisions qui en découlent |
+| [`docs/03-contraintes-techniques.md`](docs/03-contraintes-techniques.md) | contraintes, objectifs chiffrés, limites |
+| [`docs/04-architecture-et-specifications-techniques.md`](docs/04-architecture-et-specifications-techniques.md) | architecture détaillée |
+| [`docs/05-planification.md`](docs/05-planification.md) | lots, risques, état d'avancement |
+| [`docs/conformite.md`](docs/conformite.md) | rapport de conformité |
+| [`docs/performances.md`](docs/performances.md) | mesures de performance |
+
+## Licence
+
+Aucune licence n'est encore définie : le choix appartient au propriétaire du dépôt. Le code ne reprend
+aucun code tiers ; les spécifications et les suites de tests du W3C sont référencées, non copiées.
