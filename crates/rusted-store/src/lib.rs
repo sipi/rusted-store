@@ -412,6 +412,15 @@ impl Store {
         Ok(Self { storage: Arc::new(storage), options: Arc::new(options) })
     }
 
+    /// Magasin posé sur un moteur de stockage déjà ouvert. Sert à régler le moteur plus
+    /// finement que ne le permet [`StoreOptions`] (essais : voir
+    /// `rusted_storage::DiskOptions`) ; les champs de `options` qui décrivent le
+    /// stockage (`storage`, `storage_memory`, `sync`, `checkpoint_wal_bytes`) sont alors
+    /// sans effet.
+    pub fn from_storage(storage: Storage, options: StoreOptions) -> Self {
+        Self { storage: Arc::new(storage), options: Arc::new(options) }
+    }
+
     /// Mode de stockage du magasin que contient le répertoire `path` ; `None` s'il
     /// n'en contient pas.
     pub fn storage_mode_of(path: impl AsRef<Path>) -> Option<StorageMode> {

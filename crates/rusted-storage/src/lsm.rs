@@ -907,7 +907,17 @@ impl<'a, const N: usize> Scan<'a, N> {
         }
     }
 
+    /// Tout parcours qui ne se réduit pas à un niveau en mémoire. [`Iterator::next`] ne
+    /// contient ainsi qu'un appel hors ligne, comme avant l'ajout du mode disque : le
+    /// chemin d'un niveau unique, que les boucles des appelants intègrent, garde sa forme
+    /// (mesuré : sans cela, les parcours du mode mémoire perdent quelques pour cent).
+    #[inline(never)]
+    fn next_slow(&mut self) -> Option<Key<N>> {
+        if self.mode == MODE_MERGED { self.next_merged() } else { self.next_on_disk() }
+    }
+
     /// Parcours dont au moins un niveau est sur disque.
+    #[inline(never)]
     fn next_on_disk(&mut self) -> Option<Key<N>> {
         if self.mode == MODE_RUN {
             return self.disk[0].adds.as_mut().expect("tranche d'ajouts").next();
@@ -969,7 +979,7 @@ impl<'a, const N: usize> Scan<'a, N> {
         }
     }
 
-    #[cold]
+    #[inline(never)]
     fn next_merged(&mut self) -> Option<Key<N>> {
         loop {
             let mut best = usize::MAX;
@@ -1017,10 +1027,7 @@ impl<const N: usize> Iterator for Scan<'_, N> {
             self.adds[0] = rest;
             return Some(*first);
         }
-        if self.mode == MODE_MERGED {
-            return self.next_merged();
-        }
-        self.next_on_disk()
+        self.next_slow()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

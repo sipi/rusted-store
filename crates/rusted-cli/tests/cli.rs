@@ -168,9 +168,10 @@ fn usage_and_operation_errors() {
     for command in ["load", "query", "update", "dump", "serve", "convert", "stats", "checkpoint", "optimize", "bench"] {
         assert!(work.ok(&["help", command]).starts_with("Usage : rusted "), "{command}");
         assert!(work.ok(&[command, "--help"]).starts_with("Usage : rusted "), "{command}");
-        // Toute commande qui ouvre un dossier accepte les options de stockage.
-        let opens_a_directory = !matches!(command, "convert" | "bench");
-        assert_eq!(work.ok(&["help", command]).contains("--storage-memory <octets>"), opens_a_directory, "{command}");
+        // Toute commande qui ouvre un dossier accepte les options de stockage ; le banc
+        // de mesure aussi, qui mesure l'un ou l'autre mode.
+        let takes_storage_options = command != "convert";
+        assert_eq!(work.ok(&["help", command]).contains("--storage-memory <octets>"), takes_storage_options, "{command}");
     }
     assert!(work.ok(&["help", "storage"]).contains("rusted load --location neuf --storage disk"));
     assert!(work.ok(&["--version"]).starts_with("rusted "));
@@ -224,6 +225,10 @@ fn usage_and_operation_errors() {
         &["convert"],
         &["convert", "a.ttl", "b.nt", "c.nt"],
         &["bench", "--triples", "12"],
+        &["bench", "--storage", "tape"],
+        &["bench", "--storage-memory", "64M"],
+        &["bench", "--storage", "memory", "--storage-memory", "64M"],
+        &["bench", "--storage", "disk", "--storage-memory", "8M"],
     ] {
         let message = work.fails(arguments, 2);
         assert!(message.starts_with("rusted : ") && message.contains("rusted help"), "{arguments:?} : {message}");
@@ -514,6 +519,30 @@ fn benchmark_runs() {
     assert!(work.fails(&["bench", "--triples", "20000", "--location", "occupied"], 2).contains("vide"));
     work.ok(&["bench", "--triples", "20000", "--quick", "--location", "kept", "--keep"]);
     assert!(Path::new(&work.path("kept/checkpoint.bin")).exists());
+    // Le mode explicite est le mode par défaut.
+    let explicit = work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "memory"]);
+    assert!(explicit.contains("| CP-01 |") && !explicit.contains("| CD-08 |"), "{explicit}");
+}
+
+#[test]
+fn benchmark_runs_in_disk_mode() {
+    let work = Workspace::new();
+    let report = work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "disk", "--storage-memory", "16M"]);
+    assert!(report.contains("| Id | Mesure | Résultat | Objectif |"), "{report}");
+    assert!(report.contains("Mode de stockage : disk, budget mémoire du stockage de 16 Mio."), "{report}");
+    for id in ["CD-02", "CD-04", "CD-05", "CD-06", "CD-07", "CD-08", "CD-09", "CD-10", "CD-12"] {
+        assert!(report.contains(&format!("| {id} |")), "{id} manque : {report}");
+    }
+    assert!(!report.contains("| CP-01 |"), "{report}");
+    assert!(report.contains("20 000 triplets"));
+    // Les données engendrées et le magasin restent dans le dossier demandé.
+    work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "disk", "--location", "kept", "--keep"]);
+    assert!(Path::new(&work.path("kept/donnees.nt")).exists());
+    assert!(Path::new(&work.path("kept/magasin/MANIFEST")).exists());
+    // Le magasin laissé est un magasin en mode disque ordinaire : 20 000 triplets et les 5 200 des transactions.
+    let stats = work.ok(&["stats", "--location", "kept/magasin"]);
+    assert!(stats.contains("mode de stockage") && stats.contains("disk"), "{stats}");
+    assert!(stats.contains("25200"), "{stats}");
 }
 
 /// Requête de quelques lignes dont le résultat double de taille à chaque `BIND`.

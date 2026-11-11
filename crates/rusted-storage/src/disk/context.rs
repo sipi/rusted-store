@@ -49,6 +49,33 @@ impl Default for DiskOptions {
     }
 }
 
+impl DiskOptions {
+    /// Réglages d'essai : niveaux d'index de deux entrées, blocs de quelques clés,
+    /// transactions validées par le manifeste dès trois quads, cache de quelques blocs,
+    /// aucune synchronisation. Quelques triplets suffisent alors à passer par tous les
+    /// chemins du mode disque : fichiers de tranches à plusieurs niveaux, fusions,
+    /// pages de texte, lectures par le cache.
+    #[doc(hidden)]
+    pub fn tiny() -> Self {
+        Self {
+            sync: false,
+            sync_files: false,
+            tuning: Some(Tuning {
+                cache_bytes: 16 * 1024,
+                memory_levels: 1,
+                pending_limit: 4,
+                io_buffer: 4096,
+                log_limit: 2,
+                log_text_bytes: 256,
+                level_base: 2,
+                level_fanout_bits: 1,
+            }),
+            block_bytes: 128,
+            ..Self::default()
+        }
+    }
+}
+
 /// Répartition du budget mémoire du stockage (document D4, § D4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tuning {

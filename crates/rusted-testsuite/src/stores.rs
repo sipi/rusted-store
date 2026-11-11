@@ -2,13 +2,13 @@
 //! répertoires temporaires.
 //!
 //! En mode disque, le moteur de stockage est réglé pour que les quelques triplets d'un
-//! test passent réellement par les fichiers : niveaux d'index de deux entrées, blocs de
-//! quelques clés, transactions validées par le manifeste dès trois quads, cache de
-//! quelques blocs. [`TestStorage::reopen`] ferme le magasin et le rouvre : ce qu'un test
-//! lit ensuite vient des fichiers.
+//! test passent réellement par les fichiers (`DiskOptions::tiny` : niveaux d'index de
+//! deux entrées, blocs de quelques clés, transactions validées par le manifeste dès
+//! trois quads, cache de quelques blocs). [`TestStorage::reopen`] ferme le magasin et
+//! le rouvre : ce qu'un test lit ensuite vient des fichiers.
 
-use rusted_storage::{DiskOptions, Storage, Tuning};
-use rusted_store::{StorageMode, Store, StoreOptions};
+use rusted_storage::{DiskOptions, Storage};
+use rusted_store::{Store, StoreOptions};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,13 +73,7 @@ impl Stores {
         match self.directory() {
             None => Ok((Store::new(), None)),
             Some(directory) => {
-                let options = StoreOptions {
-                    storage: Some(StorageMode::Disk),
-                    storage_memory: rusted_store::MIN_STORAGE_MEMORY,
-                    sync: false,
-                    ..StoreOptions::default()
-                };
-                let store = Store::open_with(&directory, options).map_err(|e| e.to_string())?;
+                let store = Store::from_storage(open(&directory)?, StoreOptions::default());
                 Ok((store, Some(Scratch(directory))))
             }
         }
@@ -94,28 +88,10 @@ impl Drop for Stores {
     }
 }
 
-/// Réglages qui font passer de très petits jeux de données par les fichiers.
-fn options() -> DiskOptions {
-    DiskOptions {
-        sync: false,
-        sync_files: false,
-        tuning: Some(Tuning {
-            cache_bytes: 16 * 1024,
-            memory_levels: 1,
-            pending_limit: 4,
-            io_buffer: 4096,
-            log_limit: 2,
-            log_text_bytes: 256,
-            level_base: 2,
-            level_fanout_bits: 1,
-        }),
-        block_bytes: 128,
-        ..DiskOptions::default()
-    }
-}
-
+/// Ouvre un magasin en mode disque sous des réglages qui font passer de très petits
+/// jeux de données par les fichiers.
 fn open(directory: &std::path::Path) -> Result<Storage, String> {
-    rusted_storage::open_on_disk(directory, &options()).map_err(|e| format!("{} : {e}", directory.display()))
+    rusted_storage::open_on_disk(directory, &DiskOptions::tiny()).map_err(|e| format!("{} : {e}", directory.display()))
 }
 
 /// Répertoire supprimé quand la valeur est abandonnée.
@@ -173,6 +149,7 @@ impl Drop for TestStorage {
 mod tests {
     use super::*;
     use rusted_model::{GraphName, Literal, NamedNode, Quad, Subject, Term};
+    use rusted_store::StorageMode;
 
     fn quads(count: usize) -> Vec<Quad> {
         (0..count)
@@ -240,6 +217,8 @@ mod tests {
         let stores = Stores::on_disk().unwrap();
         let (store, scratch) = stores.store().unwrap();
         assert_eq!(store.storage_mode(), StorageMode::Disk);
+        store.load_str("<a:s> <a:p> 1, 2, 3, 4, 5, 6 .", rusted_io::RdfFormat::Turtle, &Default::default()).unwrap();
+        assert!(store.stats().disk.unwrap().run_files >= 4, "{:?}", store.stats().disk);
         let directory = scratch.as_ref().unwrap().0.clone();
         assert!(directory.join("MANIFEST").exists());
         drop(store);
