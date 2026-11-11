@@ -10,7 +10,8 @@
 //! recours. Un même terme garde ainsi le même identifiant pendant toute la requête,
 //! même si un écrivain l'ajoute entre-temps au dictionnaire global.
 
-use crate::dict::{Dictionary, Interner, dt, inline_literal};
+use crate::dict::{Dictionary, Interner, Text, dt, inline_literal};
+use crate::disk::strings::SharedStr;
 use crate::hash::FastMap;
 use crate::id::{self, Id};
 use rusted_model::vocab::{rdf, xsd};
@@ -21,13 +22,19 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 /// Texte d'un terme : emprunté au dictionnaire global, partagé avec le dictionnaire
-/// local, ou petit texte calculé (forme lexicale d'un entier encodé directement).
+/// local, petit texte calculé (forme lexicale d'un entier encodé directement), ou vue
+/// sur une page de texte du dictionnaire global (mode disque).
 #[derive(Clone)]
 pub enum StrRef<'a> {
     Global(&'a str),
     Local(Rc<str>),
     Small { buffer: [u8; 24], len: u8 },
+    Shared(SharedStr),
 }
+
+// La variante du mode disque ne doit pas grossir la valeur : les structures de travail
+// des requêtes en contiennent beaucoup.
+const _: () = assert!(std::mem::size_of::<StrRef<'static>>() == 32);
 
 impl StrRef<'_> {
     fn small(text: &str) -> Self {
@@ -52,6 +59,7 @@ impl Deref for StrRef<'_> {
             StrRef::Small { buffer, len } => {
                 std::str::from_utf8(&buffer[..usize::from(*len)]).unwrap_or("")
             }
+            StrRef::Shared(s) => s,
         }
     }
 }
@@ -163,7 +171,10 @@ impl<'a> TermDict<'a> {
         if local {
             StrRef::Local(Rc::clone(&self.local.borrow().strings[string as usize]))
         } else {
-            StrRef::Global(self.global.str(string))
+            match self.global.text(string) {
+                Text::Borrowed(text) => StrRef::Global(text),
+                Text::Shared(text) => StrRef::Shared(text),
+            }
         }
     }
 

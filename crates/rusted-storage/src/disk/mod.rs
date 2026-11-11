@@ -19,5 +19,6 @@ pub mod context;
 pub mod io;
 pub mod merge;
 pub mod run;
+pub mod strings;
 
 pub use context::{DiskContext, DiskOptions, Tuning};
