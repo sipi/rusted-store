@@ -1,0 +1,249 @@
+//! Contexte partagé par tous les fichiers d'un magasin en mode disque.
+
+use super::cache::BlockCache;
+use crate::storage::StorageError;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Budget mémoire du stockage accepté au minimum, en octets.
+pub const MIN_MEMORY: u64 = 16 << 20;
+/// Budget mémoire du stockage par défaut, en octets.
+pub const DEFAULT_MEMORY: u64 = 256 << 20;
+/// Taille visée d'un bloc de clés, en octets.
+pub const DEFAULT_BLOCK_BYTES: usize = 16 * 1024;
+
+/// Réglages d'un magasin en mode disque.
+#[derive(Debug, Clone)]
+pub struct DiskOptions {
+    /// Budget mémoire du stockage, en octets (voir [`Tuning::from_budget`]).
+    pub memory: u64,
+    /// Synchronise les fichiers (`fsync`) à chaque étape d'une validation.
+    pub sync: bool,
+    /// Taille du journal conservé au-delà de laquelle la validation suivante vide
+    /// tous les niveaux volatils et repart d'un journal vide.
+    pub checkpoint_wal_bytes: u64,
+    /// Répartition du budget imposée (essais) ; à défaut, elle est dérivée de `memory`.
+    pub tuning: Option<Tuning>,
+    /// Taille visée d'un bloc de clés, en octets (essais : de petits blocs
+    /// multiplient les blocs et les étages d'index sur de petits jeux).
+    pub block_bytes: usize,
+}
+
+impl Default for DiskOptions {
+    fn default() -> Self {
+        Self {
+            memory: DEFAULT_MEMORY,
+            sync: true,
+            checkpoint_wal_bytes: 64 << 20,
+            tuning: None,
+            block_bytes: DEFAULT_BLOCK_BYTES,
+        }
+    }
+}
+
+/// Répartition du budget mémoire du stockage (document D4, § D4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    /// Capacité du cache de blocs, en octets.
+    pub cache_bytes: usize,
+    /// Nombre de niveaux d'index tenus en mémoire (niveaux volatils).
+    pub memory_levels: usize,
+    /// Nombre de quads en attente au-delà duquel une transaction les applique à son
+    /// état de travail.
+    pub pending_limit: usize,
+    /// Taille des tampons de lecture et d'écriture des fusions, en octets.
+    pub io_buffer: usize,
+}
+
+impl Tuning {
+    /// Répartit un budget : un quart pour les écritures (entre 4 Mio et 256 Mio), le
+    /// reste pour le cache.
+    pub fn from_budget(budget: u64) -> Self {
+        const MIB: u64 = 1 << 20;
+        let budget = budget.max(MIN_MEMORY);
+        let write = (budget / 4).clamp(4 * MIB, 256 * MIB);
+        let memory_levels = if write >= 48 * MIB { 2 } else { 1 };
+        // Mémoire des niveaux volatils quand ils sont pleins dans tous les index.
+        let reserve = if memory_levels == 2 { 20 * MIB } else { 2 * MIB };
+        // Coût transitoire d'un quad en attente pendant son application : la clé et ses
+        // copies permutées et triées.
+        let pending_limit = ((write - reserve) / 256).clamp(4096, 1 << 22) as usize;
+        let io_buffer = (write / 64).clamp(32 * 1024, 512 * 1024) as usize;
+        Self { cache_bytes: (budget - write) as usize, memory_levels, pending_limit, io_buffer }
+    }
+}
+
+/// Mesures d'activité des fichiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoStats {
+    /// Blocs lus dans les fichiers (échecs du cache et lectures des fusions).
+    pub blocks_read: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+}
+
+/// Ce que partagent les fichiers d'un magasin : répertoire, cache, numérotation,
+/// réglages, verrou de défaillance.
+pub struct DiskContext {
+    directory: PathBuf,
+    cache: BlockCache,
+    tuning: Tuning,
+    sync: bool,
+    block_bytes: usize,
+    next_file: AtomicU64,
+    failed: AtomicBool,
+    failure: Mutex<Option<String>>,
+    blocks_read: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+}
+
+impl DiskContext {
+    pub fn new(directory: &Path, options: &DiskOptions) -> Self {
+        let tuning = options.tuning.unwrap_or_else(|| Tuning::from_budget(options.memory));
+        Self {
+            directory: directory.to_owned(),
+            cache: BlockCache::new(tuning.cache_bytes),
+            tuning,
+            sync: options.sync,
+            block_bytes: options.block_bytes.max(64),
+            next_file: AtomicU64::new(1),
+            failed: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            blocks_read: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+        }
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn cache(&self) -> &BlockCache {
+        &self.cache
+    }
+
+    pub fn tuning(&self) -> &Tuning {
+        &self.tuning
+    }
+
+    /// Vrai si les fichiers doivent être synchronisés sur le disque.
+    pub fn sync(&self) -> bool {
+        self.sync
+    }
+
+    /// Nombre de clés de `width` composants par bloc.
+    pub fn keys_per_block(&self, width: usize) -> usize {
+        (self.block_bytes / (8 * width)).max(2)
+    }
+
+    /// Réserve un numéro de fichier ; aucun numéro n'est attribué deux fois.
+    pub fn allocate_file(&self) -> u64 {
+        self.next_file.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Prochain numéro de fichier (pour le manifeste).
+    pub fn next_file(&self) -> u64 {
+        self.next_file.load(Ordering::Relaxed)
+    }
+
+    /// Reprend la numérotation au-delà de `next` (ouverture d'un magasin existant).
+    pub fn reserve_files_below(&self, next: u64) {
+        self.next_file.fetch_max(next, Ordering::Relaxed);
+    }
+
+    /// Chemin de la tranche triée de numéro `id`.
+    pub fn run_path(&self, id: u64) -> PathBuf {
+        self.directory.join(run_name(id))
+    }
+
+    /// Arme le verrou de défaillance : une lecture a échoué pendant un parcours, dont
+    /// le résultat est donc incomplet. Seule la première erreur est conservée.
+    pub fn fail(&self, error: &StorageError) {
+        let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        if failure.is_none() {
+            *failure = Some(error.to_string());
+        }
+        self.failed.store(true, Ordering::Release);
+    }
+
+    /// Erreur si une lecture a échoué depuis l'ouverture du magasin.
+    pub fn health(&self) -> Result<(), StorageError> {
+        if !self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        Err(StorageError::Corrupted(format!(
+            "lecture impossible dans le répertoire de données ({}) ; le magasin doit être rouvert",
+            failure.as_deref().unwrap_or("cause inconnue")
+        )))
+    }
+
+    pub(crate) fn count_read(&self, blocks: u64, bytes: u64) {
+        self.blocks_read.fetch_add(blocks, Ordering::Relaxed);
+        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_written(&self, bytes: u64) {
+        self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn io_stats(&self) -> IoStats {
+        IoStats {
+            blocks_read: self.blocks_read.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Nom du fichier de la tranche triée de numéro `id`.
+pub fn run_name(id: u64) -> String {
+    format!("run-{id:08}.dat")
+}
+
+/// Numéro de la tranche triée dont `name` est le nom de fichier.
+pub fn parse_run_name(name: &str) -> Option<u64> {
+    name.strip_prefix("run-")?.strip_suffix(".dat")?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_is_split_between_cache_and_writes() {
+        const MIB: usize = 1 << 20;
+        let t = Tuning::from_budget(16 << 20);
+        assert_eq!((t.cache_bytes, t.memory_levels, t.pending_limit), (12 * MIB, 1, 8192));
+        let t = Tuning::from_budget(64 << 20);
+        assert_eq!((t.cache_bytes, t.memory_levels, t.pending_limit), (48 * MIB, 1, 57_344));
+        let t = Tuning::from_budget(256 << 20);
+        assert_eq!((t.cache_bytes, t.memory_levels, t.pending_limit), (192 * MIB, 2, 180_224));
+        let t = Tuning::from_budget(4 << 30);
+        assert_eq!((t.cache_bytes, t.memory_levels, t.io_buffer), (4096 * MIB - 256 * MIB, 2, 512 * 1024));
+        // En deçà du minimum, le minimum s'applique.
+        assert_eq!(Tuning::from_budget(1), Tuning::from_budget(MIN_MEMORY));
+    }
+
+    #[test]
+    fn run_names_round_trip() {
+        assert_eq!(run_name(42), "run-00000042.dat");
+        assert_eq!(parse_run_name("run-00000042.dat"), Some(42));
+        assert_eq!(parse_run_name(&run_name(123_456_789_012)), Some(123_456_789_012));
+        assert_eq!(parse_run_name("run-x.dat"), None);
+        assert_eq!(parse_run_name("wal-1.log"), None);
+    }
+
+    #[test]
+    fn failure_latch_keeps_the_first_error() {
+        let context = DiskContext::new(Path::new("/nulle-part"), &DiskOptions::default());
+        assert!(context.health().is_ok());
+        context.fail(&StorageError::Corrupted("bloc 3".into()));
+        context.fail(&StorageError::Corrupted("bloc 9".into()));
+        let message = context.health().unwrap_err().to_string();
+        assert!(message.contains("bloc 3") && !message.contains("bloc 9"), "{message}");
+    }
+}

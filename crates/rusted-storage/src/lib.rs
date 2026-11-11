@@ -6,7 +6,8 @@
 //! * [`lsm`] : index ordonné en niveaux immuables et partagés ;
 //! * [`state`] : les neuf index d'un instantané et le choix de l'index d'un motif ;
 //! * [`storage`] : instantanés, transactions à écrivain unique ;
-//! * [`persist`] : journal des transactions et points de contrôle sur disque.
+//! * [`persist`] : journal des transactions et points de contrôle sur disque (mode mémoire) ;
+//! * [`disk`] : stockage sur disque à mémoire bornée (mode disque).
 //!
 //! Tout le code est sûr (`unsafe` interdit) et ne dépend que de la bibliothèque
 //! standard.
@@ -15,6 +16,7 @@
 
 pub mod appendvec;
 pub mod dict;
+pub mod disk;
 pub mod hash;
 pub mod id;
 pub mod local;

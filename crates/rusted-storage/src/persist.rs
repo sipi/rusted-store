@@ -89,7 +89,7 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
 /// Poursuit le calcul d'un CRC (valeur interne, initialisée à `!0`).
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
@@ -115,9 +115,9 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Écrivain calculant le CRC de ce qu'il transmet.
-struct CrcWriter<W: Write> {
-    inner: W,
-    crc: u32,
+pub(crate) struct CrcWriter<W: Write> {
+    pub(crate) inner: W,
+    pub(crate) crc: u32,
 }
 
 impl<W: Write> Write for CrcWriter<W> {
@@ -134,11 +134,11 @@ impl<W: Write> Write for CrcWriter<W> {
 
 // ----- encodage ----------------------------------------------------------------------
 
-fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
+pub(crate) fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
-fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
+pub(crate) fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
     let mut buffer = [0u8; 10];
     let mut length = 0;
     loop {
@@ -155,7 +155,7 @@ fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
     out.write_all(&buffer[..length])
 }
 
-fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result<()> {
+pub(crate) fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result<()> {
     put_varint(out, keys.len() as u64)?;
     for key in keys {
         for &component in key {
@@ -165,22 +165,22 @@ fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result
     Ok(())
 }
 
-fn corrupted(message: &str) -> StorageError {
+pub(crate) fn corrupted(message: &str) -> StorageError {
     StorageError::Corrupted(message.to_owned())
 }
 
 /// Lecteur d'une zone d'octets ; toute lecture au-delà de la fin est une corruption.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
 
-    fn take(&mut self, length: usize) -> Result<&'a [u8], StorageError> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], StorageError> {
         let end = self.position.checked_add(length).filter(|&end| end <= self.bytes.len());
         let end = end.ok_or_else(|| corrupted("fin de zone inattendue"))?;
         let slice = &self.bytes[self.position..end];
@@ -188,23 +188,23 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, StorageError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, StorageError> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, StorageError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, StorageError> {
         let bytes = self.take(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, StorageError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, StorageError> {
         let bytes = self.take(8)?;
         let mut array = [0u8; 8];
         array.copy_from_slice(bytes);
         Ok(u64::from_le_bytes(array))
     }
 
-    fn varint(&mut self) -> Result<u64, StorageError> {
+    pub(crate) fn varint(&mut self) -> Result<u64, StorageError> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -217,7 +217,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Nombre d'éléments de `size` octets annoncé ; refusé s'il dépasse ce qui reste.
-    fn count(&mut self, size: usize) -> Result<usize, StorageError> {
+    pub(crate) fn count(&mut self, size: usize) -> Result<usize, StorageError> {
         let count = self.varint()?;
         let remaining = (self.bytes.len() - self.position) as u64;
         if count.checked_mul(size as u64).is_none_or(|total| total > remaining) {
@@ -226,7 +226,7 @@ impl<'a> Reader<'a> {
         Ok(count as usize)
     }
 
-    fn keys<const N: usize>(&mut self) -> Result<Vec<Key<N>>, StorageError> {
+    pub(crate) fn keys<const N: usize>(&mut self) -> Result<Vec<Key<N>>, StorageError> {
         let count = self.count(N * 8)?;
         let mut keys = Vec::with_capacity(count);
         for _ in 0..count {
@@ -239,7 +239,7 @@ impl<'a> Reader<'a> {
         Ok(keys)
     }
 
-    fn is_at_end(&self) -> bool {
+    pub(crate) fn is_at_end(&self) -> bool {
         self.position == self.bytes.len()
     }
 }
@@ -352,7 +352,7 @@ fn read_dictionary(
 
 // ----- modifications -----------------------------------------------------------------
 
-fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
+pub(crate) fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
     put_varint(out, changes.len() as u64)?;
     for change in changes {
         match change {
@@ -382,7 +382,7 @@ fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_changes(reader: &mut Reader<'_>) -> Result<Vec<Change>, StorageError> {
+pub(crate) fn read_changes(reader: &mut Reader<'_>) -> Result<Vec<Change>, StorageError> {
     let count = reader.count(1)?;
     let mut changes = Vec::with_capacity(count);
     for _ in 0..count {
@@ -495,7 +495,7 @@ fn read_checkpoint(
 
 // ----- journal -----------------------------------------------------------------------
 
-fn wal_name(sequence: u64) -> String {
+pub(crate) fn wal_name(sequence: u64) -> String {
     format!("wal-{sequence}.log")
 }
 
