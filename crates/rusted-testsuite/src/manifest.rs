@@ -138,15 +138,27 @@ impl TestCase {
     }
 }
 
-/// Accès aux fichiers des suites de tests.
+/// Accès aux fichiers des suites de tests, et fabrique des magasins des tests.
 pub struct TestFiles {
     root: PathBuf,
+    stores: crate::stores::Stores,
 }
 
 impl TestFiles {
-    /// `root` est le clone local de `w3c/rdf-tests`.
+    /// `root` est le clone local de `w3c/rdf-tests`. Les magasins des tests sont en
+    /// mémoire.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self { root: root.into(), stores: crate::stores::Stores::in_memory() }
+    }
+
+    /// Comme [`TestFiles::new`], les magasins des tests étant en mode disque.
+    pub fn on_disk(root: impl Into<PathBuf>) -> Result<Self, String> {
+        Ok(Self { root: root.into(), stores: crate::stores::Stores::on_disk()? })
+    }
+
+    /// Fabrique des magasins des tests.
+    pub fn stores(&self) -> &crate::stores::Stores {
+        &self.stores
     }
 
     pub fn root(&self) -> &Path {

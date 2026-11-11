@@ -64,8 +64,15 @@ def _which(program):
     return None
 
 
+# Budget mémoire du stockage de rusted-store en mode disque : la valeur par défaut de
+# l'exécutable, répétée ici pour figurer dans le rapport. La variable d'environnement
+# RUSTED_BENCH_DISK_MEMORY la remplace (« 64M » pour mesurer sous un budget plus serré).
+DISK_MEMORY = os.environ.get("RUSTED_BENCH_DISK_MEMORY", "256M")
+
+
 def builtin_specs(root, tools):
-    """Les deux moteurs connus du banc : rusted-store (ce dépôt) et Oxigraph (référence)."""
+    """Les moteurs connus du banc : rusted-store (ce dépôt) dans ses deux modes de stockage,
+    et Oxigraph (référence)."""
     rusted = os.path.join(root, "target", "release", "rusted")
     oxigraph = os.path.join(tools, "bin", "oxigraph")
     bind = "127.0.0.1:{port}"
@@ -79,6 +86,20 @@ def builtin_specs(root, tools):
             version=[rusted, "--version"],
             notes="données en mémoire vive, journal et points de contrôle sur disque ; "
                   "plafond de mémoire par requête de 512 Mio (valeur par défaut du serveur)"),
+        # Le même exécutable en mode disque : un moteur à part entière, sondé et comparé comme
+        # les autres, puisque ses réponses viennent d'un autre stockage. Il n'a pas de mode
+        # sans dossier : là où le banc demande un magasin en mémoire, un dossier neuf en tient
+        # lieu (voir start).
+        "rusted-store-disque": EngineSpec(
+            "rusted-store-disque",
+            serve=[rusted, "serve", "--location", "{dir}", "--storage", "disk", "--storage-memory",
+                   DISK_MEMORY, "--bind", bind, "--timeout", "{timeout}", "--allow-network"],
+            load=[rusted, "load", "--location", "{dir}", "--storage", "disk", "--storage-memory",
+                  DISK_MEMORY, "{file}"],
+            version=[rusted, "--version"],
+            notes="rusted-store en mode disque (--storage disk) : données dans des fichiers lus à la "
+                  "demande, mémoire du stockage bornée à %s (--storage-memory) ; même plafond de "
+                  "mémoire par requête" % DISK_MEMORY),
         "oxigraph": EngineSpec(
             "oxigraph",
             # Sans --timeout-s : cette option crée, pour chaque requête, un fil qui vit toute la

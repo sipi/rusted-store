@@ -12,6 +12,7 @@ pub mod rdf_tests;
 pub mod report;
 pub mod sparql_eval;
 pub mod sparql_tests;
+pub mod stores;
 
 use std::path::PathBuf;
 

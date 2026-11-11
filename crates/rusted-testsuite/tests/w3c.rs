@@ -32,3 +32,32 @@ fn w3c_test_suites() {
     assert!(totals.passed >= 2683, "{} tests réussis seulement", totals.passed);
     assert!(totals.skipped <= 147, "{} tests ignorés", totals.skipped);
 }
+
+/// Les suites SPARQL, les magasins des tests étant en mode disque : même décompte qu'en
+/// mémoire. (Les suites RDF n'emploient pas de magasin.)
+#[test]
+fn w3c_sparql_suites_on_disk() {
+    let root = default_test_root();
+    if !root.is_dir() {
+        eprintln!(
+            "suites W3C absentes de {} : test sans objet (exécuter scripts/fetch-w3c-tests.sh)",
+            root.display()
+        );
+        return;
+    }
+    let in_memory = sparql_tests::run_all(&TestFiles::new(root.clone()), None).expect("suites SPARQL en mémoire");
+    let files = TestFiles::on_disk(root).expect("répertoire temporaire");
+    assert!(files.stores().is_on_disk());
+    let on_disk = sparql_tests::run_all(&files, None).expect("suites SPARQL en mode disque");
+    let failures: Vec<String> = on_disk
+        .failures()
+        .map(|result| match &result.outcome {
+            Outcome::Fail(reason) => format!("{} : {}", result.id, reason.lines().next().unwrap_or_default()),
+            _ => result.id.clone(),
+        })
+        .collect();
+    assert!(failures.is_empty(), "{} échec(s) en mode disque :\n{}", failures.len(), failures.join("\n"));
+    let (memory, disk) = (in_memory.totals(), on_disk.totals());
+    assert_eq!((disk.passed, disk.failed, disk.skipped), (memory.passed, memory.failed, memory.skipped));
+    assert!(disk.passed >= 1000, "{} tests réussis seulement", disk.passed);
+}

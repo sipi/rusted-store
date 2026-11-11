@@ -249,7 +249,10 @@ fn check_response(graph: &Graph, response: &Term, reply: &Reply, variables: &mut
 /// `mf:ProtocolTest` et `mf:GraphStoreProtocolTest` : une suite de requêtes HTTP.
 pub fn http_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, String> {
     let graph = &test.graph;
-    let store = Store::new();
+    // En mode disque, le répertoire du magasin est supprimé à la fin du test, après
+    // l'arrêt du serveur.
+    let (store, _scratch) = files.stores().store()?;
+    let health = store.clone();
     let subject = Term::NamedNode(NamedNode::new_unchecked(test.id.clone()));
     // Graphes nommés présents avant le test.
     for data in graph.objects_of(&subject, &format!("{UT}graphData")) {
@@ -306,6 +309,9 @@ pub fn http_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, String> 
         if let Err(reason) = check_response(graph, response, &reply, &mut variables) {
             return Ok(Outcome::Fail(format!("requête {} ({method} {target}) : {reason}", index + 1)));
         }
+    }
+    if let Err(e) = health.health() {
+        return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
     }
     Ok(Outcome::Pass)
 }
