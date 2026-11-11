@@ -18,6 +18,7 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 | Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP) ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
 | Tests | 240 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident. |
+| Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de triplets, latences médianes de 70 requêtes 3,7 fois (Oxigraph en mémoire) à 7,6 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; ouverture et écritures unitaires plus lentes. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
 Ce qui n'est **pas** fait est listé plus bas, sous « Limites connues ».
@@ -153,8 +154,9 @@ crates/
   rusted-server     serveur HTTP
   rusted-cli        exécutable « rusted », banc de mesure
   rusted-testsuite  harnais des suites de tests du W3C
+bench/              banc comparatif face à un moteur de référence (Python, bibliothèque standard)
 docs/               conception, conformité, performances
-scripts/            mise en place de la chaîne d'outils et des suites de tests
+scripts/            mise en place de la chaîne d'outils et des suites de tests, lancement du banc comparatif
 ```
 
 Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
@@ -166,9 +168,15 @@ cargo test --workspace                      # 240 tests
 scripts/fetch-w3c-tests.sh                  # télécharge w3c/rdf-tests à la révision épinglée
 cargo run -p rusted-testsuite -- all        # 2683 réussis, 0 échec, 147 ignorés
 cargo run --release -p rusted-cli -- bench  # banc de mesure
+scripts/benchmark.sh --quick                # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
 ```
 
 Sans les suites du W3C, `cargo test` passe et signale que le test de conformité est sans objet.
+
+Le banc comparatif ([`bench/`](bench/README.md)) soumet rusted-store et Oxigraph aux mêmes épreuves :
+285 sondes de fonctionnalités, les mêmes requêtes et mises à jour — écrites ou tirées au hasard — dont les
+résultats sont comparés, puis des mesures de chargement, de latence, de débit et d'écriture. Il demande
+`python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
 
 ## Limites connues
 
@@ -181,7 +189,7 @@ Sans les suites du W3C, `cargo test` passe et signale que le test de conformité
   ne l'est jamais : le dictionnaire n'a pas de ramasse-miettes.
 - **Pas de TLS**, ni côté serveur ni pour `SERVICE` et `LOAD` (`https://` est refusé) ; pas d'authentification.
 - **Pas d'inférence** (RDFS, OWL, régimes d'inférence de SPARQL).
-- **RDF/XML en lecture seulement** ; ni JSON-LD ni RDFa.
+- **RDF/XML en lecture seulement** ; ni JSON-LD, ni RDFa, ni N3.
 - **Le plafond de mémoire d'une requête est une estimation, non une mesure.**
   - *Ce qu'il compte* : la requête elle-même (texte, analyse, planification) ; ce que l'évaluation conserve
     (lignes triées, dédoublonnées ou regroupées, tables intermédiaires, nœuds visités par les chemins,
@@ -230,6 +238,8 @@ Sans les suites du W3C, `cargo test` passe et signale que le test de conformité
 | [`docs/05-planification.md`](docs/05-planification.md) | lots, risques, état d'avancement |
 | [`docs/conformite.md`](docs/conformite.md) | rapport de conformité |
 | [`docs/performances.md`](docs/performances.md) | mesures de performance |
+| [`docs/banc-comparatif.md`](docs/banc-comparatif.md) | rapport du banc comparatif face à Oxigraph |
+| [`bench/README.md`](bench/README.md) | méthode et mode d'emploi du banc comparatif |
 
 ## Licence
 

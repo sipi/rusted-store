@@ -411,3 +411,36 @@ n'est pas livré : il remplace l'allocateur global par un compteur, ce qui deman
 coûts unitaires qu'il a servi à fixer sont tenus par les tests de `crates/rusted-store/tests/memory.rs`,
 qui échouent si l'un d'eux est abaissé, et ceux du stockage par `index_memory_follows_the_content` et
 `pending_deletions_are_bounded` (`crates/rusted-storage`).
+
+## 6. Comparaison avec un autre moteur
+
+Les mesures ci-dessus sont prises dans le processus. Le banc comparatif (`scripts/benchmark.sh`,
+[`bench/README.md`](../bench/README.md)) mesure, lui, ce que voit un client HTTP, et soumet Oxigraph 0.5.13 aux
+mêmes épreuves ; rapport d'une exécution : [`banc-comparatif.md`](banc-comparatif.md). Sur un million de
+triplets et la machine du § 1 :
+
+| | rusted-store | Oxigraph, sur disque | Oxigraph, en mémoire |
+|---|---:|---:|---:|
+| Chargement | 1,2 s | 6,3 s | 2,6 s (par HTTP) |
+| Ouverture du serveur sur les données chargées | 247 ms | 42 ms | — |
+| Mémoire résidente en fin de mesures | 141 Mio | 95 Mio | 352 Mio |
+| Latence médiane de 70 requêtes, rapportée à celle de rusted-store (moyenne géométrique) | 1 | 7,6 | 3,7 |
+| Débit à 4 clients | 10 400 requêtes/s | 4 400 | 7 200 |
+| `INSERT DATA` d'un triplet (médiane) | 0,65 ms | 0,16 ms | 0,13 ms |
+
+À lire avec cinq réserves, détaillées dans le rapport.
+
+- **Les durées varient d'une exécution à l'autre.** Une exécution précédente, sur une autre instance du bac à
+  sable, donnait 8,1 et 3,8 pour les rapports de latence, 0,9 s et 4,8 s pour les chargements, 22 ms pour
+  l'ouverture d'Oxigraph. Chargement et ouverture ne sont mesurés qu'une fois par exécution.
+- **La moyenne recouvre des rapports très inégaux.** Leur médiane est de 6,4 (Oxigraph sur disque) et 3,8 (en
+  mémoire). Sur les accès ponctuels ils vont de 1,0 à 3,3 ; quatre requêtes dépassent 100 face à Oxigraph sur
+  disque, deux face à Oxigraph en mémoire, et sans elles la moyenne serait de 6,0 et 3,2.
+- **Les architectures diffèrent.** rusted-store garde tout en mémoire vive et relit son point de contrôle à
+  l'ouverture : son ouverture est plus lente et croît avec les données (CP-08, § 3), sa mémoire résidente
+  dépasse celle d'Oxigraph sur disque.
+- **Les latences comprennent l'aller-retour HTTP et le client**, soit l'essentiel du temps des requêtes
+  ponctuelles : 0,13 à 0,18 ms vues du client, contre une quinzaine de microsecondes dans le processus pour une
+  requête en étoile (§ 2).
+- **Les écritures ne se comparent qu'à garanties égales.** rusted-store synchronise son journal sur disque à
+  chaque transaction ; le banc ne vérifie pas ce que garantit Oxigraph quand il acquitte une écriture.

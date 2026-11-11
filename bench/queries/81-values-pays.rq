@@ -1,0 +1,8 @@
+# title: Effectifs de pays donnés par VALUES, dont un inconnu
+# category: sous-requêtes et construction
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?c (COUNT(?p) AS ?n) WHERE { VALUES ?c { <http://bench.example/country/FR> <http://bench.example/country/DE> <http://bench.example/country/JP> <http://bench.example/country/XX> } OPTIONAL { ?p v:country ?c } } GROUP BY ?c ORDER BY ?c

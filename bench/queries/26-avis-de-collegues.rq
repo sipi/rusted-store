@@ -1,0 +1,11 @@
+# title: Avis rédigés par les collègues d'une personne
+# category: jointures
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?colleague ?product ?rating WHERE {
+  %person% v:worksFor ?org .
+  ?colleague v:worksFor ?org .
+  GRAPH ?g { ?review v:reviewer ?colleague ; v:about ?product ; v:rating ?rating }
+}

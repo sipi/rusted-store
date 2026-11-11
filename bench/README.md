@@ -1,0 +1,245 @@
+# Banc comparatif : complétude, justesse, performances
+
+Ce dossier contient un banc d'essai qui confronte rusted-store à un moteur de référence,
+[Oxigraph](https://github.com/oxigraph/oxigraph), sur trois volets :
+
+| Volet | Question | Moyen |
+|---|---|---|
+| **Complétude** | Quelles fonctionnalités des spécifications sont prises en charge ? | Suites de tests du W3C (rusted-store) ; 285 sondes passées sur chaque moteur |
+| **Justesse** | Les réponses sont-elles les bonnes ? | Mêmes données, mêmes requêtes, mêmes mises à jour sur chaque moteur ; résultats comparés à ceux de la référence |
+| **Performances** | À quelle vitesse, avec quelle mémoire ? | Chargement, ouverture, empreinte, latence de 70 requêtes, débit, écritures |
+
+Le banc est écrit en Python, avec la seule bibliothèque standard. Il ne parle aux moteurs que par
+HTTP (SPARQL Protocol, Graph Store Protocol) : il ne dépend du code d'aucun d'eux, et la comparaison
+des résultats ne fait confiance à aucun.
+
+Un rapport d'exécution est versionné à titre d'exemple : [`docs/banc-comparatif.md`](../docs/banc-comparatif.md).
+
+## Lancer le banc
+
+```sh
+scripts/benchmark.sh              # passe complète : 1 million de triplets, 10 à 20 minutes
+scripts/benchmark.sh --quick      # passe rapide : 100 000 triplets, 1 à 3 minutes
+scripts/benchmark.sh --only justesse --queries 20000    # un seul volet, davantage de requêtes aléatoires
+scripts/benchmark.sh --help       # toutes les options
+```
+
+Le script compile rusted-store en profil `release`, récupère les suites du W3C si elles manquent,
+installe Oxigraph dans `target/banc/outils` (paquet `oxigraph` de PyPI, version épinglée) puis lance
+le pilote `bench/run.py`. Il faut `cargo`, `python3` avec `venv` et `pip` (le banc n'a été essayé
+qu'avec Python 3.11, sous Linux) et, à la première exécution, un accès à `pypi.org`. Sans Oxigraph
+(`OXIGRAPH_VERSION=aucune`, ou installation impossible), la complétude et les performances de
+rusted-store sont mesurées seules.
+
+Sorties, dans `target/banc/resultats/<date>/` (ou `--out`) :
+
+| Fichier | Contenu |
+|---|---|
+| `rapport.md` | le rapport : synthèse, puis une section par volet |
+| `resultats.json` | les mesures brutes |
+| `ecarts/NNN-….txt` | une requête ou une mise à jour par écart de justesse, avec ce que chaque moteur a répondu |
+
+Options principales :
+
+| Option | Rôle | Défaut (rapide / complet) |
+|---|---|---|
+| `--only` | volets à exécuter : `completude`, `justesse`, `performances` | les trois |
+| `--triples` | taille du jeu de données des mesures | 100 000 / 1 000 000 |
+| `--queries` | requêtes aléatoires de la comparaison | 500 / 3 000 |
+| `--updates` | mises à jour aléatoires de la comparaison | 150 / 600 |
+| `--instances` | jeux de paramètres par requête mesurée | 3 / 10 |
+| `--budget` | secondes de mesure par requête et par moteur | 0,3 / 2 |
+| `--clients` | clients simultanés du test de débit (0 : aucun test) | 4 |
+| `--timeout` | délai par requête, en secondes | 30 / 120 |
+| `--seed` | graine de tous les tirages | 1 |
+| `--strict` | comparer les formes lexicales des littéraux, et non leurs valeurs | non |
+| `--engines`, `--reference`, `--engines-file` | choix des moteurs (voir « Ajouter un moteur ») | rusted-store, oxigraph, oxigraph-memoire |
+| `--render resultats.json` | ne rien mesurer : réécrire le rapport à partir de mesures enregistrées | — |
+
+Même graine, mêmes données, mêmes paramètres, mêmes requêtes aléatoires : un écart se rejoue.
+
+## Méthode
+
+### Complétude
+
+**Suites du W3C.** Le harnais du dépôt (`rusted-testsuite`) exécute les suites officielles sur
+rusted-store ; le banc reprend ses décomptes par famille. Oxigraph n'y est pas soumis par ce banc.
+
+**Sondes** (`benchlib/probes.py`). Chaque sonde vérifie une fonctionnalité sur un jeu de données de
+quelques dizaines de triplets et porte son résultat attendu — le plus souvent une requête `ASK` qui
+doit répondre vrai :
+
+```python
+test("STRLEN (en caractères)", 'STRLEN("chat") = 4 && STRLEN("é😀") = 2 && STRLEN("") = 0')
+count("MINUS", "?s a :Person MINUS { ?s :knows ?x }", 1)
+update("COPY", "COPY :g1 TO :g2", 'ASK { GRAPH :g2 { :x :p 1 ; :q "a" } … }')
+```
+
+Elles couvrent les formes de requête, les motifs, les agrégats, les chemins, les fonctions, les
+mises à jour, SPARQL 1.2 et RDF 1.2, les protocoles HTTP et les syntaxes. Les résultats attendus
+viennent de la lecture des spécifications par l'auteur du banc : **une sonde en échec se vérifie
+d'abord contre la spécification**. Un échec n'est pas toujours un défaut de conformité : les sondes
+de formats (lire ou écrire RDF/XML, JSON-LD, N3, exporter le jeu de données) mesurent une couverture
+qu'aucune spécification n'impose, et quelques autres portent sur des points recommandés ou
+facultatifs, ce que dit leur intitulé.
+
+### Justesse
+
+**Données** (`benchlib/datagen.py`). Un générateur déterministe produit un petit monde — personnes,
+organisations, produits, offres, avis répartis dans des graphes nommés — avec des hiérarchies, un
+réseau de connaissances, des nœuds anonymes, des littéraux de tous types, un « zoo » de termes
+inhabituels (chaînes vides ou très longues, caractères hors du plan de base, formes NFC et NFD,
+IRI à caractères réservés, infinis, fuseaux horaires) et, dans un fichier séparé, des énoncés RDF 1.2
+(triplets réifiés, termes-triplets imbriqués, littéraux à direction de base). Les formes lexicales
+des nombres sont choisies pour qu'aucun moteur ne les réécrive.
+
+**Comparaison** (`benchlib/rdf.py`). Les résultats sont lus dans les formats standard (JSON pour
+`SELECT` et `ASK`, N-Triples pour `CONSTRUCT`, N-Quads pour les exports) puis ramenés à une forme
+canonique :
+
+- l'ordre des lignes est ignoré, sauf pour les requêtes dont l'`ORDER BY` fixe un ordre total ;
+- nombres, booléens et `xsd:dateTime` sont comparés par valeur, aux arrondis près (la forme lexicale
+  d'une valeur calculée est libre : `"3.5E0"` et `"3.5"` désignent le même flottant) ;
+- les nœuds anonymes des données portent tous une propriété `v:bid` qui les nomme ; ceux que crée
+  une requête sont appariés par raffinement de leur voisinage, ce qui ne signale jamais à tort
+  deux graphes isomorphes ; deux graphes différents ne peuvent être confondus que si des nœuds
+  anonymes y sont indiscernables par leur voisinage.
+
+**Épreuves.**
+
+1. *Chargement et restitution* : le jeu chargé est exporté et comparé quad à quad.
+2. *Corpus* (`queries/*.rq`) : 70 requêtes écrites à la main, jouées avec plusieurs jeux de paramètres.
+3. *Requêtes aléatoires* (`benchlib/fuzz.py`) : un générateur qui connaît le schéma assemble des motifs
+   connexes et les enrichit d'`OPTIONAL`, `UNION`, `MINUS`, `EXISTS`, `BIND`, `VALUES`, sous-requêtes,
+   chemins, filtres typés, agrégats, `ORDER BY`, `LIMIT`, `CONSTRUCT`, termes-triplets.
+4. *Mises à jour aléatoires* : `INSERT DATA`, `DELETE DATA`, `DELETE`/`INSERT … WHERE` sur des motifs
+   aléatoires, gestion de graphes ; après chacune, les deux magasins sont exportés et comparés.
+
+Le générateur s'interdit ce que les spécifications laissent au choix des moteurs, pour qu'un écart
+soit toujours un écart de justesse : `LIMIT` sans ordre total, tri sur des types sans ordre défini,
+`GROUP_CONCAT`, `SAMPLE`, `RAND`, `NOW`, `UUID`, `DESCRIBE`, forme lexicale d'un nombre calculé,
+copie depuis un graphe absent, existence des graphes vides.
+
+Générateur et données évitent aussi trois comportements propres à Oxigraph, relevés plus bas :
+littéraux numériques réécrits au stockage, doublons des chemins alternatifs, comparaison de booléens.
+Sur ces points la comparaison ne dit donc rien ; ce sont des sondes qui les vérifient.
+
+### Performances
+
+Chaque moteur est mesuré **seul**, dans son mode durable et sa configuration par défaut, par le même
+client HTTP, sur la machine qui exécute le banc (`benchlib/perf.py`). Oxigraph est mesuré deux fois : sur
+disque (`oxigraph`), puis sans stockage, toutes données en mémoire vive (`oxigraph-memoire`) — la
+configuration la plus proche de celle de rusted-store pour les lectures.
+
+1. chargement en masse par la commande du moteur : durée, mémoire résidente au plus haut, taille sur disque ;
+2. ouverture du serveur jusqu'à la première réponse ; mémoire résidente ;
+3. pour chaque requête du corpus : un premier passage dont le résultat est condensé en une
+   empreinte, puis des passages chronométrés (résultat lu en entier, non analysé) pendant la durée
+   fixée par `--budget` ; médiane et 95ᵉ centile ;
+4. débit : les requêtes « interactives » (marquées `mix`) tirées au hasard, à 1 puis `--clients`
+   clients simultanés ;
+5. écritures : `INSERT DATA` d'un triplet (latence), d'un lot de 10 000, puis sa suppression.
+
+Les empreintes sont comparées entre moteurs : une latence n'est rapportée comme comparable que si
+les réponses sont les mêmes. Deux empreintes différentes déclenchent une comparaison directe des
+résultats, qui lève les écarts d'arrondi.
+
+## Lire le rapport
+
+- **Un accord n'est pas une preuve** : deux moteurs peuvent se tromper de la même façon. Les suites
+  du W3C et les sondes, elles, comparent à un résultat attendu.
+- **Un écart n'est pas un verdict** : il désigne une requête où les moteurs divergent. C'est la
+  spécification qui dit lequel a raison — parfois aucun, parfois les deux.
+- **Les latences comprennent l'aller-retour HTTP et le client** (de l'ordre du dixième de
+  milliseconde par requête). Elles dominent les requêtes les plus courtes ; les mesures dans le
+  processus restent celles de `rusted bench` (`docs/performances.md`). Sur une petite machine, le
+  client borne aussi le débit mesuré.
+- **Les architectures diffèrent.** rusted-store garde toutes les données en mémoire vive et relit
+  son point de contrôle à l'ouverture ; Oxigraph lit un stockage sur disque (RocksDB). Empreinte
+  mémoire et durée d'ouverture se lisent avec cela en tête.
+- **Les écritures ne sont comparables qu'à garanties égales.** rusted-store synchronise son journal
+  sur disque à chaque transaction ; le banc ne vérifie pas ce que garantit l'autre moteur.
+- Les données sont synthétiques ; les durées varient d'une exécution à l'autre.
+
+## Étendre le banc
+
+**Ajouter une requête.** Déposer un fichier `.rq` dans `queries/` (ou désigner un autre dossier par
+`--queries-dir`). Les premières lignes sont des commentaires « clé : valeur » :
+
+```sparql
+# title: Offres d'un produit
+# category: accès ponctuels
+# mix: yes        # fait partie du mélange du test de débit
+# ordered: yes    # ORDER BY total : la suite des lignes est comparée
+PREFIX v: <http://bench.example/v#>
+SELECT ?offer ?price WHERE { ?offer v:product %product% ; v:price ?price } ORDER BY ?price ?offer
+```
+
+Paramètres disponibles : `%person%`, `%org%`, `%product%`, `%category%`, `%country%`, `%graph%`
+(IRI tirées dans le jeu de données ; un chiffre final, comme `%person2%`, donne un second tirage),
+`%age%`, `%year%`, `%rating%`, `%lang%`, `%word%`, `%sector%`, `%tag%`. Autres clés : `rdf12: yes`
+(la requête demande les données RDF 1.2) et `compare: no` (résultat non comparable, comme `DESCRIBE`).
+
+**Ajouter une sonde.** Une ligne dans `benchlib/probes.py`, sous la catégorie voulue.
+
+**Ajouter un moteur.** Tout moteur qui sert le SPARQL Protocol et le Graph Store Protocol sur
+`127.0.0.1` peut être comparé. Le décrire dans un fichier JSON passé par `--engines-file`, puis le
+nommer dans `--engines` :
+
+```json
+{
+  "mon-moteur": {
+    "serve": ["/chemin/serveur", "--data", "{dir}", "--port", "{port}"],
+    "load": ["/chemin/chargeur", "--data", "{dir}", "{file}"],
+    "version": ["/chemin/serveur", "--version"],
+    "query": "/sparql", "update": "/update", "store": "/data",
+    "notes": "ce qu'il faut savoir de sa configuration"
+  }
+}
+```
+
+```sh
+scripts/benchmark.sh --engines-file moteurs.json --engines rusted-store,oxigraph,mon-moteur
+```
+
+`{dir}` est un dossier vide que le banc fournit, `{port}` un port libre, `{file}` un fichier
+N-Quads, `{timeout}` le délai par requête. `serve_memory` (facultatif) lance le moteur sans
+stockage ; à défaut, `serve` reçoit un dossier temporaire. Le chemin `store` doit accepter un
+document N-Quads en `POST` et rendre tout le jeu de données en N-Quads sur `GET`. Seuls rusted-store
+et Oxigraph ont été essayés.
+
+## Ce que le banc a appris d'Oxigraph 0.5.13
+
+Relevés en mettant le banc au point, utiles pour lire les rapports ; chacun correspond à une sonde
+ou à une précaution du banc.
+
+| Constat | Conséquence pour le banc |
+|---|---|
+| Les littéraux numériques sont normalisés au stockage : `"01"^^xsd:integer` devient `"1"`, `"12.0"^^xsd:decimal` devient `"12"`, `"7"^^xsd:int` devient `"7"^^xsd:integer`. | Le jeu de données n'emploie que des formes stables ; deux sondes montrent le comportement de chaque moteur. |
+| Un chemin alternatif `(p\|q)` ne rend qu'une solution quand les deux branches mènent au même nœud, là où la spécification (§ 18.4, `AlternativePath` : union) en donne deux. | Le générateur n'engendre pas d'alternative pouvant mener deux fois au même nœud ; deux sondes le vérifient. |
+| `<` et `>` ne sont pas définis sur les booléens. | Le générateur ne compare pas de booléens ; une sonde le vérifie. |
+| `CONSTRUCT` peut écrire plusieurs fois le même triplet. | Les graphes sont comparés comme des ensembles. |
+| `COPY` et `ADD` depuis un graphe absent réussissent même sans `SILENT`, là où rusted-store les refuse ; `MOVE` sans `SILENT` est refusé par les deux moteurs. La spécification admet l'un et l'autre (« the service MAY return failure if the input graph does not exist »). | Le générateur crée d'abord le graphe source. |
+| `COPY`, avec ou sans `SILENT`, et `MOVE SILENT` depuis un graphe absent suppriment la destination ; rusted-store la laisse intacte. Après `COPY` ou `MOVE` depuis un graphe vide, la destination n'existe pas, et `ADD` depuis un graphe vide ne crée pas la sienne ; rusted-store la garde ou la crée, vide. Un graphe vidé par `DELETE` ou `CLEAR` continue d'exister, vide, dans les deux moteurs. | `CREATE` et `CLEAR` sans `SILENT` ne sont tirés qu'après avoir fixé l'existence du graphe, `DROP` toujours avec `SILENT` ; seuls les quads sont comparés, non la liste des graphes vides. |
+| Une mise à jour envoyée par `GET` reçoit la description du service (200) sans être appliquée ; la suite de tests du protocole attend un refus (4xx). | Une sonde. |
+| Un `ORDER BY` sur une variable pouvant prendre tous les nœuds d'un graphe (IRI, nœuds anonymes, littéraux de tous types) a arrêté le serveur une fois (« user-provided comparison function does not correctly implement a total order ») ; non reproduit isolément. | Le générateur ne trie pas de telles variables, dont l'ordre relatif est de toute façon libre ; le pilote relance un serveur qui ne répond plus et le signale. |
+| L'option `--timeout-s` crée un fil d'exécution par requête, qui vit toute la durée du délai : à haut débit, le serveur atteint la limite de fils du système. | Oxigraph est lancé sans cette option ; le délai est tenu par le client, qui relance le serveur. |
+
+## Vérifier le banc lui-même
+
+```sh
+python3 -m unittest discover -s bench     # 16 essais : lecture, forme canonique, isomorphisme, générateurs
+```
+
+La comparaison de résultats est le cœur de la confiance dans le banc : ces essais vérifient qu'elle
+reconnaît deux graphes isomorphes, distingue deux graphes qui ne le sont pas, compare les nombres par
+valeur et les autres littéraux tels qu'ils sont écrits, et que les générateurs sont déterministes.
+
+## Limites
+
+- Les suites du W3C ne sont exécutées que sur rusted-store.
+- Pas de jeu de données réel ni de banc normalisé (BSBM, LUBM, WatDiv) : les données sont celles du
+  générateur, et le banc n'a pas été exécuté au-delà d'un million de triplets.
+- Le client et les serveurs partagent la machine ; aucune mesure en réseau.
+- Pas d'essai d'endurance : le test de débit dure quelques secondes.
+- La mémoire est relevée dans `/proc` (Linux) ; ailleurs, seule la mémoire résidente courante est connue.

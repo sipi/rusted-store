@@ -1,0 +1,8 @@
+# title: Dix meilleurs scores (tri de toute une colonne)
+# category: agrégats
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?p ?s WHERE { ?p v:score ?s } ORDER BY DESC(?s) ?p LIMIT 10

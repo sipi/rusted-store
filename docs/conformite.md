@@ -235,3 +235,33 @@ ne sont pas téléchargées) :
 | `rusted-server` | 38 | HTTP (analyse, corps, réponses, négociation) ; protocoles de bout en bout, dont `SERVICE` et `LOAD` entre deux serveurs ; requêtes refusées pour leur taille (413) ou leur mémoire (503) |
 | `rusted-cli` | 8 | l'exécutable `rusted`, lancé pour de bon — dont deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
 | `rusted-testsuite` | 5 | isomorphisme ; suites W3C |
+
+## 9. Confrontation à un autre moteur
+
+Les suites du W3C comparent rusted-store à des résultats attendus. Le banc comparatif (`scripts/benchmark.sh`,
+[`bench/README.md`](../bench/README.md)) y ajoute deux épreuves indépendantes du harnais, passées par HTTP sur
+rusted-store et sur Oxigraph 0.5.13 ; rapport d'une exécution : [`banc-comparatif.md`](banc-comparatif.md).
+
+- **285 sondes de fonctionnalités**, chacune portant son résultat attendu : 278 réussies. Six des sept autres
+  recoupent des manques déjà documentés : écriture RDF/XML (deux sondes), JSON-LD en lecture et en écriture
+  (trois), références arrière des expressions rationnelles (une, § 7). La septième porte sur N3, format hors du
+  périmètre du projet. Seules les références arrière sont un écart de conformité ; les formats sont une
+  couverture qu'aucune spécification n'impose.
+- **Comparaison différentielle** : mêmes données, mêmes requêtes et mêmes mises à jour sur les deux moteurs,
+  résultats comparés par valeur. Aucun écart sur les 221 requêtes écrites, les 3 000 requêtes et les 600 mises à
+  jour aléatoires du rapport, ni sur deux campagnes plus longues, de 20 000 requêtes et 2 000 mises à jour
+  aléatoires chacune (graines 7 et 11).
+- **Portée de cet accord.** Il vaut pour le générateur et les données tels qu'ils sont versionnés. Leur mise
+  au point avait d'abord fait apparaître des écarts, dont aucun, après examen, ne désignait un défaut de
+  rusted-store : points que les spécifications laissent aux moteurs (ordre entre termes que rien n'ordonne,
+  existence des graphes vides), comportements propres à Oxigraph (littéraux numériques normalisés au stockage,
+  doublons des chemins alternatifs, comparaison de booléens) et une forme de tri qui a une fois arrêté
+  Oxigraph. Le banc évite désormais ces cas (`bench/README.md`, « Ce que le banc a appris d'Oxigraph
+  0.5.13 ») : ils ne sont donc plus couverts par la comparaison, seulement par des sondes et par les suites du
+  W3C. Un accord n'est pas une preuve — deux moteurs peuvent se tromper de la même façon. Un essai a vérifié
+  que l'épreuve est sensible : trois quads altérés dans le jeu d'un seul moteur ont été vus par l'export et par
+  huit requêtes du corpus.
+
+La mise au point des sondes a rappelé qu'elles se vérifient contre la spécification visée : la valeur
+booléenne effective d'un littéral numérique mal formé est « faux » en SPARQL 1.1 et une erreur en SPARQL 1.2
+(§ 17.2.2 ; test `sparql12/expression#not-not`). rusted-store suit SPARQL 1.2.

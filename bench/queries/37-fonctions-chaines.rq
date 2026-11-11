@@ -1,0 +1,11 @@
+# title: Fonctions de chaînes dans le filtre et la projection
+# category: filtres
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?p (UCASE(SUBSTR(?name, 1, 3)) AS ?key) (STRLEN(?name) AS ?len) WHERE {
+  ?p v:email ?e ; v:name ?name
+  FILTER(STRENDS(?e, "@corp.example") && STRLEN(?name) > 12)
+} ORDER BY ?p LIMIT 50

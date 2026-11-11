@@ -1,0 +1,13 @@
+# title: Produits d'un pays vendus sous leur prix de référence
+# category: jointures
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?product ?price (MIN(?offerPrice) AS ?best) WHERE {
+  ?org v:country %country% .
+  ?product v:producer ?org ; v:price ?price .
+  ?offer v:product ?product ; v:price ?offerPrice .
+  FILTER(?offerPrice < ?price)
+} GROUP BY ?product ?price ORDER BY ?best ?product LIMIT 10

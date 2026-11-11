@@ -1,0 +1,14 @@
+# title: Étoile autour d'une personne, avec propriétés facultatives
+# category: accès ponctuels
+# mix: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?name ?age ?country ?employer ?email ?height WHERE {
+  %person% v:name ?name ; v:age ?age ; v:country ?c .
+  ?c rdfs:label ?country .
+  OPTIONAL { %person% v:worksFor ?org . ?org v:name ?employer }
+  OPTIONAL { %person% v:email ?email }
+  OPTIONAL { %person% v:height ?height }
+}

@@ -1,0 +1,10 @@
+# title: Valeurs calculées : arrondi et condition
+# category: sous-requêtes et construction
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?p (ROUND(?price * 1.2) AS ?ttc) (IF(?price > 500, "cher", "abordable") AS ?classe) WHERE {
+  ?p v:category %category% ; v:price ?price
+} ORDER BY ?p

@@ -1,0 +1,10 @@
+# title: Effectif et âges par pays
+# category: agrégats
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?c (COUNT(*) AS ?n) (AVG(?a) AS ?age) (MIN(?a) AS ?youngest) (MAX(?a) AS ?oldest) WHERE {
+  ?p v:country ?c ; v:age ?a
+} GROUP BY ?c ORDER BY DESC(?n) ?c
