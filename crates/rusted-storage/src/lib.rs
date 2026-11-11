@@ -32,4 +32,6 @@ pub use disk::store::open as open_on_disk;
 pub use disk::{DiskOptions, Tuning};
 pub use persist::{PersistOptions, is_memory_store, open as open_persistent};
 pub use state::{GraphSelector, QuadIds, QuadScan, State};
-pub use storage::{Change, CommitHook, Snapshot, Storage, StorageError, Transaction};
+pub use disk::cache::CacheStats;
+pub use disk::context::{DEFAULT_MEMORY, IoStats, MIN_MEMORY};
+pub use storage::{Change, CommitHook, DiskStats, Snapshot, Storage, StorageError, Transaction};

@@ -684,7 +684,8 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
     if directory.join(crate::disk::manifest::FILE_NAME).exists() {
         // Ouvrir ce répertoire ici effacerait ses journaux : il appartient au mode disque.
         return Err(StorageError::Mode(format!(
-            "le répertoire {} contient un magasin en mode disque ; il ne s'ouvre pas en mode mémoire",
+            "le répertoire {} contient un magasin en mode disque ; il ne s'ouvre pas en mode mémoire \
+             (conversion : `rusted dump`, puis `rusted load --storage memory` dans un répertoire neuf)",
             directory.display()
         )));
     }

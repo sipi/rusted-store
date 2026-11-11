@@ -121,6 +121,11 @@ fn load_lines(
         for ids in batch.drain(..) {
             tx.insert(ids);
         }
+        // Mode disque : après une erreur d'écriture, la transaction ne sera pas
+        // validée ; inutile de lire la suite.
+        if tx.has_failed() {
+            break;
+        }
     }
     Ok(count)
 }

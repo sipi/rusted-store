@@ -273,14 +273,23 @@ pub struct DictWriter {
 }
 
 impl DictWriter {
-    /// Erreur d'écriture du dictionnaire sur disque, s'il y en a eu une : l'écrivain
-    /// n'accepte plus rien jusqu'à la réouverture du magasin.
+    /// Erreur d'écriture du dictionnaire sur disque, s'il y en a eu une depuis le
+    /// dernier appel à [`DictWriter::clear_failure`] : des identifiants rendus depuis
+    /// ne désignent rien, et la transaction en cours ne doit pas être validée.
     pub fn failure(&self) -> Option<StorageError> {
         let failure = self.disk.as_ref()?.failure.as_ref()?;
         Some(match failure {
             (true, message) => StorageError::Corrupted(message.clone()),
             (false, message) => StorageError::Io(std::io::Error::other(message.clone())),
         })
+    }
+
+    /// Oublie l'erreur d'écriture : une nouvelle transaction commence. L'écrivain est
+    /// resté cohérent — ce qui n'a pas pu être écrit n'a pas été créé.
+    pub fn clear_failure(&mut self) {
+        if let Some(disk) = &mut self.disk {
+            disk.failure = None;
+        }
     }
 }
 
@@ -369,7 +378,8 @@ pub(crate) struct DiskWriter {
     pub(crate) string_count: u64,
     /// Vrai si l'index de travail diffère de la version publiée.
     pub(crate) unpublished: bool,
-    /// Première erreur d'écriture (données corrompues ou non, message).
+    /// Première erreur d'écriture depuis le début de la transaction (données
+    /// corrompues ou non, message).
     failure: Option<(bool, String)>,
 }
 
@@ -461,16 +471,20 @@ impl DiskWriter {
         Ok(id)
     }
 
-    /// Applique à l'index de travail les couples créés depuis la dernière fois.
+    /// Applique à l'index de travail les couples créés depuis la dernière fois. En
+    /// cas d'erreur d'écriture, ils restent en attente : rien n'est perdu.
     pub(crate) fn apply_fresh(&mut self) -> Result<(), StorageError> {
         if self.fresh.is_empty() {
             return Ok(());
         }
-        let mut pairs: Vec<[u64; 2]> = self.fresh.drain().map(|(hash, id)| [hash, id]).collect();
-        pairs.append(&mut self.collisions);
+        let mut pairs: Vec<[u64; 2]> = self.fresh.iter().map(|(&hash, &id)| [hash, id]).collect();
+        pairs.extend_from_slice(&self.collisions);
         pairs.sort_unstable();
+        self.index.apply(pairs, Vec::new())?;
         self.unpublished = true;
-        self.index.apply(pairs, Vec::new())
+        self.fresh.clear();
+        self.collisions.clear();
+        Ok(())
     }
 
     /// Rend lisible par tous ce que l'écrivain a créé : les textes d'abord, puis
@@ -691,6 +705,12 @@ impl Dictionary {
     /// Graine du hachage des textes (mode disque : conservée par le manifeste).
     pub(crate) fn seed(&self) -> u64 {
         self.seed
+    }
+
+    /// Mode disque : version publiée de l'index `(hachage, identifiant)`.
+    pub(crate) fn disk_index(&self) -> Option<Arc<LsmIndex<2>>> {
+        let disk = self.disk.as_ref()?;
+        Some(Arc::clone(&disk.index.read().unwrap_or_else(|e| e.into_inner())))
     }
 
     /// Mode disque : hachage sous lequel le texte `s` figure dans l'index.
@@ -1777,22 +1797,60 @@ mod tests {
     }
 
     #[test]
-    fn disk_write_errors_latch_the_writer() {
+    fn disk_errors_fail_the_transaction_and_spare_the_writer() {
         let directory = TempDir::new("dico-echec");
         let context = test_context_with(&directory, 1024, tiny(1024, 0));
         let (dictionary, mut writer) = Dictionary::create_on_disk(&context).unwrap();
         let ids = intern_many(&dictionary, &mut writer, 3000, 3000);
         assert!(writer.failure().is_none());
-        // Une page de texte altérée : la comparaison d'un candidat échoue.
+        let fresh = |writer: &mut DictWriter, text: &str| dictionary.interner(writer).string(text);
+
+        // Écritures refusées, comme sur un disque plein : la création de chaînes
+        // échoue dès qu'une page doit être écrite.
+        context.refuse_writes_after(Some(0));
+        let mut failed_at = None;
+        for i in 0..2000 {
+            fresh(&mut writer, &format!("pendant la panne {i}"));
+            if writer.failure().is_some() {
+                failed_at = Some(i);
+                break;
+            }
+        }
+        let failed_at = failed_at.expect("une page devait être écrite");
+        let error = writer.failure().unwrap().to_string();
+        assert!(error.contains("panne simulée"), "{error}");
+        assert!(dictionary.interner(&mut writer).has_failed());
+        // La transaction en échec ne crée plus rien, et rien d'elle n'est publié.
+        assert_eq!(fresh(&mut writer, "encore"), 0);
+        dictionary.publish(&mut writer);
+        assert_eq!(dictionary.lookup_string("pendant la panne 0"), None);
+        assert_eq!(dictionary.lookup_string("encore"), None);
+
+        // Le disque retrouve de la place : la transaction suivante réussit, et les
+        // chaînes déjà créées gardent leurs identifiants.
+        context.refuse_writes_after(None);
+        writer.clear_failure();
+        let first = fresh(&mut writer, "pendant la panne 0");
+        let retried = fresh(&mut writer, &format!("pendant la panne {failed_at}"));
+        let more = intern_many(&dictionary, &mut writer, 6000, 2500);
+        assert!(writer.failure().is_none());
+        assert_eq!(more[..3000], ids[..]);
+        assert_eq!(dictionary.lookup_string("pendant la panne 0"), Some(first));
+        assert_eq!(dictionary.lookup_string(&format!("pendant la panne {failed_at}")), Some(retried));
+        assert_eq!(&*dictionary.text(retried), format!("pendant la panne {failed_at}"));
+        for (i, &id) in more.iter().enumerate().step_by(41) {
+            assert_eq!(&*dictionary.text(id), format!("http://example.org/ressource/{i}"));
+        }
+        // Chaque chaîne n'existe qu'une fois.
+        assert_eq!(dictionary.string_count(), 6000 + failed_at as u64 + 1);
+
+        // Une page de texte altérée : la comparaison d'un candidat échoue, et avec
+        // elle la transaction ; les autres pages restent utilisables.
+        dictionary.publish(&mut writer);
         let path = directory.0.join(FILE_NAME);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[200] ^= 0x01;
         std::fs::write(&path, &bytes).unwrap();
-        let fresh = |writer: &mut DictWriter, text: &str| dictionary.interner(writer).string(text);
-        // Sans rapport avec la page altérée, l'écriture continue.
-        let other = fresh(&mut writer, "sans rapport");
-        assert!(other > *ids.last().unwrap() && writer.failure().is_none());
-        // La table des derniers textes ne suffit plus : ces textes sont relus.
         let mut failed = false;
         for i in 0..200 {
             fresh(&mut writer, &format!("http://example.org/ressource/{i}"));
@@ -1801,11 +1859,9 @@ mod tests {
         assert!(failed, "la page altérée devait être relue");
         let error = writer.failure().unwrap().to_string();
         assert!(error.contains("altérée"), "{error}");
-        assert!(dictionary.interner(&mut writer).has_failed());
-        // L'écrivain n'accepte plus rien ; les lectures des pages saines continuent.
-        assert_eq!(fresh(&mut writer, "encore"), 0);
-        dictionary.publish(&mut writer);
-        assert_eq!(dictionary.lookup_string("encore"), None);
+        writer.clear_failure();
+        let other = fresh(&mut writer, "sans rapport avec la page altérée");
+        assert!(other > 0 && writer.failure().is_none());
         assert_eq!(&*dictionary.text(*ids.last().unwrap()), "http://example.org/ressource/2999");
     }
 

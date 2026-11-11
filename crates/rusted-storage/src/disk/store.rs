@@ -43,7 +43,7 @@
 //! conservés. Sa durée dépend du nombre de tranches et de la longueur du journal, non
 //! du volume des données.
 
-use super::context::{DiskContext, DiskOptions, parse_run_name};
+use super::context::{DiskContext, DiskOptions, MIN_MEMORY, parse_run_name};
 use super::io::{read_exact_at, sync_directory, write_all_at};
 use super::manifest::{self, FAMILIES, INDEXES, IndexState, Manifest, family_slot, index_family, slot};
 use super::run::RunFile;
@@ -517,7 +517,10 @@ impl DiskStore {
         changes: &[Change],
     ) -> Result<(), StorageError> {
         let record = encode_record(dictionary, writer, self.logged, to, changes)?;
-        let written = write_all_at(&self.wal, &record, self.wal_len)
+        let written = self
+            .context
+            .check_write()
+            .and_then(|()| write_all_at(&self.wal, &record, self.wal_len))
             .and_then(|()| if self.context.sync() { self.wal.sync_data() } else { Ok(()) });
         if let Err(error) = written {
             // Efface l'enregistrement partiel : la transaction n'est pas validée.
@@ -617,17 +620,25 @@ impl DiskStore {
             markers,
         };
         let temporary = self.directory.join(manifest::TEMPORARY_NAME);
-        let prepared = (|| -> io::Result<()> {
+        let installed = (|| -> io::Result<()> {
+            self.context.check_write()?;
             let mut file = File::create(&temporary)?;
             file.write_all(&manifest.encode())?;
             if sync {
                 file.sync_all()?;
             }
-            Ok(())
+            drop(file);
+            self.reached(Step::ManifestReady);
+            fs::rename(&temporary, self.directory.join(manifest::FILE_NAME))
         })();
-        prepared.map_err(|e| before(e.into()))?;
-        self.reached(Step::ManifestReady);
-        fs::rename(&temporary, self.directory.join(manifest::FILE_NAME)).map_err(|e| before(e.into()))?;
+        if let Err(error) = installed {
+            // L'ancien manifeste reste en vigueur : le segment préparé et le manifeste
+            // inachevé ne servent à rien.
+            drop(wal);
+            let _ = fs::remove_file(self.directory.join(wal_name(segment)));
+            let _ = fs::remove_file(&temporary);
+            return Err(before(error.into()));
+        }
         self.reached(Step::ManifestInstalled);
 
         // Le nouveau manifeste fait foi.
@@ -749,6 +760,13 @@ pub fn open_with_probe(directory: &Path, options: &DiskOptions) -> Result<(Stora
 }
 
 fn open_probed(directory: &Path, options: &DiskOptions, probe: Option<Arc<Probe>>) -> Result<Storage, StorageError> {
+    if options.tuning.is_none() && options.memory < MIN_MEMORY {
+        return Err(StorageError::Options(format!(
+            "le budget mémoire du stockage en mode disque est de {} octets ; le minimum est de {} Mio",
+            options.memory,
+            MIN_MEMORY >> 20
+        )));
+    }
     fs::create_dir_all(directory)?;
     let lock = lock_directory(directory)?;
     let context = Arc::new(DiskContext::new(directory, options));
@@ -1095,6 +1113,21 @@ mod tests {
     /// Suite aléatoire de transactions, d'abandons, de points de contrôle, de
     /// compactages et de réouvertures, comparée à un modèle.
     fn scenario(seed: u64, tunings: &[Tuning], rounds: usize, checkpoint_wal_bytes: u64) -> Coverage {
+        scenario_with_faults(seed, tunings, rounds, checkpoint_wal_bytes, false).0
+    }
+
+    /// Comme [`scenario`] ; avec `faults`, les écritures de fichier d'une transaction
+    /// sur trois échouent à partir d'un instant quelconque, comme sur un disque qui se
+    /// remplit. Renvoie aussi le nombre de validations refusées et le nombre de celles
+    /// qui ont abouti malgré une panne.
+    fn scenario_with_faults(
+        seed: u64,
+        tunings: &[Tuning],
+        rounds: usize,
+        checkpoint_wal_bytes: u64,
+        faults: bool,
+    ) -> (Coverage, usize, usize) {
+        let (mut refused, mut survived) = (0usize, 0usize);
         let mut coverage = Coverage::default();
         let dir = TempDir::new("disque-scenario");
         let options_for = |tuning: Tuning| DiskOptions { checkpoint_wal_bytes, ..options(tuning) };
@@ -1103,6 +1136,10 @@ mod tests {
         let mut model = Model::default();
         let mut next_quad = 0usize;
         for round in 0..rounds {
+            let faulty = faults && rng.below(3) == 0;
+            if faulty {
+                storage.disk_context().unwrap().refuse_writes_after(Some(rng.below(60)));
+            }
             let mut tx = storage.transaction();
             let mut next = model.clone();
             for _ in 0..1 + rng.below(3) {
@@ -1159,13 +1196,24 @@ mod tests {
             if rng.below(10) == 0 {
                 tx.compact();
             }
-            assert!(!tx.has_failed());
+            assert!(faulty || !tx.has_failed());
             if rng.below(6) == 0 {
                 tx.rollback();
             } else {
-                tx.commit().unwrap_or_else(|error| panic!("validation du tour {round} : {error}"));
-                model = next;
+                match tx.commit() {
+                    Ok(()) => {
+                        survived += usize::from(faulty);
+                        model = next;
+                    }
+                    // Une validation refusée ne laisse rien de la transaction.
+                    Err(error) if faulty => {
+                        assert!(error.to_string().contains("panne simulée"), "tour {round} : {error}");
+                        refused += 1;
+                    }
+                    Err(error) => panic!("validation du tour {round} : {error}"),
+                }
             }
+            storage.disk_context().unwrap().refuse_writes_after(None);
             assert_eq!(content(&storage), model.lines(), "contenu après le tour {round} (graine {seed})");
             match rng.below(12) {
                 0 => assert!(storage.checkpoint().unwrap()),
@@ -1187,7 +1235,7 @@ mod tests {
             let storage = open(&dir.0, &options_for(tuning)).unwrap();
             assert_eq!(content(&storage), model.lines());
         }
-        coverage
+        (coverage, refused, survived)
     }
 
     #[test]
@@ -1210,6 +1258,73 @@ mod tests {
         assert!(fourth.with_journal >= 10 && fourth.with_uneven_markers >= 10, "{fourth:?}");
     }
 
+    #[test]
+    fn write_errors_fail_the_transaction_only() {
+        // Des écritures refusées à un instant quelconque d'une transaction sur trois :
+        // dans une fusion, dans le fichier des textes, dans le journal, dans le
+        // manifeste. La transaction échoue en entier ou aboutit en entier, et le
+        // magasin continue de servir, d'écrire et de se rouvrir.
+        let mut totals = (0, 0);
+        for (seed, tuning) in [(11, tiny(1, 8, 16, 40)), (12, tiny(2, 4, 8, 6)), (13, tiny(1, 16, 32, 64)), (14, tiny(1, 4096, 4096, 4096))] {
+            let (coverage, refused, survived) = scenario_with_faults(seed, &[tuning], 150, 64 << 20, true);
+            assert!(coverage.reopenings >= 15, "{coverage:?}");
+            assert!(refused >= 5, "graine {seed} : {refused} validations refusées seulement");
+            totals = (totals.0 + refused, totals.1 + survived);
+        }
+        // Certaines pannes surviennent après l'enregistrement de journal, ou jamais :
+        // la transaction est alors acquise, et le manifeste refait plus tard.
+        assert!(totals.0 >= 40 && totals.1 >= 5, "{totals:?}");
+    }
+
+    #[test]
+    fn a_full_disk_refuses_writes_and_keeps_serving() {
+        let dir = TempDir::new("disque-plein");
+        let options = options(tiny(1, 8, 16, 60));
+        let storage = open(&dir.0, &options).unwrap();
+        let context = Arc::clone(storage.disk_context().unwrap());
+        let mut model = Model::default();
+        let mut tx = storage.transaction();
+        for n in 0..120 {
+            insert(&mut tx, &mut model, n);
+        }
+        tx.commit().unwrap();
+        let before = model.lines();
+        context.refuse_writes_after(Some(0));
+        // Petite transaction : le journal ne peut pas être écrit.
+        let mut tx = storage.transaction();
+        insert(&mut tx, &mut model.clone(), 500);
+        let error = tx.commit().unwrap_err().to_string();
+        assert!(error.contains("panne simulée"), "{error}");
+        // Grosse transaction : une fusion échoue en cours de route.
+        let mut tx = storage.transaction();
+        let mut ignored = model.clone();
+        for n in 600..900 {
+            insert(&mut tx, &mut ignored, n);
+        }
+        assert!(tx.has_failed());
+        assert!(tx.commit().is_err());
+        // Point de contrôle et compactage échouent de même.
+        assert!(storage.checkpoint().is_err());
+        let mut tx = storage.transaction();
+        tx.compact();
+        assert!(tx.commit().is_err());
+        // Les lectures continuent, sur l'état de la dernière transaction acquittée.
+        assert_eq!(content(&storage), before);
+        assert!(storage.health().is_ok());
+        // De la place revient : les écritures reprennent, sans réouverture.
+        context.refuse_writes_after(None);
+        let mut tx = storage.transaction();
+        for n in 600..700 {
+            insert(&mut tx, &mut model, n);
+        }
+        tx.commit().unwrap();
+        assert!(storage.checkpoint().unwrap());
+        assert_eq!(content(&storage), model.lines());
+        drop(storage);
+        check_files(&dir.0);
+        assert_eq!(content(&open(&dir.0, &options).unwrap()), model.lines());
+    }
+
     /// Campagne longue, hors de la suite ordinaire :
     /// `cargo test -p rusted-storage --lib many_seeds -- --ignored`.
     #[test]
@@ -1221,6 +1336,8 @@ mod tests {
             scenario(seed, &[tuning], 120, if seed % 4 == 0 { 400 } else { 64 << 20 });
             // Réglages changeant d'une ouverture à l'autre (nombre de niveaux volatils).
             scenario(seed + 1000, &[tunings[(seed % 5) as usize], tunings[((seed + 3) % 5) as usize]], 100, 64 << 20);
+            // Pannes d'écriture.
+            scenario_with_faults(seed + 2000, &[tuning], 120, 64 << 20, true);
         }
     }
 
@@ -1471,7 +1588,12 @@ mod tests {
         }
         tx.commit().unwrap();
         let old = storage.snapshot();
-        let old_files = run_files(&dir.0);
+        // Les tranches des index de quads : ce que l'instantané retient. (Le
+        // dictionnaire, lui, se lit toujours dans sa dernière version publiée.)
+        let old_manifest = Manifest::read(&dir.0).unwrap().unwrap();
+        let old_files: BTreeSet<u64> =
+            old_manifest.indexes[..slot::DICTIONARY].iter().flat_map(IndexState::files).collect();
+        assert!(old_files.len() >= 3);
         let old_quads: Vec<_> = old.state().quads().collect();
         // Tout est réécrit : suppressions, ajouts, compactage, point de contrôle.
         let mut tx = storage.transaction();

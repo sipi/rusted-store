@@ -288,6 +288,20 @@ impl State {
         self.graphs.compact()
     }
 
+    /// Nombre de tranches triées (fichiers) des index (mode disque).
+    pub fn run_count(&self) -> usize {
+        self.spo.runs().count()
+            + self.pos.runs().count()
+            + self.osp.runs().count()
+            + self.gspo.runs().count()
+            + self.gpos.runs().count()
+            + self.gosp.runs().count()
+            + self.spog.runs().count()
+            + self.posg.runs().count()
+            + self.ospg.runs().count()
+            + self.graphs.runs().count()
+    }
+
     /// Nombre maximal de niveaux non vides parmi les index.
     pub fn max_level_count(&self) -> usize {
         [

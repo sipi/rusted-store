@@ -124,6 +124,7 @@ pub struct DiskContext {
     directory: PathBuf,
     cache: BlockCache,
     tuning: Tuning,
+    memory: u64,
     sync: bool,
     sync_files: bool,
     checkpoint_wal_bytes: u64,
@@ -131,6 +132,9 @@ pub struct DiskContext {
     next_file: AtomicU64,
     failed: AtomicBool,
     failure: Mutex<Option<String>>,
+    /// Essais : nombre d'écritures de fichier encore acceptées avant qu'elles
+    /// n'échouent toutes, comme sur un disque plein (`u64::MAX` : jamais).
+    writes_left: AtomicU64,
     blocks_read: AtomicU64,
     bytes_read: AtomicU64,
     bytes_written: AtomicU64,
@@ -143,6 +147,7 @@ impl DiskContext {
             directory: directory.to_owned(),
             cache: BlockCache::new(tuning.cache_bytes),
             tuning,
+            memory: options.memory.max(MIN_MEMORY),
             sync: options.sync,
             sync_files: options.sync_files,
             checkpoint_wal_bytes: options.checkpoint_wal_bytes,
@@ -150,6 +155,7 @@ impl DiskContext {
             next_file: AtomicU64::new(1),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
+            writes_left: AtomicU64::new(u64::MAX),
             blocks_read: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -166,6 +172,34 @@ impl DiskContext {
 
     pub fn tuning(&self) -> &Tuning {
         &self.tuning
+    }
+
+    /// Essais : fait échouer toutes les écritures de fichier après `accepted` écritures
+    /// encore réussies, comme sur un disque qui se remplit ; `None` rétablit les
+    /// écritures.
+    #[doc(hidden)]
+    pub fn refuse_writes_after(&self, accepted: Option<u64>) {
+        self.writes_left.store(accepted.unwrap_or(u64::MAX), Ordering::Release);
+    }
+
+    /// Erreur si les écritures sont refusées ; consultée avant chaque écriture de
+    /// fichier.
+    #[inline]
+    pub(crate) fn check_write(&self) -> std::io::Result<()> {
+        let left = self.writes_left.load(Ordering::Relaxed);
+        if left == u64::MAX {
+            return Ok(());
+        }
+        if left == 0 {
+            return Err(std::io::Error::other("écriture refusée (panne simulée)"));
+        }
+        self.writes_left.store(left - 1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Budget mémoire du stockage, en octets.
+    pub fn memory_budget(&self) -> u64 {
+        self.memory
     }
 
     /// Vrai si le journal est synchronisé à chaque validation.

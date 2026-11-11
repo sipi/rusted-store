@@ -703,6 +703,7 @@ impl<const N: usize> RunWriter<N> {
         let crc = crc32(&self.block);
         self.block.extend_from_slice(&crc.to_le_bytes());
         let block = std::mem::take(&mut self.block);
+        self.context.check_write()?;
         self.out()?.write_all(&block)?;
         self.written += block.len() as u64;
         self.block = block;
@@ -770,6 +771,7 @@ impl<const N: usize> RunWriter<N> {
 
         let (id, path, mut out) = self.open.take().expect("fichier ouvert dès la première clé");
         let finished = (|| -> Result<File, StorageError> {
+            self.context.check_write()?;
             out.write_all(&tail)?;
             let file = out.into_inner().map_err(|e| StorageError::Io(e.into_error()))?;
             write_all_at(&file, &header, 0)?;

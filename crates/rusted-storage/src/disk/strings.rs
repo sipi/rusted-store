@@ -246,10 +246,18 @@ impl StringFile {
     /// fichier et ouvre la suivante.
     fn finish_page(&self, writer: &mut StringWriter) -> Result<(), StorageError> {
         debug_assert!(writer.buffer.len() <= PAGE_CAPACITY);
+        let filled = writer.buffer.len();
         writer.buffer.resize(PAGE_CAPACITY, 0);
         let trailer = hex_crc(&writer.buffer);
         writer.buffer.extend_from_slice(&trailer);
-        write_all_at(&self.file, &writer.buffer, writer.page * PAGE as u64)?;
+        let written =
+            self.context.check_write().and_then(|()| write_all_at(&self.file, &writer.buffer, writer.page * PAGE as u64));
+        if let Err(error) = written {
+            // La page reste en cours, telle qu'elle était : l'écriture pourra être
+            // retentée.
+            writer.buffer.truncate(filled);
+            return Err(error.into());
+        }
         self.context.count_written(PAGE as u64);
         writer.buffer.clear();
         self.start_page(writer, writer.page + 1);
@@ -298,6 +306,7 @@ impl StringFile {
         let trailer = hex_crc(&block);
         block.extend_from_slice(&trailer);
         let id = writer.page * PAGE as u64;
+        self.context.check_write()?;
         write_all_at(&self.file, &block, id)?;
         self.context.count_written(block.len() as u64);
         self.start_page(writer, writer.page + pages as u64);
@@ -321,6 +330,7 @@ impl StringFile {
     /// dernière page, à consigner dans le manifeste.
     pub fn sync(&self, writer: &StringWriter) -> Result<(u64, u32), StorageError> {
         let start = writer.page * PAGE as u64;
+        self.context.check_write()?;
         write_all_at(&self.file, &writer.buffer, start)?;
         // Un bloc long laisse le fichier à une frontière de page ; rien ne doit suivre.
         self.file.set_len(writer.end())?;

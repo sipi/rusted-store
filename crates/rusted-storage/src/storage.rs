@@ -8,7 +8,8 @@
 //!   dictionnaire inutilisés.
 
 use crate::dict::{DictWriter, Dictionary, Interner};
-use crate::disk::context::DiskContext;
+use crate::disk::cache::CacheStats;
+use crate::disk::context::{DiskContext, IoStats};
 use crate::id::{self, Id};
 use crate::lsm::Key;
 use crate::state::{GraphSelector, QuadIds, State};
@@ -25,6 +26,8 @@ pub enum StorageError {
     Locked(std::path::PathBuf),
     /// Le répertoire de données appartient à l'autre mode de stockage.
     Mode(String),
+    /// Réglage d'ouverture refusé (budget mémoire trop petit, par exemple).
+    Options(String),
 }
 
 impl fmt::Display for StorageError {
@@ -36,6 +39,7 @@ impl fmt::Display for StorageError {
                 write!(f, "le répertoire {} est déjà ouvert par un autre processus", path.display())
             }
             StorageError::Mode(message) => write!(f, "mode de stockage : {message}"),
+            StorageError::Options(message) => write!(f, "réglage refusé : {message}"),
         }
     }
 }
@@ -163,6 +167,25 @@ pub struct Storage {
     limits: Limits,
 }
 
+/// Mesures d'un magasin en mode disque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskStats {
+    /// Budget mémoire du stockage, en octets.
+    pub memory_budget: u64,
+    /// Taille des fichiers du répertoire de données, en octets.
+    pub file_bytes: u64,
+    /// Nombre de tranches triées (fichiers d'index) de l'état courant.
+    pub run_files: usize,
+    /// Plus grand nombre de niveaux non vides parmi les index.
+    pub max_levels: usize,
+    /// Entrées d'index tenues en mémoire seulement : ce que le journal protège.
+    pub volatile_entries: usize,
+    /// Capacité, occupation et activité du cache de blocs.
+    pub cache: CacheStats,
+    /// Lectures et écritures de fichiers depuis l'ouverture.
+    pub io: IoStats,
+}
+
 /// Vue immuable et cohérente du magasin.
 #[derive(Clone)]
 pub struct Snapshot {
@@ -237,6 +260,28 @@ impl Storage {
         }
     }
 
+    /// Mesures du mode disque ; `None` pour un magasin en mémoire.
+    pub fn disk_stats(&self) -> Option<DiskStats> {
+        use crate::storage::Family::{Default, Graphs, Named};
+        let context = self.disk.as_ref()?;
+        let snapshot = self.snapshot();
+        let state = snapshot.state();
+        let dictionary = self.dictionary.disk_index();
+        let file_bytes = std::fs::read_dir(context.directory()).map_or(0, |entries| {
+            entries.flatten().filter_map(|entry| entry.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+        });
+        Some(DiskStats {
+            memory_budget: context.memory_budget(),
+            file_bytes,
+            run_files: state.run_count() + dictionary.as_ref().map_or(0, |index| index.runs().count()),
+            max_levels: state.max_level_count().max(dictionary.as_ref().map_or(0, |index| index.level_count())),
+            volatile_entries: [Default, Named, Graphs].into_iter().map(|family| state.volatile_len(family)).sum::<usize>()
+                + dictionary.as_ref().map_or(0, |index| index.volatile_len()),
+            cache: context.cache().stats(),
+            io: context.io_stats(),
+        })
+    }
+
     /// Installe le destinataire des transactions validées.
     pub fn set_commit_hook(&self, hook: Option<Box<dyn CommitHook>>) {
         self.lock_writer().hook = hook;
@@ -292,7 +337,9 @@ impl Storage {
 
     /// Ouvre une transaction d'écriture ; attend la fin de la transaction en cours.
     pub fn transaction(&self) -> Transaction<'_> {
-        let writer = self.lock_writer();
+        let mut writer = self.lock_writer();
+        // L'échec d'une transaction précédente ne condamne pas celle-ci.
+        writer.dict_writer.clear_failure();
         let state = State::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
         let record = writer.hook.is_some();
         Transaction {
@@ -602,6 +649,15 @@ impl<'a> Transaction<'a> {
             self.failure = Some(error);
         }
         if self.storage.disk.is_some() {
+            // L'index du dictionnaire se compacte de même, une fois ses couples récents
+            // appliqués.
+            self.storage.dictionary.publish(&mut self.writer.dict_writer);
+            if let Some(disk) = self.writer.dict_writer.disk.as_deref_mut() {
+                disk.unpublished = true;
+                if let Err(error) = disk.index.compact() {
+                    self.failure.get_or_insert(error);
+                }
+            }
             // Les fichiers ont changé : la validation doit écrire le manifeste.
             self.dirty = true;
         }
