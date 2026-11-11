@@ -1,0 +1,237 @@
+# Rapport de conformité
+
+> Résultats de l'exécution des suites de tests du W3C par le harnais `rusted-testsuite`. Ce rapport se
+> régénère : `scripts/fetch-w3c-tests.sh`, puis `cargo run -p rusted-testsuite -- all`.
+
+## 1. Synthèse
+
+| | Tests | Réussis | Échecs | Ignorés |
+|---|---:|---:|---:|---:|
+| RDF 1.1 — N-Triples, N-Quads, Turtle, TriG, RDF/XML | 1041 | 993 | 0 | 48 |
+| RDF 1.2 — N-Triples, N-Quads, Turtle, TriG, RDF/XML | 380 | 351 | 0 | 29 |
+| SPARQL 1.0 — syntaxe, évaluation | 487 | 487 | 0 | 0 |
+| SPARQL 1.1 — syntaxe, évaluation, mises à jour, formats de résultats, fédération, protocoles HTTP | 651 | 581 | 0 | 70 |
+| SPARQL 1.2 — syntaxe, évaluation, termes-triplets, direction de base | 271 | 271 | 0 | 0 |
+| **Total** | **2830** | **2683** | **0** | **147** |
+
+Tous les tests exécutés réussissent. Les 147 tests ignorés portent tous sur l'**inférence**, hors du
+périmètre du projet (document 1, § 1.5) :
+
+- 77 tests de sémantique RDF (`rdf11/rdf-mt` : 48 ; `rdf12/rdf-semantics` : 29) — conséquence logique
+  simple, RDF, RDFS ;
+- 70 tests des régimes d'inférence de SPARQL 1.1 (`sparql11/entailment`).
+
+Référentiel : dépôt `w3c/rdf-tests`, révision `202a74e`, épinglée par `scripts/fetch-w3c-tests.sh`.
+Le détail par suite figure au § 6.
+
+## 2. Ce que vérifie chaque type de test
+
+| Type de test | Vérification |
+|---|---|
+| Syntaxe RDF positive / négative | Le document est accepté / rejeté par l'analyseur. |
+| Évaluation RDF (`…Eval`) | Le graphe ou le jeu de données lu est **isomorphe** à celui du fichier N-Triples ou N-Quads attendu (les nœuds anonymes sont appariés). |
+| Syntaxe SPARQL positive / négative (requêtes, mises à jour) | Le texte est accepté / rejeté. |
+| `QueryEvaluationTest` | La requête est évaluée sur un magasin neuf chargé des données du test. `SELECT` : même multiensemble de solutions à une bijection des nœuds anonymes près, dans le même ordre si la requête comporte `ORDER BY`. `ASK` : même booléen. `CONSTRUCT`, `DESCRIBE` : graphe isomorphe. Les résultats attendus sont lus aux formats XML, JSON, TSV, Turtle, RDF/XML. |
+| `UpdateEvaluationTest` | Après la mise à jour, graphe par défaut et graphes nommés isomorphes à ceux attendus ; la liste des graphes nommés est comparée quand le manifeste la donne. |
+| `CSVResultFormatTest` | La sortie CSV produite est comparée au fichier attendu. |
+| Fédération (`SERVICE`) | Chaque point d'accès du test est un magasin distinct, interrogé à travers l'interface de service. |
+| `ProtocolTest` (34), `GraphStoreProtocolTest` (13) | Les requêtes HTTP décrites par le manifeste sont envoyées, par TCP, à un **serveur `rusted-server` réel** démarré pour chaque test avec un magasin neuf ; le harnais vérifie l'état de la réponse, la nature du résultat, la valeur des `ASK`, les en-têtes attendus et le graphe du corps (à isomorphisme près). |
+| `ServiceDescriptionTest` (3) | Voir § 4, point 6. |
+
+## 3. Statut d'approbation des tests
+
+Le harnais exécute tous les tests listés par les manifestes (`mf:entries`), quel que soit leur statut.
+
+| Statut dans les manifestes | Réussis | Échecs | Ignorés |
+|---|---:|---:|---:|
+| `Approved` | 1823 | 0 | 109 |
+| `Proposed` | 357 | 0 | 0 |
+| sans statut | 503 | 0 | 0 |
+| `NotClassified` (sémantique RDF) | 0 | 0 | 38 |
+
+Quelques tests figurent dans les dossiers sans être listés par leur manifeste (mis en commentaire par
+le groupe de travail : `rdfms-xml-literal-namespaces-test001/002`, `dawg-optional-filter-005-simplified`,
+`head_non_existing_direct`) : ils ne sont pas exécutés.
+
+## 4. Tolérances du harnais
+
+Pour qu'un taux de 100 % ne soit pas lu au-delà de ce qu'il établit, voici ce que le harnais admet.
+
+1. **Forme lexicale des nombres calculés.** Les nombres produits par un calcul (somme, moyenne,
+   conversion) sont comparés **par valeur**. Les fichiers attendus ne s'accordent pas entre eux sur la
+   forme lexicale (`"2100"^^xsd:double` ici, `"2.5E0"` là) et la spécification ne l'impose pas. En
+   mode strict (`RUSTED_TEST_STRICT=1`, comparaison terme à terme), 15 tests diffèrent sur ce seul
+   point : `expr-ops` (`add-`, `subtract-`, `multiply-`, `divide-numbers-cast`, `unminus-2`),
+   `aggregates` (`agg-avg-02`, `agg-err-02`, `agg-avg-distinct`, `agg-sum-distinct`), `cast`
+   (`cast-float`, `cast-double`, `cast-decimal`), `tsv03`, `plus-1-corrected`, `coalesce01`.
+2. **Nœuds anonymes.** Graphes et solutions sont comparés à une bijection près des nœuds anonymes.
+3. **IRI de base.** Les fichiers de test sont lus avec pour base
+   `https://w3c.github.io/rdf-tests/<chemin relatif>`, comme le prescrivent les manifestes.
+4. **Graphes vides après mise à jour.** Quand l'état attendu est donné par un fichier TriG ou N-Quads,
+   qui ne peut pas représenter un graphe vide, la liste des graphes nommés n'est pas comparée.
+5. **Protocoles.** Les chemins des manifestes sont transposés à ceux du serveur (`/gsp` → `/store` ;
+   `/sparql/` tel quel) et l'en-tête `Host` vaut `www.example`, comme l'autorisent les manifestes.
+6. **Description de service.** Les trois tests ne sont décrits que par leur intitulé. Le harnais
+   vérifie : qu'un `GET` sans paramètre sur le point d'accès rend du RDF (`returns-rdf`) ; qu'il
+   contient `?service sd:endpoint <point d'accès>` (`has-endpoint-triple`) ; qu'il n'emploie de
+   l'espace de noms `sd:` que des termes du vocabulaire et respecte les domaines et codomaines des
+   propriétés employées (`conforms-to-schema`). Cette dernière vérification est définie par le projet,
+   non par le W3C.
+7. **Délai et paniques.** Chaque évaluation est bornée à 20 s ; une panique du moteur compte pour un
+   échec du test.
+
+## 5. Sensibilité du harnais
+
+Un harnais qui ne saurait pas échouer ne prouverait rien. Deux vérifications ont été faites, en
+altérant volontairement le système testé puis en rétablissant le code.
+
+**Évaluation SPARQL** — résultats du moteur altérés avant comparaison (sur les 1289 tests d'évaluation
+et de syntaxe alors exécutés) :
+
+| Altération | Tests en échec |
+|---|---:|
+| aucune | 0 |
+| une solution retirée | 580 |
+| une solution dupliquée | 578 |
+| un terme remplacé | 575 |
+| ordre des solutions inversé | 42 (l'ordre n'est comparé que pour les requêtes à `ORDER BY`) |
+
+**Protocoles HTTP** — serveur altéré (50 tests) :
+
+| Altération du serveur | Tests en échec |
+|---|---:|
+| jeu de données du protocole ignoré | 9 |
+| création de graphe annoncée par 204 au lieu de 201 | 4 |
+| `GET` rendant toujours le graphe par défaut | 7 |
+| type de contenu des requêtes non vérifié | 1 |
+| plusieurs opérations admises dans une requête HTTP | 2 |
+| IRI de base absente des mises à jour | 1 |
+| description de service sans le point d'accès | 2 |
+| `POST` remplaçant le graphe au lieu de le compléter | 2 |
+
+## 6. Détail par suite
+
+| Suite | Réussis | Échecs | Ignorés | Taux |
+|---|---:|---:|---:|---:|
+| `rdf/rdf11/rdf-mt` | 0 | 0 | 48 | 100.0 % |
+| `rdf/rdf11/rdf-n-quads` | 87 | 0 | 0 | 100.0 % |
+| `rdf/rdf11/rdf-n-triples` | 70 | 0 | 0 | 100.0 % |
+| `rdf/rdf11/rdf-trig` | 357 | 0 | 0 | 100.0 % |
+| `rdf/rdf11/rdf-turtle` | 313 | 0 | 0 | 100.0 % |
+| `rdf/rdf11/rdf-xml` | 166 | 0 | 0 | 100.0 % |
+| `rdf/rdf12/rdf-n-quads` | 72 | 0 | 0 | 100.0 % |
+| `rdf/rdf12/rdf-n-triples` | 75 | 0 | 0 | 100.0 % |
+| `rdf/rdf12/rdf-semantics` | 0 | 0 | 29 | 100.0 % |
+| `rdf/rdf12/rdf-trig` | 64 | 0 | 0 | 100.0 % |
+| `rdf/rdf12/rdf-turtle` | 109 | 0 | 0 | 100.0 % |
+| `rdf/rdf12/rdf-xml` | 31 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/algebra` | 14 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/ask` | 4 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/basic` | 28 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/bnode-coreference` | 1 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/boolean-effective-value` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/bound` | 1 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/cast` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/construct` | 5 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/dataset` | 12 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/distinct` | 11 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/expr-builtin` | 25 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/expr-equals` | 15 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/expr-ops` | 18 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/graph` | 21 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/i18n` | 5 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/open-world` | 18 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/optional` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/optional-filter` | 5 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/reduced` | 2 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/regex` | 21 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/solution-seq` | 13 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/sort` | 14 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/syntax-sparql1` | 81 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/syntax-sparql2` | 53 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/syntax-sparql3` | 51 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/syntax-sparql4` | 12 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/syntax-sparql5` | 2 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/triple-match` | 4 | 0 | 0 | 100.0 % |
+| `sparql/sparql10/type-promotion` | 30 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/add` | 8 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/aggregates` | 47 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/basic-update` | 13 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/bind` | 10 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/bindings` | 30 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/cast` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/clear` | 4 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/construct` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/copy` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/csv-tsv-res` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/delete` | 19 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/delete-data` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/delete-insert` | 17 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/delete-where` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/drop` | 4 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/entailment` | 0 | 0 | 70 | 100.0 % |
+| `sparql/sparql11/exists` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/functions` | 76 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/grouping` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/http-rdf-update` | 13 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/json-res` | 4 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/move` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/negation` | 12 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/project-expression` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/property-path` | 33 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/protocol` | 34 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/service` | 7 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/service-description` | 3 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/subquery` | 16 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/syntax-fed` | 3 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/syntax-query` | 97 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/syntax-update-1` | 54 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/syntax-update-2` | 1 | 0 | 0 | 100.0 % |
+| `sparql/sparql11/update-silent` | 13 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/codepoint-escapes` | 14 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/eval-triple-terms` | 41 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/expression` | 5 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/grouping` | 2 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/lang-basedir` | 13 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/rdf11` | 3 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/syntax` | 6 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/syntax-triple-terms-negative` | 65 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/syntax-triple-terms-positive` | 113 | 0 | 0 | 100.0 % |
+| `sparql/sparql12/version` | 9 | 0 | 0 | 100.0 % |
+| **Total** | **2683** | **0** | **147** | **100.0 %** |
+| Raison | Nombre |
+|---|---:|
+| inférence (hors périmètre) | 77 |
+| régime d'inférence (SPARQL Entailment Regimes) hors périmètre | 70 |
+
+## 7. Écarts connus, hors de la portée des tests
+
+Ces points ne font échouer aucun test mais s'écartent des spécifications ou les restreignent.
+
+| Sujet | État |
+|---|---|
+| Écriture RDF/XML | Non réalisée : RDF/XML est lu, jamais produit (le serveur répond 406, la ligne de commande refuse). |
+| Expressions rationnelles | Moteur propre au projet, à temps linéaire. Les références arrière (`\1`) ne sont pas prises en charge ; `\w`, `\d` et `\p{…}` suivent des approximations des classes Unicode. |
+| `DESCRIBE` | Description concise bornée : triplets dont la ressource est le sujet, étendus récursivement aux nœuds anonymes objets. Le choix est laissé à l'implémentation par la spécification. |
+| Graphe par défaut du jeu de données | Le graphe par défaut du magasin ; l'union des graphes nommés n'est pas proposée en option. |
+| `BNODE(chaîne)` | La correspondance entre chaînes et nœuds est remise à zéro une fois par solution parvenant à la projection. |
+| `FROM` / `FROM NAMED` | Désignent des graphes du magasin ; rien n'est téléchargé. |
+| Entiers | Un dépassement de capacité (au-delà de 64 bits signés) est une erreur d'expression ; les littéraux entiers plus grands sont traités comme des décimaux. |
+| HTTPS | Ni le serveur ni le client (`SERVICE`, `LOAD`) ne chiffrent : `https://` est refusé avec un message explicite. |
+| Bornes | Imbrication des constructions d'une requête : 128 ; hauteur de l'arbre d'une requête : 1024 ; motifs par requête : 100 000 ; imbrication des termes-triplets : 64 ; imbrication des structures Turtle/TriG : 128 ; groupes imbriqués d'une expression rationnelle : 64. Au-delà, l'entrée est refusée avec une erreur. |
+
+## 8. Tests propres au projet
+
+`cargo test --workspace` exécute 240 tests, dont les suites W3C ci-dessus (un test, sans objet si elles
+ne sont pas téléchargées) :
+
+| Crate | Tests | Objet |
+|---|---:|---|
+| `rusted-model` | 15 | termes, IRI (exemples de la RFC 3986), langues, types XSD |
+| `rusted-io` | 33 | analyseurs et sérialiseurs, XML, JSON ; lectures sous borne de mémoire |
+| `rusted-storage` | 46 | identifiants, dictionnaire, index (dont la mémoire, qui doit suivre le contenu après doublons et suppressions), transactions, instantanés ; journal et points de contrôle (journal tronqué à chaque octet, enregistrement altéré, point de contrôle endommagé ou interrompu) |
+| `rusted-sparql` | 43 | analyse, expressions rationnelles, empreintes, formats de résultats (dont leur lecture sous borne de mémoire) ; évaluation de bout en bout |
+| `rusted-store` | 52 | API ; durabilité ; lectures concurrentes ; **entrées pathologiques** (imbrications et longueurs démesurées, expressions rationnelles coûteuses, échéances, documents dont la lecture naïve coûte un temps quadratique) ; **plafond de mémoire** (19 tests : chaque structure que l'évaluation conserve, résultats rendus en mémoire, analyse et planification des requêtes, réponses de `SERVICE`, documents de `LOAD`, quads à écrire et termes ajoutés au dictionnaire ; coûts unitaires confrontés aux capacités réelles) |
+| `rusted-server` | 38 | HTTP (analyse, corps, réponses, négociation) ; protocoles de bout en bout, dont `SERVICE` et `LOAD` entre deux serveurs ; requêtes refusées pour leur taille (413) ou leur mémoire (503) |
+| `rusted-cli` | 8 | l'exécutable `rusted`, lancé pour de bon — dont deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
+| `rusted-testsuite` | 5 | isomorphisme ; suites W3C |

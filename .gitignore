@@ -1,0 +1,4 @@
+/target
+/testsuite-data
+*.swp
+.DS_Store

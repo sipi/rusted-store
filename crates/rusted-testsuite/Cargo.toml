@@ -1,0 +1,15 @@
+[package]
+name = "rusted-testsuite"
+description = "Harnais d'exécution des suites de tests W3C (RDF 1.1/1.2, SPARQL 1.0/1.1/1.2) pour rusted-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rusted-model.workspace = true
+rusted-io.workspace = true
+rusted-sparql.workspace = true
+rusted-storage.workspace = true
+rusted-store.workspace = true
+rusted-server.workspace = true

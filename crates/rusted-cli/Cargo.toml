@@ -1,0 +1,16 @@
+[package]
+name = "rusted-cli"
+description = "Ligne de commande de rusted-store : chargement, requêtes, mises à jour, export, serveur, banc de mesure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rusted"
+path = "src/main.rs"
+
+[dependencies]
+rusted-io.workspace = true
+rusted-storage.workspace = true
+rusted-store.workspace = true
+rusted-server.workspace = true

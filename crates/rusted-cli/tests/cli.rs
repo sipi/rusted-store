@@ -1,0 +1,610 @@
+//! Tests de la ligne de commande : l'exécutable `rusted` est lancé pour de bon.
+
+use rusted_store::remote::http_request;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const DATA: &str = "@prefix : <http://example.org/> .\n@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
+:alice a foaf:Person ; foaf:name \"Alice\" ; foaf:knows :bob .\n:bob a foaf:Person ; foaf:name \"Bob\"@en .\n";
+
+/// Dossier de travail propre à un test, supprimé à la fin.
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("rusted-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("data.ttl"), DATA).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.run_with_input(arguments, "")
+    }
+
+    fn run_with_input(&self, arguments: &[&str], input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rusted"))
+            .args(arguments)
+            .current_dir(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// Exécute une commande qui doit réussir ; renvoie sa sortie standard.
+    fn ok(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments:?} : {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Exécute une commande qui doit échouer avec ce code ; renvoie sa sortie d'erreur.
+    fn fails(&self, arguments: &[&str], code: i32) -> String {
+        let output = self.run(arguments);
+        assert_eq!(output.status.code(), Some(code), "{arguments:?} : {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stderr).unwrap()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn load_query_update_dump() {
+    let work = Workspace::new();
+    let output = work.run(&["load", "--location", "store", "data.ttl"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("5 quads lus, 5 ajoutés"));
+    work.ok(&["load", "--location", "store", "--graph", "http://example.org/g", "--format", "turtle", "data.ttl"]);
+    // Le magasin est durable : chaque commande le rouvre.
+    let names = "PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?n WHERE { ?p foaf:name ?n } ORDER BY ?n";
+    assert_eq!(work.ok(&["query", "--location", "store", names]), "?n\n\"Alice\"\n\"Bob\"@en\n");
+    assert_eq!(work.ok(&["query", "--location", "store", "--results-format", "csv", names]), "n\r\nAlice\r\nBob\r\n");
+    assert_eq!(work.ok(&["query", "--location", "store", "--results-format=json", "ASK { ?s ?p ?o }"]).trim(), r#"{"head":{},"boolean":true}"#);
+    assert!(work.ok(&["query", "--location", "store", "--results-format", "xml", "ASK { ?s ?p ?o }"]).contains("<boolean>true</boolean>"));
+    // Graphes.
+    let construct = "CONSTRUCT { ?s <http://example.org/label> ?n } WHERE { ?s <http://xmlns.com/foaf/0.1/name> ?n }";
+    assert_eq!(work.ok(&["query", "--location", "store", "--results-format", "nt", construct]).lines().count(), 2);
+    assert!(work.ok(&["query", "--location", "store", construct]).starts_with("@prefix"));
+    work.ok(&["query", "--location", "store", "--output", "names.tsv", names]);
+    assert_eq!(std::fs::read_to_string(work.path("names.tsv")).unwrap().lines().count(), 3);
+
+    // Mise à jour, puis export.
+    assert_eq!(work.ok(&["update", "--location", "store", "INSERT DATA { <http://example.org/carol> <http://xmlns.com/foaf/0.1/name> \"Carol\" }"]), "");
+    let dump = work.ok(&["dump", "--location", "store"]);
+    assert_eq!(dump.lines().count(), 11);
+    assert_eq!(dump.lines().filter(|line| line.ends_with("<http://example.org/g> .")).count(), 5);
+    assert_eq!(work.ok(&["dump", "--location", "store", "--graph", "http://example.org/g", "--format", "nt"]).lines().count(), 5);
+    assert_eq!(work.ok(&["dump", "--location", "store", "--default-graph", "--format", "nt"]).lines().count(), 6);
+    work.ok(&["dump", "--location", "store", "--output", "copy.trig"]);
+    // Le fichier exporté se recharge à l'identique.
+    work.ok(&["load", "--location", "copy", "copy.trig"]);
+    assert_eq!(work.ok(&["dump", "--location", "copy"]), dump);
+
+    // Administration.
+    let stats = work.ok(&["stats", "--location", "store"]);
+    assert!(stats.contains("triplets du graphe par défaut : 6") && stats.contains("graphes nommés                : 1"), "{stats}");
+    work.ok(&["checkpoint", "--location", "store"]);
+    assert!(Path::new(&work.path("store/checkpoint.bin")).exists());
+    assert_eq!(work.ok(&["dump", "--location", "store"]), dump);
+}
+
+#[test]
+fn in_memory_stores_and_standard_input() {
+    let work = Workspace::new();
+    let count = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }";
+    assert_eq!(work.ok(&["query", "--data", "data.ttl", "--results-format", "csv", count]), "n\r\n5\r\n");
+    assert_eq!(work.ok(&["query", "--data", "data.ttl", "--data", "data.ttl", "--results-format", "csv", count]), "n\r\n5\r\n");
+    assert_eq!(work.ok(&["query", "--results-format", "csv", "SELECT (1 + 1 AS ?two) WHERE {}"]), "two\r\n2\r\n");
+    // Requête lue dans un fichier ou sur l'entrée standard.
+    std::fs::write(work.path("count.rq"), count).unwrap();
+    assert_eq!(work.ok(&["query", "--data", "data.ttl", "--file", "count.rq", "--results-format", "csv"]), "n\r\n5\r\n");
+    let output = work.run_with_input(&["query", "--data", "data.ttl", "--file", "-", "--results-format", "csv"], count);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "n\r\n5\r\n");
+    // Mise à jour d'un magasin en mémoire, exportée dans un fichier.
+    work.ok(&["update", "--data", "data.ttl", "--dump", "after.nq", "DELETE WHERE { ?s <http://xmlns.com/foaf/0.1/knows> ?o }"]);
+    assert_eq!(std::fs::read_to_string(work.path("after.nq")).unwrap().lines().count(), 4);
+    // Chargement depuis l'entrée standard.
+    let output = work.run_with_input(&["load", "--location", "store", "--format", "nt", "-"], "<http://e/s> <http://e/p> \"v\" .\n");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(work.ok(&["dump", "--location", "store"]), "<http://e/s> <http://e/p> \"v\" .\n");
+    // LOAD d'un fichier : seulement sur autorisation.
+    let load = format!("LOAD <file://{}>", work.path("data.ttl"));
+    assert!(work.fails(&["update", &load], 1).contains("LOAD"));
+    work.ok(&["update", "--allow-file-load", "--dump", "loaded.nq", &load]);
+    assert_eq!(std::fs::read_to_string(work.path("loaded.nq")).unwrap().lines().count(), 5);
+}
+
+#[test]
+fn conversions() {
+    let work = Workspace::new();
+    let triples = work.ok(&["convert", "data.ttl"]);
+    assert_eq!(triples.lines().count(), 5);
+    assert!(triples.contains("<http://example.org/bob> <http://xmlns.com/foaf/0.1/name> \"Bob\"@en ."));
+    work.ok(&["convert", "data.ttl", "data.nt"]);
+    assert_eq!(std::fs::read_to_string(work.path("data.nt")).unwrap(), triples);
+    assert!(work.ok(&["convert", "--to", "trig", "data.nt"]).contains("a <http://xmlns.com/foaf/0.1/Person>"));
+    let output = work.run_with_input(&["convert", "--from", "ttl", "--to", "nt"], DATA);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), triples);
+    // RDF/XML se lit mais ne s'écrit pas.
+    let rdf_xml = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://e/\"><rdf:Description rdf:about=\"http://e/s\"><e:p>v</e:p></rdf:Description></rdf:RDF>";
+    std::fs::write(work.path("data.rdf"), rdf_xml).unwrap();
+    assert_eq!(work.ok(&["convert", "data.rdf"]), "<http://e/s> <http://e/p> \"v\" .\n");
+    assert!(work.fails(&["convert", "--to", "rdf", "data.ttl"], 2).contains("lecture"));
+    // Les références relatives se résolvent par rapport au fichier, ou à --base.
+    std::fs::write(work.path("relative.ttl"), "<a> <b> <c> .").unwrap();
+    assert!(work.ok(&["convert", "relative.ttl"]).starts_with("<file://"));
+    assert_eq!(work.ok(&["convert", "--base", "http://e/", "relative.ttl"]), "<http://e/a> <http://e/b> <http://e/c> .\n");
+    // Des graphes nommés ne tiennent pas dans un format de triplets.
+    std::fs::write(work.path("quads.nq"), "<http://e/s> <http://e/p> <http://e/o> <http://e/g> .\n").unwrap();
+    assert!(work.fails(&["convert", "--to", "ttl", "quads.nq"], 1).contains("graphes nommés"));
+    assert!(work.ok(&["convert", "--to", "trig", "quads.nq"]).contains("<http://e/g> {"));
+    // Document invalide.
+    std::fs::write(work.path("broken.ttl"), "<a> <b> .").unwrap();
+    assert!(work.fails(&["convert", "broken.ttl"], 1).contains("ligne 1"));
+}
+
+#[test]
+fn usage_and_operation_errors() {
+    let work = Workspace::new();
+    // Aide et version.
+    assert!(work.ok(&["help"]).contains("Commandes :"));
+    assert!(work.ok(&["--help"]).contains("Commandes :"));
+    for command in ["load", "query", "update", "dump", "serve", "convert", "stats", "checkpoint", "bench"] {
+        assert!(work.ok(&["help", command]).starts_with("Usage : rusted "), "{command}");
+        assert!(work.ok(&[command, "--help"]).starts_with("Usage : rusted "), "{command}");
+    }
+    assert!(work.ok(&["--version"]).starts_with("rusted "));
+    // Erreurs d'usage : code 2.
+    assert!(work.fails(&[], 2).contains("Commandes :"));
+    for arguments in [
+        &["frobnicate"][..],
+        &["help", "frobnicate"],
+        &["query", "--bogus", "ASK {}"],
+        &["query", "-x", "ASK {}"],
+        &["query"],
+        &["query", "ASK {}", "ASK {}"],
+        &["query", "--file", "q.rq", "ASK {}"],
+        &["query", "--results-format", "ttl", "ASK {}"],
+        &["query", "--results-format", "png", "CONSTRUCT WHERE { ?s ?p ?o }"],
+        &["query", "--results-format", "rdf", "CONSTRUCT WHERE { ?s ?p ?o }"],
+        &["query", "--timeout", "bientôt", "ASK {}"],
+        &["query", "--timeout"],
+        &["query", "--memory-limit", "beaucoup", "ASK {}"],
+        &["query", "--memory-limit", "12T", "ASK {}"],
+        &["update", "--memory-limit", "-1", "INSERT DATA {}"],
+        &["serve", "--memory-limit", "1.5G"],
+        &["query", "--location", "a", "--location", "b", "ASK {}"],
+        &["query", "--location", "a", "--data", "data.ttl", "ASK {}"],
+        &["query", "--data", "data.unknown", "ASK {}"],
+        &["load", "data.ttl"],
+        &["load", "--location", "store"],
+        &["load", "--location", "store", "--graph", "pas une iri", "data.ttl"],
+        &["load", "--location", "store", "--format", "docx", "data.ttl"],
+        &["load", "--location", "store", "-"],
+        &["dump"],
+        &["dump", "--location", "store", "--format", "rdf"],
+        &["dump", "--location", "store", "--graph", "http://e/g", "--default-graph"],
+        &["dump", "--location", "store", "extra"],
+        &["stats"],
+        &["checkpoint"],
+        &["serve", "--threads", "0"],
+        &["serve", "--max-body-size", "beaucoup"],
+        &["serve", "--read-only=oui"],
+        &["convert"],
+        &["convert", "a.ttl", "b.nt", "c.nt"],
+        &["bench", "--triples", "12"],
+    ] {
+        let message = work.fails(arguments, 2);
+        assert!(message.starts_with("rusted : ") && message.contains("rusted help"), "{arguments:?} : {message}");
+    }
+    // Échecs de l'opération : code 1, message sur la sortie d'erreur, rien sur la sortie standard.
+    for arguments in [
+        &["query", "SELECT * WHERE {"][..],
+        &["query", "--file", "absent.rq"],
+        &["query", "--data", "absent.ttl", "ASK {}"],
+        &["update", "INSERT DATA { <a> <b> }"],
+        &["update", "CREATE GRAPH <http://e/g> ; CREATE GRAPH <http://e/g>"],
+        &["load", "--location", "store", "absent.ttl"],
+        &["convert", "absent.ttl"],
+        &["dump", "--location", "store", "--graph", "http://example.org/absent"],
+        &["serve", "--bind", "256.0.0.1:1"],
+    ] {
+        let output = work.run(arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?} : {}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("rusted : "), "{arguments:?}");
+    }
+    // Un fichier invalide ne modifie pas le magasin ; le délai d'évaluation s'applique.
+    std::fs::write(work.path("broken.nt"), "<http://e/s> <http://e/p> \"v\" .\nn'importe quoi\n").unwrap();
+    assert!(work.fails(&["load", "--location", "store", "data.ttl", "broken.nt"], 1).contains("ligne 2"));
+    assert_eq!(work.ok(&["dump", "--location", "store"]).lines().count(), 5, "le premier fichier, valide, est chargé");
+    let block: String = (0..3000).map(|i| format!("{i} ")).collect();
+    let slow = format!("SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?a {{ {block} }} VALUES ?b {{ {block} }} VALUES ?c {{ {block} }} }}");
+    assert!(work.fails(&["query", "--timeout", "0.2", &slow], 1).contains("délai"));
+    // Le plafond de mémoire aussi. La requête elle-même y compte (ici 6 000 valeurs :
+    // moins de 2 Mio) : sous 8 Mio, le tri de 9 millions de lignes ne tient pas, alors
+    // que le décompte des mêmes lignes ne demande rien de plus.
+    let pairs = format!("WHERE {{ VALUES ?a {{ {block} }} VALUES ?b {{ {block} }} }}");
+    let sorted = format!("SELECT ?a ?b {pairs} ORDER BY ?b ?a");
+    assert!(work.fails(&["query", "--memory-limit", "8M", &sorted], 1).contains("plafond de mémoire"));
+    let counted = format!("SELECT (COUNT(*) AS ?n) {pairs}");
+    assert!(work.ok(&["query", "--memory-limit", "8M", "--results-format", "csv", &counted]).contains("9000000"));
+    let inserted = format!("INSERT {{ <http://e/s> <http://e/p> ?b }} {pairs}");
+    assert!(work.fails(&["update", "--memory-limit", "8M", &inserted], 1).contains("plafond de mémoire"));
+    // Un plafond plus petit que la requête la refuse dès l'analyse, avant toute évaluation.
+    assert!(work.fails(&["query", "--memory-limit", "64K", &counted], 1).contains("plafond de mémoire"));
+    assert!(work.fails(&["update", "--memory-limit", "64K", &inserted], 1).contains("plafond de mémoire"));
+    // Une erreur de syntaxe reste une erreur de syntaxe, quel que soit le plafond.
+    assert!(work.fails(&["query", "--memory-limit", "8M", "SELECT * WHERE { ?s ?p }"], 1).contains("ligne 1"));
+    assert_eq!(work.ok(&["update", "--memory-limit", "0", "INSERT DATA { <http://e/s> <http://e/p> 1 }"]), "");
+    // Un magasin déjà ouvert par un autre processus est verrouillé.
+    let mut server = spawn_server(&work, &["--location", "store"]);
+    assert!(work.fails(&["stats", "--location", "store"], 1).contains("store"));
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert!(work.ok(&["stats", "--location", "store"]).contains("triplets du graphe par défaut : 5"));
+}
+
+struct RunningServer {
+    child: std::process::Child,
+    url: String,
+}
+
+/// Le serveur est arrêté avec le test, même si une assertion échoue en chemin.
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Lance `rusted serve` sur un port libre et attend qu'il annonce son adresse.
+fn spawn_server(work: &Workspace, arguments: &[&str]) -> RunningServer {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusted"))
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .args(arguments)
+        .current_dir(&work.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let url = loop {
+        let line = lines.next().expect("le serveur s'est arrêté sans annoncer son adresse").unwrap();
+        if let Some(rest) = line.strip_prefix("écoute sur ") {
+            break rest.split('/').take(3).collect::<Vec<_>>().join("/");
+        }
+    };
+    // La sortie d'erreur continue d'être lue, pour que le serveur n'y bloque jamais.
+    std::thread::spawn(move || lines.for_each(drop));
+    RunningServer { child, url }
+}
+
+#[test]
+fn serving_over_http() {
+    let work = Workspace::new();
+    let mut server = spawn_server(&work, &["--data", "data.ttl", "--log"]);
+    let ask = http_request("GET", &format!("{}/sparql?query=ASK%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D", server.url), &[], None).unwrap();
+    assert_eq!((ask.status, String::from_utf8_lossy(&ask.body).trim()), (200, r#"{"head":{},"boolean":true}"#));
+    let update = http_request(
+        "POST",
+        &format!("{}/update", server.url),
+        &[("Content-Type", "application/sparql-update")],
+        Some(b"INSERT DATA { <http://e/s> <http://e/p> 1 }"),
+    )
+    .unwrap();
+    assert_eq!(update.status, 204);
+    let dump = http_request("GET", &format!("{}/store?default", server.url), &[("Accept", "application/n-triples")], None).unwrap();
+    assert_eq!(String::from_utf8_lossy(&dump.body).lines().count(), 6);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    // Lecture seule ; plafond de mémoire par requête.
+    let mut server = spawn_server(
+        &work,
+        &["--data", "data.ttl", "--read-only", "--timeout", "5", "--memory-limit", "1M", "--threads", "2", "--max-body-size", "1M"],
+    );
+    let refused = http_request("POST", &format!("{}/update", server.url), &[("Content-Type", "application/sparql-update")], Some(b"CLEAR ALL")).unwrap();
+    assert_eq!(refused.status, 403);
+    let block: String = (0..300).map(|i| format!("{i} ")).collect();
+    let post = |query: String| {
+        http_request(
+            "POST",
+            &format!("{}/sparql", server.url),
+            &[("Content-Type", "application/sparql-query"), ("Accept", "text/csv")],
+            Some(query.as_bytes()),
+        )
+        .unwrap()
+    };
+    let sorted = post(format!("SELECT ?a ?b WHERE {{ VALUES ?a {{ {block} }} VALUES ?b {{ {block} }} }} ORDER BY ?b ?a"));
+    assert_eq!(sorted.status, 503);
+    assert!(String::from_utf8_lossy(&sorted.body).contains("plafond de mémoire"));
+    let counted = post(format!("SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?a {{ {block} }} VALUES ?b {{ {block} }} }}"));
+    assert_eq!((counted.status, String::from_utf8_lossy(&counted.body).trim()), (200, "n\r\n90000"));
+    // Une requête dont le texte et l'arbre dépassent à eux seuls le plafond est refusée
+    // à l'analyse : 413, et non 503.
+    let wide: String = (0..6000).map(|i| format!("{i} ")).collect();
+    let oversized = post(format!("SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?a {{ {wide} }} }}"));
+    assert_eq!(oversized.status, 413, "{}", String::from_utf8_lossy(&oversized.body));
+    assert!(String::from_utf8_lossy(&oversized.body).contains("plafond de mémoire"));
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    // Magasin durable : ce qui est écrit par HTTP est retrouvé par la ligne de commande,
+    // même si le serveur est arrêté sans ménagement.
+    let mut server = spawn_server(&work, &["--location", "store"]);
+    let put = http_request(
+        "PUT",
+        &format!("{}/store?graph=http%3A%2F%2Fe%2Fg", server.url),
+        &[("Content-Type", "text/turtle")],
+        Some(DATA.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(put.status, 201);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert_eq!(work.ok(&["dump", "--location", "store"]).lines().count(), 5);
+}
+
+#[test]
+fn benchmark_runs() {
+    let work = Workspace::new();
+    let report = work.ok(&["bench", "--triples", "20000", "--quick"]);
+    assert!(report.contains("| Id | Mesure | Résultat | Objectif |"), "{report}");
+    for id in ["CP-01", "CP-02", "CP-03", "CP-04", "CP-05", "CP-06", "CP-07", "CP-08"] {
+        assert!(report.contains(&format!("| {id} |")), "{id} manque : {report}");
+    }
+    assert!(report.contains("20 000 triplets"));
+    // Le dossier de mesure doit être vide.
+    std::fs::create_dir_all(work.path("occupied")).unwrap();
+    std::fs::write(work.path("occupied/file"), "x").unwrap();
+    assert!(work.fails(&["bench", "--triples", "20000", "--location", "occupied"], 2).contains("vide"));
+    work.ok(&["bench", "--triples", "20000", "--quick", "--location", "kept", "--keep"]);
+    assert!(Path::new(&work.path("kept/checkpoint.bin")).exists());
+}
+
+/// Requête de quelques lignes dont le résultat double de taille à chaque `BIND`.
+#[cfg(target_os = "linux")]
+fn doubling(steps: usize, tail: &str) -> String {
+    let mut query = String::from("SELECT ?r WHERE { BIND(\"aaaaaaaa\" AS ?v0) ");
+    for step in 1..=steps {
+        query.push_str(&format!("BIND(CONCAT(?v{}, ?v{}) AS ?v{step}) ", step - 1, step - 1));
+    }
+    query.push_str(&format!("BIND({} AS ?r) }}", tail.replace("?last", &format!("?v{steps}"))));
+    query
+}
+
+/// Requête de `variables` variables et de `branches` branches d'union : sa taille croît
+/// comme la somme des deux nombres, la mémoire de sa planification comme leur produit.
+#[cfg(target_os = "linux")]
+fn wide_unions(variables: usize, branches: usize) -> String {
+    let header: String = (0..variables).map(|i| format!("?v{i} ")).collect();
+    let last = variables - 1;
+    let branch = format!("{{ ?v{last} <http://e/p> 1 }}");
+    format!(
+        "SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ({header}) {{ }} {} }}",
+        vec![branch; branches].join(" UNION ")
+    )
+}
+
+/// Exécute `rusted query` sur `query`, sous le plafond de mémoire `limit`, dans un
+/// processus limité à 64 Mio d'espace d'adressage.
+///
+/// `MALLOC_ARENA_MAX=1` : dans un espace d'adressage aussi étroit, l'allocateur de la
+/// glibc ne peut pas créer la zone propre à un fil d'exécution secondaire (elle
+/// réserve 64 Mio d'adresses) et sert alors chacune de ses allocations par une
+/// projection distincte d'au moins une page — une requête évaluée dans un fil dédié
+/// y occuperait cent fois sa mémoire. Une seule zone, partagée, rend la limite du
+/// système significative.
+#[cfg(target_os = "linux")]
+fn confined_query(work: &Workspace, options: &[&str], limit: &str, query: &str) -> Output {
+    std::fs::write(work.path("query.rq"), query).unwrap();
+    Command::new("sh")
+        .args(["-c", "ulimit -c 0; ulimit -v 65536 && exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_rusted")])
+        .args(["query", "--memory-limit", limit, "--timeout", "60", "--file", "query.rq"])
+        .args(options)
+        .env("MALLOC_ARENA_MAX", "1")
+        .current_dir(&work.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Point d'accès factice : répond `body` à toute requête HTTP, et rend son adresse.
+#[cfg(target_os = "linux")]
+fn canned_endpoint(media_type: &'static str, body: String) -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sparql", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // Lit la requête entière (en-têtes, puis corps annoncé) avant de répondre.
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut buffer) else { break };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+                let length = head
+                    .split("\r\n")
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                if request.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n", body.len());
+            // Le client peut cesser de lire une réponse qu'il juge trop longue.
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body.as_bytes()));
+        }
+    });
+    url
+}
+
+/// Les réponses d'un service distant sont décodées sous le plafond de mémoire, quelle
+/// que soit leur forme : des réponses de quelques centaines de kilooctets, dont le
+/// décodage naïf demanderait des centaines de mégaoctets ou des gigaoctets, échouent
+/// proprement dans un processus limité à 64 Mio d'espace d'adressage.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_responses_are_decoded_under_the_memory_limit() {
+    const JSON: &str = "application/sparql-results+json";
+    const XML: &str = "application/sparql-results+xml";
+    let work = Workspace::new();
+    let call = |limit: &str, endpoint: &str| {
+        let query = format!("SELECT (COUNT(*) AS ?n) WHERE {{ SERVICE <{endpoint}> {{ ?s ?p ?o }} }}");
+        confined_query(&work, &["--allow-network", "--results-format", "csv"], limit, &query)
+    };
+    let names: Vec<String> = (0..10_000).map(|i| format!("\"v{i}\"")).collect();
+    let zeros = vec!["0"; 400_000].join(",");
+    let elements = "<k/>".repeat(500_000);
+    let bombs = [
+        // 10 000 variables déclarées et 50 000 solutions vides : chaque solution décodée
+        // est un vecteur de 10 000 cases (28 Go en tout pour 250 Ko de texte).
+        (JSON, format!(r#"{{"head":{{"vars":[{}]}},"results":{{"bindings":[{}]}}}}"#, names.join(","), vec!["{}"; 50_000].join(","))),
+        // Un terme alourdi d'un membre inutile de 400 000 valeurs.
+        (
+            JSON,
+            format!(
+                r#"{{"head":{{"vars":["x"]}},"results":{{"bindings":[{{"x":{{"type":"uri","value":"http://e/x","junk":[{zeros}]}}}}]}}}}"#
+            ),
+        ),
+        // XML : une solution alourdie de 500 000 éléments de quatre octets, qui en
+        // occupent près de deux cents chacun (100 Mo d'arbre pour 2 Mo de texte).
+        (
+            XML,
+            format!(
+                "<sparql xmlns='http://www.w3.org/2005/sparql-results#'><head><variable name='x'/></head><results>\
+                 <result><binding name='x'><uri>http://e/x</uri><j>{elements}</j></binding></result>\
+                 </results></sparql>"
+            ),
+        ),
+        // XML : les mêmes éléments hors de toute solution, que l'arbre du document retient.
+        (
+            XML,
+            format!(
+                "<sparql xmlns='http://www.w3.org/2005/sparql-results#'><head><variable name='x'/></head>\
+                 <results><j>{elements}</j></results></sparql>"
+            ),
+        ),
+        // Solutions ordinaires, mais trop nombreuses pour le plafond.
+        (
+            JSON,
+            format!(
+                r#"{{"head":{{"vars":["x"]}},"results":{{"bindings":[{}]}}}}"#,
+                vec![r#"{"x":{"type":"literal","value":"une valeur ordinaire"}}"#; 100_000].join(",")
+            ),
+        ),
+    ];
+    let endpoints: Vec<String> = bombs.into_iter().map(|(media_type, body)| canned_endpoint(media_type, body)).collect();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let output = call("16M", endpoint);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "réponse n° {index} : {message}");
+        assert!(message.contains("plafond de mémoire"), "réponse n° {index} : {message}");
+    }
+    // Témoins : sans plafond, les réponses qui amplifient épuisent l'espace d'adressage.
+    for index in [0, 2, 3] {
+        let output = call("0", &endpoints[index]);
+        assert_ne!(output.status.code(), Some(1), "réponse n° {index} : {}", String::from_utf8_lossy(&output.stderr));
+        assert!(!output.status.success(), "réponse n° {index}");
+    }
+    // Témoin : dans le même processus confiné, une réponse ordinaire est décodée.
+    let ordinary = canned_endpoint(
+        JSON,
+        format!(
+            r#"{{"head":{{"vars":["x"]}},"results":{{"bindings":[{}]}}}}"#,
+            vec![r#"{"x":{"type":"literal","value":"une valeur ordinaire"}}"#; 1_000].join(",")
+        ),
+    );
+    let output = call("16M", &ordinary);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "n\r\n1000");
+}
+
+/// Le plafond de mémoire borne la mémoire réellement demandée au système, pas seulement
+/// un compteur : sous un plafond de 16 Mio, des requêtes qui voudraient des gigaoctets
+/// échouent proprement dans un processus limité à 64 Mio d'espace d'adressage. Sans
+/// plafond, le même processus meurt d'une allocation refusée — ce qui montre que la
+/// limite du système est effective et que ces requêtes demandent bien cette mémoire.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_memory_limit_bounds_real_allocations() {
+    let work = Workspace::new();
+    let confined = |limit: &str, query: &str| confined_query(&work, &[], limit, query);
+    let bombs = [
+        doubling(40, "STRLEN(?last)"),
+        doubling(17, "STRLEN(REPLACE(?last, \"a\", ?last))"),
+        doubling(17, "STRLEN(REPLACE(?last, STR(\"a\"), ?last))"),
+        doubling(19, "STRLEN(ENCODE_FOR_URI(?last))"),
+        doubling(19, "STRLEN(UCASE(?last))"),
+        doubling(19, "STRLEN(LCASE(?last))"),
+        doubling(19, "STRLEN(CONCAT(?last, ?last, ?last, ?last))"),
+        doubling(19, "STRLEN(CONCAT(?last, ?last, ?last, ?last, ?last, ?last, ?last, ?last))"),
+        // Huit fois un texte de 4 Mio, concaténés par un agrégat.
+        "SELECT (STRLEN(GROUP_CONCAT(?v19; separator=\"\")) AS ?n) WHERE { VALUES ?i { 1 2 3 4 5 6 7 8 } ".to_owned()
+            + &doubling(19, "?last")["SELECT ?r WHERE { ".len()..],
+        // Analyse : un préfixe de 100 Ko employé 20 000 fois (270 Ko de texte, 2 Go une
+        // fois les noms développés).
+        format!(
+            "PREFIX p: <http://example.org/{}/> SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?x {{ {} }} }}",
+            "a".repeat(100_000),
+            "p:x ".repeat(20_000)
+        ),
+        // Analyse : deux millions de valeurs d'un chiffre (4 Mo de texte, des centaines de
+        // mégaoctets d'unités lexicales et de termes).
+        format!("SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?x {{ {} }} }}", "1 ".repeat(2_000_000)),
+        // Analyse, puis pile : 20 000 variables et 3 000 branches d'union, que leur
+        // évaluation exigerait d'exécuter dans un fil doté d'une pile de 12 Mio.
+        wide_unions(20_000, 3_000),
+    ];
+    for bomb in &bombs {
+        let output = confined("16M", bomb);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{message}\n{bomb}");
+        assert!(message.contains("plafond de mémoire"), "{message}\n{bomb}");
+    }
+    // Planification : sous 32 Mio, cette requête de 48 000 variables et 2 100 branches
+    // est analysée (elle coûte moins que le plafond), mais les ensembles de variables
+    // que le planificateur attache à chaque branche — leur taille croît comme le produit
+    // des deux nombres — n'y tiennent pas, ni dans l'espace d'adressage.
+    let planned = wide_unions(48_000, 2_100);
+    let own = rusted_store::parse_query(&planned, None).unwrap().complexity.bytes;
+    assert!(own < 30 << 20, "coût propre de la requête : {own} octets");
+    let output = confined("32M", &planned);
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("plafond de mémoire"), "{message}");
+    let output = confined("0", &planned);
+    assert!(!output.status.success() && output.status.code() != Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    // Témoin : sans plafond, la première requête épuise l'espace d'adressage.
+    let output = confined("0", &bombs[0]);
+    assert_ne!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!output.status.success());
+    // Témoin : dans le même processus confiné, une requête ordinaire aboutit.
+    let output = confined("16M", &doubling(10, "STRLEN(?last)"));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("8192"));
+}

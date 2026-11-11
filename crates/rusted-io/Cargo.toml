@@ -1,0 +1,9 @@
+[package]
+name = "rusted-io"
+description = "Analyseurs et sérialiseurs RDF 1.2 de rusted-store (N-Triples, N-Quads, Turtle, TriG, RDF/XML)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusted-model.workspace = true
