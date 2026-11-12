@@ -80,7 +80,7 @@ Un dossier de magasin a l'un de deux modes, **fixé à sa création** et reconnu
 | Mémoire du stockage | proportionnelle aux données : 85 à 120 octets par quad | bornée par `--storage-memory` (256 Mio par défaut, 16 Mio au moins), quelle que soit la taille des données |
 | Ouverture | relit tout : 1,6 à 3 s pour 10 millions de triplets | moins d'une milliseconde, plus le rejeu d'un journal borné |
 | Vitesse | la référence | requête ponctuelle 1,2 à 1,5 fois plus lente quand les données tiennent dans le cache, 5 à 7 fois quand elles le dépassent de 4 à 17 fois ; jusqu'à 19 fois pour une jointure sur tout le graphe sous un petit budget ; chargement 2 à 14 fois plus lent selon le budget |
-| Espace disque | 31 octets par triplet | 84 octets par triplet |
+| Espace disque | 31 octets par triplet | 84 octets par triplet du graphe par défaut, environ 200 par quad d'un graphe nommé |
 
 ```sh
 # Créer un magasin en mode disque, sous un budget de 64 Mio.
@@ -268,8 +268,8 @@ d'écriture. Il demande `python3` et, à la première exécution, un accès à `
   - *Une écriture attend les fusions qu'elle déclenche* : elles sont faites par l'écrivain, dans sa
     transaction, sans fil d'arrière-plan. Les lectures ne sont pas bloquées. Tant qu'une lecture en cours
     retient un instantané, les fichiers que les fusions ont remplacés restent sur le disque.
-  - *Espace disque* : 84 octets par triplet, sans compression ; jusqu'à 1,5 fois ce volume pendant un
-    chargement, et davantage pendant une requête de mise à jour qui enchaîne de gros `COPY`, `MOVE` ou `ADD`
+  - *Espace disque* : 84 octets par triplet du graphe par défaut et environ 200 par quad d'un graphe nommé
+    (six index au lieu de trois), sans compression ; jusqu'à 1,5 fois ce volume pendant un chargement, et davantage pendant une requête de mise à jour qui enchaîne de gros `COPY`, `MOVE` ou `ADD`
     (647 Mio au plus haut pour deux copies successives d'un million de triplets, 447 Mio à la fin). Les textes
     des termes supprimés ne sont jamais repris.
   - *Hors budget, sans borne* : les termes-triplets de RDF 1.2 restent en mémoire (144 octets par
