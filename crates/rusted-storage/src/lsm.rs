@@ -908,10 +908,12 @@ impl<'a, const N: usize> Scan<'a, N> {
     }
 
     /// Tout parcours qui ne se réduit pas à un niveau en mémoire. [`Iterator::next`] ne
-    /// contient ainsi qu'un appel hors ligne, comme avant l'ajout du mode disque : le
-    /// chemin d'un niveau unique, que les boucles des appelants intègrent, garde sa forme
-    /// (mesuré : sans cela, les parcours du mode mémoire perdent quelques pour cent).
-    #[inline(never)]
+    /// contient ainsi qu'un appel hors ligne, tenu pour improbable, comme avant l'ajout
+    /// du mode disque : le chemin d'un niveau unique, que les boucles des appelants
+    /// intègrent, garde sa forme (mesuré : sans cela, les parcours du mode mémoire
+    /// perdent jusqu'à un quart de leur débit). Cette fonction n'est qu'un aiguillage :
+    /// le travail du mode disque est dans `next_on_disk`, qui n'est pas marquée froide.
+    #[cold]
     fn next_slow(&mut self) -> Option<Key<N>> {
         if self.mode == MODE_MERGED { self.next_merged() } else { self.next_on_disk() }
     }
