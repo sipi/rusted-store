@@ -7,8 +7,9 @@
 #             données, mêmes requêtes et mêmes mises à jour — écrites ou tirées au
 #             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md).
 #
-# Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow ») ; sur les
-# pull requests qui touchent à ce fichier, à l'installation de Rust ou au banc.
+# Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow », où se
+# choisissent la graine et la conservation des pièces) ; sur les pull requests qui touchent
+# à ce fichier, à l'installation de Rust ou au banc.
 #
 # Taille et graine de la comparaison. Sur une pull request : passe rapide (500 requêtes et
 # 150 mises à jour aléatoires), graine fixe — un échec doit y tenir au changement proposé.
@@ -28,6 +29,11 @@ on:
         type: string
         required: false
         default: ""
+      archiver:
+        description: "Conserver les pièces de la comparaison même sans écart"
+        type: boolean
+        required: false
+        default: false
   pull_request:
     paths:
       - .github/workflows/campagnes.yml
@@ -145,9 +151,12 @@ jobs:
             echo "Pas de rapport : la comparaison n'a pas commencé." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Le texte de chaque écart, les mesures brutes et les journaux des serveurs.
-      - name: Écarts, mesures brutes et journaux des serveurs
-        if: ${{ failure() }}
+      # Conservées trente jours quand la comparaison échoue, ou à la demande : le rapport,
+      # le texte de chaque écart et les mesures brutes (rapport/) ; les journaux des
+      # serveurs et les magasins du mode disque tels que la comparaison les a laissés
+      # (journaux/).
+      - name: Pièces de la comparaison
+        if: ${{ !cancelled() && (failure() || inputs.archiver) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: justesse
