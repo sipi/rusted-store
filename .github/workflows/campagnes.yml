@@ -128,7 +128,7 @@ jobs:
           fi
           echo "Graine : $graine"
           code=0
-          scripts/benchmark.sh "${taille[@]}" --only justesse --reference oxigraph --seed "$graine" \
+          scripts/benchmark.sh "${taille[@]}" --only justesse --reference oxigraph --seed="$graine" \
             --fail-on-differences --out target/banc/rapport 2>&1 | tee "$RUNNER_TEMP/justesse.txt" || code=$?
           verdict="$(grep '^Justesse : ' "$RUNNER_TEMP/justesse.txt" | tail -n 1 | sed 's/^Justesse : //' || true)"
           if [ -z "$verdict" ]; then
