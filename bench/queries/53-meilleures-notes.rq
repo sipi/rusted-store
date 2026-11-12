@@ -1,0 +1,10 @@
+# title: Dix produits les mieux notés (au moins cinq avis)
+# category: agrégats
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?product (AVG(?rating) AS ?mean) (COUNT(*) AS ?n) WHERE {
+  GRAPH ?g { ?review v:about ?product ; v:rating ?rating }
+} GROUP BY ?product HAVING (COUNT(*) >= 5) ORDER BY DESC(?mean) DESC(?n) ?product LIMIT 10

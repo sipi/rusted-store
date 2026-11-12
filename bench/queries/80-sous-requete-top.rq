@@ -1,0 +1,12 @@
+# title: Offres des cinq produits les plus commentés (sous-requête)
+# category: sous-requêtes et construction
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?product ?reviews (COUNT(?offer) AS ?offers) WHERE {
+  { SELECT ?product (COUNT(*) AS ?reviews) WHERE { GRAPH ?g { ?r v:about ?product } }
+    GROUP BY ?product ORDER BY DESC(?reviews) ?product LIMIT 5 }
+  OPTIONAL { ?offer v:product ?product }
+} GROUP BY ?product ?reviews ORDER BY DESC(?reviews) ?product

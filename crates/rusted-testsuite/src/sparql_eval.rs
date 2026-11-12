@@ -1,7 +1,9 @@
 //! Tests d'évaluation SPARQL : requêtes (`mf:QueryEvaluationTest`), mises à jour
 //! (`mf:UpdateEvaluationTest`) et format CSV (`mf:CSVResultFormatTest`).
 //!
-//! Chaque test charge ses données dans un magasin en mémoire neuf, exécute la requête
+//! Chaque test charge ses données dans un magasin neuf — en mémoire ou, si la campagne
+//! le demande, en mode disque (voir [`crate::stores`]) : le magasin est alors fermé et
+//! rouvert entre le chargement et l'évaluation —, exécute la requête
 //! avec le moteur du projet et compare le résultat au résultat attendu : solutions
 //! comparées comme multi-ensembles (ou dans l'ordre si la requête a un `ORDER BY`), à
 //! un renommage près des nœuds anonymes ; graphes comparés par isomorphisme.
@@ -9,6 +11,7 @@
 use crate::isomorphism::are_isomorphic;
 use crate::manifest::{MF, QT, RDFS, SD, TEST_BASE, TestCase, TestFiles, UT, iri_of};
 use crate::report::Outcome;
+use crate::stores::TestStorage;
 use rusted_io::RdfFormat;
 use rusted_model::vocab::{rdf, xsd};
 use rusted_model::{BlankNode, GraphName, Literal, NamedNode, Quad, Subject, Term, Triple};
@@ -41,7 +44,7 @@ fn strict() -> bool {
 // ---------------------------------------------------------------------------------
 
 /// Insère des quads dans le magasin ; `graph` impose le graphe de destination.
-fn insert_quads(storage: &Storage, quads: &[Quad], graph: Option<&str>) -> Result<(), String> {
+pub(crate) fn insert_quads(storage: &Storage, quads: &[Quad], graph: Option<&str>) -> Result<(), String> {
     let mut tx = storage.transaction();
     // Une table par document : les étiquettes de nœuds anonymes sont locales au fichier.
     let mut blank_nodes = BlankNodeMap::default();
@@ -133,7 +136,7 @@ fn file_quads(files: &TestFiles, iri: &str, graph: Option<&str>, prefix: &str) -
 }
 
 /// Contenu complet d'un magasin.
-fn store_quads(storage: &Storage) -> Vec<Quad> {
+pub(crate) fn store_quads(storage: &Storage) -> Vec<Quad> {
     let snapshot = storage.snapshot();
     let dict = TermDict::new(snapshot.dictionary());
     snapshot
@@ -157,7 +160,7 @@ fn store_quads(storage: &Storage) -> Vec<Quad> {
 
 /// Points d'accès simulés : chaque IRI de service est servie par un magasin local.
 struct TestServices {
-    endpoints: HashMap<String, Storage>,
+    endpoints: HashMap<String, TestStorage>,
 }
 
 impl ServiceHandler for TestServices {
@@ -170,6 +173,7 @@ impl ServiceHandler for TestServices {
         let options = QueryOptions { service: Some(self), timeout: Some(TIMEOUT), ..QueryOptions::default() };
         evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut sink)
             .map_err(|e| e.to_string())?;
+        storage.health()?;
         match sink.into_results() {
             Some(QueryResults::Solutions { variables, rows }) => Ok((variables, rows)),
             _ => Err("le service n'a pas renvoyé de solutions".to_owned()),
@@ -646,7 +650,7 @@ fn compare_results(
 /// Requête d'un test, analysée, et magasin chargé avec ses données.
 struct Prepared {
     query: Query,
-    storage: Storage,
+    storage: TestStorage,
     services: TestServices,
 }
 
@@ -672,7 +676,7 @@ fn prepare_query(files: &TestFiles, test: &TestCase) -> Result<Preparation, Stri
         Ok(query) => query,
         Err(e) => return Ok(Preparation::Done(Outcome::Fail(format!("requête rejetée : {e}")))),
     };
-    let storage = Storage::new();
+    let storage = files.stores().storage()?;
     let mut loaded: HashSet<String> = HashSet::new();
     for data in graph.objects_of(action, &format!("{QT}data")) {
         insert_quads(&storage, &files.read_rdf(iri_of(Some(&data))?)?, None)?;
@@ -695,12 +699,14 @@ fn prepare_query(files: &TestFiles, test: &TestCase) -> Result<Preparation, Stri
     let mut services = TestServices { endpoints: HashMap::new() };
     for node in graph.objects_of(action, &format!("{QT}serviceData")) {
         let endpoint = iri_of(graph.object_of(&node, &format!("{QT}endpoint")))?.to_owned();
-        let store = Storage::new();
+        let store = files.stores().storage()?;
         for data in graph.objects_of(&node, &format!("{QT}data")) {
             insert_quads(&store, &files.read_rdf(iri_of(Some(&data))?)?, None)?;
         }
-        services.endpoints.insert(endpoint, store);
+        services.endpoints.insert(endpoint, store.reopen()?);
     }
+    // En mode disque, la requête lit ce que les fichiers restituent.
+    let storage = storage.reopen()?;
     Ok(Preparation::Ready(Box::new(Prepared { query, storage, services })))
 }
 
@@ -716,6 +722,9 @@ pub fn query_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outco
     let mut sink = CollectSink::new();
     if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut sink) {
         return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
+    }
+    if let Err(e) = storage.health() {
+        return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
     }
     let actual = sink.into_results().ok_or("aucun résultat produit")?;
     let result_iri = iri_of(test.result.as_ref())?;
@@ -742,6 +751,9 @@ pub fn csv_format_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, St
     let mut writer = ResultsWriter::new(Vec::new(), ResultsFormat::Csv);
     if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut writer) {
         return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
+    }
+    if let Err(e) = storage.health() {
+        return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
     }
     let actual = String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())?;
     let expected = files.read(iri_of(test.result.as_ref())?)?;
@@ -814,8 +826,9 @@ pub fn update_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outc
         Ok(update) => update,
         Err(e) => return Ok(Outcome::Fail(format!("mise à jour rejetée : {e}"))),
     };
-    let storage = Storage::new();
+    let storage = files.stores().storage()?;
     update_dataset(files, test, action, Some(&storage))?;
+    let storage = storage.reopen()?;
     let loader = TestLoader { files };
     let options = UpdateOptions { loader: Some(&loader), timeout: Some(TIMEOUT), ..UpdateOptions::default() };
     {
@@ -825,6 +838,8 @@ pub fn update_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outc
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
+    // En mode disque, l'état comparé est celui que les fichiers restituent.
+    let storage = storage.reopen()?;
     let expected = match test.result.as_ref() {
         Some(result) => update_dataset(files, test, result, None)?,
         None => Vec::new(),
@@ -868,6 +883,9 @@ pub fn update_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outc
     }
     let expected = normalized(expected);
     let actual = normalized(store_quads(&storage));
+    if let Err(e) = storage.health() {
+        return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
+    }
     Ok(if are_isomorphic(&expected, &actual) {
         Outcome::Pass
     } else {

@@ -80,7 +80,7 @@ Légende : ✅ réalisé et testé · 🟡 partiel (préciser) · ⬜ à faire.
 | L4 SPARQL – analyse | ✅ | Tests de syntaxe W3C 1.0, 1.1, 1.2 : 100 %. |
 | L5 SPARQL – évaluation | ✅ | Tests d'évaluation W3C : 100 % (hors régimes d'inférence). `EXPLAIN` et graphe par défaut « union » non réalisés. |
 | L6 SPARQL – mises à jour | ✅ | Tests de mise à jour W3C : 100 %. |
-| L7 Façade et CLI | ✅ | API `Store` ; exécutable `rusted` (neuf commandes), 8 tests lançant l'exécutable. |
+| L7 Façade et CLI | ✅ | API `Store` ; exécutable `rusted` (dix commandes depuis l'ajout d'`optimize`), 10 tests lançant l'exécutable. |
 | L8 Conformité | ✅ | 2683 tests réussis, 0 échec, 147 ignorés (inférence) ; rapport dans `docs/conformite.md` ; sensibilité du harnais vérifiée ; suites exécutées par `cargo test` quand elles sont présentes. |
 | L9 Persistance | ✅ | Journal, points de contrôle, reprise, verrou ; journal tronqué à chaque octet. |
 | L10 Serveur HTTP | ✅ | SPARQL Protocol, Graph Store Protocol, description de service ; 38 tests propres et les 50 tests de protocole du W3C. A révélé puis corrigé la vulnérabilité aux requêtes démesurées (débordement de pile, temps de planification). |
@@ -88,9 +88,13 @@ Légende : ✅ réalisé et testé · 🟡 partiel (préciser) · ⬜ à faire.
 | L12 RDF/XML | ✅ | Lecture seule : suites W3C RDF/XML 1.1 et 1.2 à 100 %. Pas d'écriture. |
 | L13 Fédération | ✅ | Client HTTP/1.1 sans TLS ; `SERVICE` et `LOAD` distants testés entre deux serveurs. |
 | Garde-fous de mémoire (hors lots initiaux) | ✅ | Plafond de mémoire de travail par requête et par mise à jour (document 4, § 4.5.9) : analyse, planification, évaluation, résultats rendus en mémoire, réponses de `SERVICE`, documents de `LOAD`, quads à écrire. 19 tests dédiés et deux tests lançant l'exécutable dans un espace d'adressage limité ; coûts unitaires étalonnés sur la mémoire réellement allouée (`docs/performances.md`, § 4) et tenus par des tests. N'y sont pas soumis : les chargements hors SPARQL et les opérations de gestion de graphes ; n'est pas comptée : la fusion des niveaux de l'index qu'une écriture peut déclencher. |
+| Banc comparatif (hors lots initiaux) | ✅ | `scripts/benchmark.sh` et `bench/` : sondes de complétude, comparaison différentielle des réponses (corpus, requêtes et mises à jour aléatoires) et mesures face à Oxigraph, rusted-store y figurant dans ses deux modes de stockage ; rapport dans `docs/banc-comparatif.md`. Aucun écart de réponse constaté, dans aucun des deux modes ; les sept sondes non réussies portent sur des manques déjà documentés (écriture RDF/XML, JSON-LD, références arrière des expressions rationnelles) et sur N3, hors périmètre. |
+| Mode disque (hors lots initiaux) | 🟡 | Second mode de stockage : données dans des fichiers lus à la demande, mémoire du stockage bornée par un budget (`--storage disk`, `--storage-memory`). Chantier conçu et suivi dans [`disque/`](disque/05-planification.md) : lots LD0 à LD8 livrés, suites du W3C et banc comparatif passés en mode disque, mémoire résidente mesurée sous la borne annoncée. **Un objectif chiffré sur douze non atteint** (objectif CD-05 du mode disque, [`disque/03-…`](disque/03-contraintes-techniques.md), § D3.3 : requête ponctuelle à moins de 3 fois le mode mémoire, tenu seulement quand les données tiennent dans le cache). Évolutions LD9 à LD13 non commencées. |
 
-Restent à faire, par ordre d'intérêt : réouverture plus rapide (CP-08) ; jointures par fusion ou hachage sur
-les parcours non sélectifs ; lecture en flux de Turtle, TriG et RDF/XML, et chargements du Graph Store Protocol
-soumis au plafond de mémoire ; gestion de graphes par tranches, à mémoire bornée ; ramasse-miettes du
-dictionnaire ; écriture RDF/XML ; `EXPLAIN` ; graphe par défaut « union » ; passage de `rustfmt` et `clippy`
-sur un poste équipé ; choix d'une licence.
+Restent à faire, par ordre d'intérêt : réouverture plus rapide du mode mémoire (CP-08) ; jointures par fusion ou
+hachage sur les parcours non sélectifs — elles pèsent plus encore en mode disque ; évolutions du mode disque
+(compression des blocs, filtres de Bloom, chargement par tri externe, fusions en arrière-plan, termes-triplets
+sur disque : [`disque/05-planification.md`](disque/05-planification.md), lots LD9 à LD13) ; lecture en flux de
+Turtle, TriG et RDF/XML, et chargements du Graph Store Protocol soumis au plafond de mémoire ;
+ramasse-miettes du dictionnaire ; écriture RDF/XML ; `EXPLAIN` ; graphe
+par défaut « union » ; passage de `rustfmt` et `clippy` sur un poste équipé ; choix d'une licence.

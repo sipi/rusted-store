@@ -6,8 +6,10 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 - Modèle RDF 1.2 complet : termes-triplets, triplets réifiés, annotations, direction de base des littéraux.
 - Lecture de N-Triples, N-Quads, Turtle, TriG et RDF/XML ; écriture de N-Triples, N-Quads, Turtle et TriG.
 - SPARQL 1.2 : requêtes, mises à jour, chemins de propriétés, agrégats, sous-requêtes, `SERVICE`.
-- Stockage en mémoire, **durable sur disque** (journal des transactions, points de contrôle, reprise
-  après arrêt brutal) ; lectures sur instantané, sans verrou ; écritures atomiques.
+- Deux modes de stockage, tous deux durables (journal des transactions, reprise après arrêt brutal) :
+  **en mémoire**, le plus rapide, pour des données qui tiennent en mémoire vive ; **sur disque**, où les
+  données sont dans des fichiers lus à la demande et la mémoire du stockage **bornée par un budget**, quelle
+  que soit la taille du jeu de données. Lectures sur instantané, sans verrou ; écritures atomiques.
 - Serveur HTTP : SPARQL Protocol, Graph Store Protocol, description de service.
 - Une bibliothèque (`rusted-store`), un exécutable (`rusted`).
 
@@ -15,9 +17,11 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 
 | | |
 |---|---|
-| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP) ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
+| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP), dans chacun des deux modes de stockage ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
-| Tests | 240 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident. |
+| Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Le mode mémoire a gardé ses performances à quelques pour cent près : requêtes ponctuelles plus lentes de 3 % environ ; parcours brut de l'index mesuré de 2 à 7 % plus lent sur une machine, sans écart sur une autre. Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
+| Tests | 334 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. |
+| Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
 Ce qui n'est **pas** fait est listé plus bas, sous « Limites connues ».
@@ -63,8 +67,42 @@ rusted convert personnes.ttl personnes.nt
 ```
 
 `rusted help` liste les commandes (`load`, `query`, `update`, `dump`, `serve`, `convert`, `stats`,
-`checkpoint`, `bench`) ; `rusted help <commande>` en détaille les options. Codes de retour : 0 succès,
-1 échec de l'opération, 2 erreur d'usage.
+`checkpoint`, `optimize`, `bench`) ; `rusted help <commande>` en détaille les options. Codes de retour :
+0 succès, 1 échec de l'opération, 2 erreur d'usage.
+
+### Modes de stockage
+
+Un dossier de magasin a l'un de deux modes, **fixé à sa création** et reconnu ensuite à chaque ouverture :
+
+| | `memory` (par défaut) | `disk` |
+|---|---|---|
+| Où sont les données | en mémoire vive ; le disque porte un journal et des points de contrôle | dans des fichiers, lus à la demande à travers un cache de blocs |
+| Mémoire du stockage | proportionnelle aux données : 85 à 120 octets par quad | bornée par `--storage-memory` (256 Mio par défaut, 16 Mio au moins), quelle que soit la taille des données |
+| Ouverture | relit tout : 1,6 à 3 s pour 10 millions de triplets | moins d'une milliseconde, plus le rejeu d'un journal borné |
+| Vitesse | la référence | requête ponctuelle 1,2 à 1,5 fois plus lente quand les données tiennent dans le cache, 5 à 7 fois quand elles le dépassent de 4 à 17 fois ; jusqu'à 19 fois pour une jointure sur tout le graphe sous un petit budget ; chargement 2 à 14 fois plus lent selon le budget |
+| Espace disque | 31 octets par triplet | 84 octets par triplet du graphe par défaut, environ 200 par quad d'un graphe nommé |
+
+```sh
+# Créer un magasin en mode disque, sous un budget de 64 Mio.
+rusted load --location grand --storage disk --storage-memory 64M donnees.nq
+
+# Ensuite le mode est reconnu ; le budget, lui, se choisit à chaque ouverture.
+rusted query --location grand 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+rusted serve --location grand --storage-memory 1G --memory-limit 256M
+rusted stats --location grand       # mode, fichiers, niveaux, budget, occupation du cache
+rusted optimize --location grand    # réécrit chaque index en un seul fichier
+```
+
+Le budget couvre le cache de blocs, les niveaux récents des index et les tampons d'écriture. S'y ajoute la
+mémoire de travail des requêtes, bornée par `--memory-limit`. La mémoire résidente d'un serveur reste sous
+**1,25 × budget + 32 Mio + `--memory-limit` × requêtes simultanées** : mesuré sous 16 Mio, sur des fichiers de
+227 Mio, le serveur occupe 4 Mio à l'ouverture et 31 Mio au plus haut sous 16 clients. Trois postes échappent au
+budget : les termes-triplets de RDF 1.2, les étiquettes de nœuds anonymes d'un document en cours de chargement
+et le texte d'un document Turtle, TriG ou RDF/XML, lu en entier avant analyse (voir « Limites connues »).
+
+On change de mode par export puis chargement dans un dossier neuf (`rusted dump`, puis
+`rusted load --storage …`) ; ouvrir un dossier dans l'autre mode est refusé. `rusted help storage` résume ces
+règles. Conception, formats de fichiers et mesures : [`docs/disque/`](docs/disque/01-specifications-fonctionnelles.md).
 
 ### Serveur
 
@@ -131,6 +169,26 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+Le mode disque se demande à l'ouverture, par `StoreOptions` :
+
+```rust
+use rusted_store::{StorageMode, Store, StoreOptions};
+
+let store = Store::open_with(
+    "grand",
+    StoreOptions {
+        storage: Some(StorageMode::Disk), // inutile si le dossier existe déjà : son mode est reconnu
+        storage_memory: 64 << 20,         // budget mémoire du stockage, en octets
+        ..Default::default()
+    },
+)?;
+```
+
+En mode disque, une lecture de fichier peut échouer (bloc altéré, erreur du système). `Store::query`,
+`Store::update` et `Store::dump` rendent alors une erreur. Les accès directs qui ne rendent pas d'erreur —
+`contains`, `quads_matching`, `named_graphs` — peuvent rendre un résultat incomplet : `Store::health` le
+signale. Après une telle erreur, le magasin refuse requêtes et écritures jusqu'à sa réouverture.
+
 Un `Store` se clone à coût constant et se partage entre fils d'exécution. Les résultats peuvent aussi
 être écrits en flux (`query_to_results`, `query_to_graph`, `dump`). `LOAD` et `SERVICE` sont refusés tant
 que `StoreOptions` ne les autorise pas. Délai et plafond de mémoire se fixent pour tout le magasin
@@ -147,14 +205,15 @@ La documentation de l'API se lit avec `cargo doc --open`.
 crates/
   rusted-model      termes RDF 1.2, IRI, étiquettes de langue, types XSD
   rusted-io         N-Triples, N-Quads, Turtle, TriG, RDF/XML ; XML et JSON
-  rusted-storage    dictionnaire, index, instantanés, transactions, journal et points de contrôle
+  rusted-storage    dictionnaire, index, instantanés, transactions ; persistance des deux modes de stockage
   rusted-sparql     analyse, planification, évaluation, mises à jour, formats de résultats
   rusted-store      API publique ; client HTTP de LOAD et SERVICE
   rusted-server     serveur HTTP
   rusted-cli        exécutable « rusted », banc de mesure
   rusted-testsuite  harnais des suites de tests du W3C
-docs/               conception, conformité, performances
-scripts/            mise en place de la chaîne d'outils et des suites de tests
+bench/              banc comparatif face à un moteur de référence (Python, bibliothèque standard)
+docs/               conception, conformité, performances ; docs/disque/ : le mode disque
+scripts/            mise en place de la chaîne d'outils et des suites de tests, lancement du banc comparatif
 ```
 
 Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
@@ -162,26 +221,70 @@ Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
 ## Tests et conformité
 
 ```sh
-cargo test --workspace                      # 240 tests
-scripts/fetch-w3c-tests.sh                  # télécharge w3c/rdf-tests à la révision épinglée
-cargo run -p rusted-testsuite -- all        # 2683 réussis, 0 échec, 147 ignorés
-cargo run --release -p rusted-cli -- bench  # banc de mesure
+cargo test --workspace                                     # 334 tests
+scripts/fetch-w3c-tests.sh                                 # télécharge w3c/rdf-tests à la révision épinglée
+cargo run -p rusted-testsuite -- all                       # 2683 réussis, 0 échec, 147 ignorés
+cargo run -p rusted-testsuite -- --storage disk all        # les mêmes suites, magasins en mode disque : même décompte
+cargo run --release -p rusted-cli -- bench                 # banc de mesure, mode mémoire
+cargo run --release -p rusted-cli -- bench --storage disk  # banc de mesure, mode disque
+python3 bench/disk_memory.py --budget 16M                  # mode disque : mémoire résidente contre la borne annoncée
+scripts/benchmark.sh --quick                               # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
 ```
 
-Sans les suites du W3C, `cargo test` passe et signale que le test de conformité est sans objet.
+Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Un test de
+plus, ignoré par défaut, est une campagne de deux minutes en mode disque — transactions aléatoires,
+réouvertures, pannes d'écriture simulées, 60 graines : `cargo test -p rusted-storage --lib -- --ignored`.
+
+Le banc comparatif ([`bench/`](bench/README.md)) soumet rusted-store — dans ses deux modes de stockage — et
+Oxigraph aux mêmes épreuves : 285 sondes de fonctionnalités, les mêmes requêtes et mises à jour — écrites ou
+tirées au hasard — dont les résultats sont comparés, puis des mesures de chargement, de latence, de débit et
+d'écriture. Il demande `python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
+`bench/disk_memory.py` demande l'exécutable compilé (`cargo build --release`) et Linux.
 
 ## Limites connues
 
-- **Le jeu de données doit tenir en mémoire vive** (85 à 87 octets par triplet sur le jeu de mesure) ; le
-  disque n'assure que la durabilité. **Une écriture peut demander en pointe jusqu'à une fois la taille des
-  index en plus** : l'index est fait de niveaux immuables, qu'une écriture — même petite — fusionne de temps
-  en temps, l'ancienne et la nouvelle version coexistant jusqu'à la validation (mesuré : +444 Mio sur un
-  magasin de 5 millions de triplets qui en occupe 722). La mémoire des quads supprimés est rendue au plus
+- **En mode mémoire, le jeu de données doit tenir en mémoire vive** (85 à 87 octets par triplet sur le jeu de
+  mesure) ; le disque n'assure que la durabilité. **Une écriture peut demander en pointe jusqu'à une fois la
+  taille des index en plus** : l'index est fait de niveaux immuables, qu'une écriture — même petite — fusionne
+  de temps en temps, l'ancienne et la nouvelle version coexistant jusqu'à la validation (mesuré : +444 Mio sur
+  un magasin de 5 millions de triplets qui en occupe 722). La mémoire des quads supprimés est rendue au plus
   tard quand ils dépassent le quart du magasin, ou à la demande (`Store::optimize`) ; celle de leurs termes
-  ne l'est jamais : le dictionnaire n'a pas de ramasse-miettes.
+  ne l'est jamais : le dictionnaire n'a pas de ramasse-miettes, dans aucun des deux modes.
+- **Le mode disque est une première livraison** ; ses mesures et ses objectifs sont dans
+  [`docs/disque/05-planification.md`](docs/disque/05-planification.md), § D5.6.
+  - *Il est plus lent que le mode mémoire*, d'autant plus que le cache est petit devant les données. À
+    10 millions de triplets (805 Mio de fichiers), une requête ponctuelle coûte 1,5 fois celle du mode mémoire
+    sous un budget de 2 Gio, 4,9 fois sous 256 Mio, 7,1 fois sous 64 Mio — **l'objectif était 3 fois, il n'est
+    atteint que lorsque les données tiennent dans le cache**. Une jointure qui sonde l'index au hasard sur tout
+    le graphe passe de 2,9 s à 14 s sous 256 Mio et à 54 s sous 64 Mio. Le chargement tombe de 1,7 million de
+    triplets par seconde à 343 000 sous 256 Mio et 121 000 sous 64 Mio.
+  - *Aucune mesure n'a sollicité un disque* : les fichiers tenaient dans la mémoire de la machine, où le
+    système les garde. Les durées publiées sont celles du chemin de lecture, non d'un support lent. Le mode
+    n'a pas été essayé au-delà de 10 millions de triplets.
+  - *Un chargement relit et réécrit beaucoup, surtout sous un petit budget* : pour 3 millions de triplets
+    (229 Mio de fichiers), 0,8 Gio écrits et 0,9 Gio lus sous 256 Mio ; 2,5 Gio écrits et 20 Gio lus sous
+    16 Mio. Sur un disque lent, un gros chargement sous petit budget serait bien plus long que mesuré ici :
+    charger sous un budget large, puis servir sous un budget étroit — le budget se choisit à chaque ouverture.
+  - *Une écriture attend les fusions qu'elle déclenche* : elles sont faites par l'écrivain, dans sa
+    transaction, sans fil d'arrière-plan. Les lectures ne sont pas bloquées. Tant qu'une lecture en cours
+    retient un instantané, les fichiers que les fusions ont remplacés restent sur le disque.
+  - *Espace disque* : 84 octets par triplet du graphe par défaut et environ 200 par quad d'un graphe nommé
+    (six index au lieu de trois), sans compression ; jusqu'à 1,5 fois ce volume pendant un chargement, et davantage pendant une requête de mise à jour qui enchaîne de gros `COPY`, `MOVE` ou `ADD`
+    (647 Mio au plus haut pour deux copies successives d'un million de triplets, 447 Mio à la fin). Les textes
+    des termes supprimés ne sont jamais repris.
+  - *Hors budget, sans borne* : les termes-triplets de RDF 1.2 restent en mémoire (144 octets par
+    terme-triplet distinct) ; un chargement garde en mémoire une entrée par étiquette de nœud anonyme du
+    document ; Turtle, TriG et RDF/XML sont lus en entier avant analyse (N-Triples et N-Quads le sont ligne à
+    ligne).
+  - *Un bloc altéré arrête le magasin* : la lecture qui le rencontre échoue avec une erreur qui nomme le
+    fichier et le bloc, puis requêtes et écritures sont refusées jusqu'à la réouverture. Il n'y a pas d'outil
+    de réparation : on restaure une sauvegarde ou on recharge les données.
+  - `--no-sync` ne supprime que la synchronisation du journal ; les fichiers de données restent synchronisés.
+  - Non réalisés : filtres de Bloom, chargement par tri externe, compression, fusions partielles ou en
+    arrière-plan, conversion en place d'un mode à l'autre, exposition des compteurs du cache par le serveur.
 - **Pas de TLS**, ni côté serveur ni pour `SERVICE` et `LOAD` (`https://` est refusé) ; pas d'authentification.
 - **Pas d'inférence** (RDFS, OWL, régimes d'inférence de SPARQL).
-- **RDF/XML en lecture seulement** ; ni JSON-LD ni RDFa.
+- **RDF/XML en lecture seulement** ; ni JSON-LD, ni RDFa, ni N3.
 - **Le plafond de mémoire d'une requête est une estimation, non une mesure.**
   - *Ce qu'il compte* : la requête elle-même (texte, analyse, planification) ; ce que l'évaluation conserve
     (lignes triées, dédoublonnées ou regroupées, tables intermédiaires, nœuds visités par les chemins,
@@ -196,8 +299,10 @@ Sans les suites du W3C, `cargo test` passe et signale que le test de conformité
     l'allocateur, et les fusions de niveaux de l'index décrites ci-dessus.
   - *Ce qui n'y est pas soumis* : `rusted load`, `Store::load_*` et les corps du Graph Store Protocol
     (bornés par `--max-body-size`, 1 Gio par défaut), ainsi que `COPY`, `MOVE`, `ADD`, `CLEAR GRAPH` et
-    `DROP GRAPH`. Leur mémoire de travail est proportionnelle au document ou au graphe traité : 150 à
-    580 Mio pour un graphe d'un million de triplets, 14 à 41 fois le texte d'un document RDF/XML.
+    `DROP GRAPH`. En mode mémoire, leur mémoire de travail est proportionnelle au document ou au graphe
+    traité : 150 à 580 Mio pour un graphe d'un million de triplets, 14 à 41 fois le texte d'un document
+    RDF/XML. En mode disque, ces cinq opérations sur les graphes procèdent par tranches, sans mémoire
+    proportionnelle au graphe (18 Mio résidents pour copier 3 millions de triplets sous un budget de 16 Mio).
   - *Ce qu'il interdit en pratique*, sous les 512 Mio par défaut du serveur : un `INSERT DATA` de plus de
     370 000 à 440 000 triplets ; un `LOAD` de plus de 1,4 million de triplets environ en N-Triples ou en
     Turtle, 250 000 en RDF/XML ; un `INSERT … WHERE` qui écrit plus de 3 millions de triplets environ
@@ -209,8 +314,8 @@ Sans les suites du W3C, `cargo test` passe et signale que le test de conformité
     dictionnaire y restent, sans être référencés.
   - Le serveur peut occuper jusqu'à `--threads` × `--memory-limit` en plus du magasin ; il reste prudent
     de l'exécuter dans un environnement à mémoire bornée.
-- La réouverture d'un magasin durable prend 1,6 à 3 s pour 10 millions de triplets, selon les exécutions
-  (objectif : 1 s).
+- La réouverture d'un magasin durable en mode mémoire prend 1,6 à 3 s pour 10 millions de triplets, selon
+  les exécutions (objectif : 1 s). En mode disque, elle ne dépend pas du volume des données.
 - Turtle, TriG et RDF/XML sont lus en entier avant analyse ; seuls N-Triples et N-Quads sont lus en flux.
 - Non réalisés : `EXPLAIN`, graphe par défaut « union », références arrière dans les expressions
   rationnelles (dont les classes Unicode `\w`, `\d`, `\p{…}` sont approchées).
@@ -230,6 +335,9 @@ Sans les suites du W3C, `cargo test` passe et signale que le test de conformité
 | [`docs/05-planification.md`](docs/05-planification.md) | lots, risques, état d'avancement |
 | [`docs/conformite.md`](docs/conformite.md) | rapport de conformité |
 | [`docs/performances.md`](docs/performances.md) | mesures de performance |
+| [`docs/banc-comparatif.md`](docs/banc-comparatif.md) | rapport du banc comparatif face à Oxigraph |
+| [`docs/disque/`](docs/disque/01-specifications-fonctionnelles.md) | mode disque : spécifications (D1), état de l'art (D2), contraintes et objectifs (D3), architecture et formats de fichiers (D4), état d'avancement et mesures (D5) ; sorties des outils de mesure dans `docs/disque/mesures/` |
+| [`bench/README.md`](bench/README.md) | méthode et mode d'emploi du banc comparatif |
 
 ## Licence
 

@@ -1,0 +1,9 @@
+# title: Produits d'une catégorie dans une fourchette de prix
+# category: filtres
+# mix: yes
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?product ?price WHERE { ?product v:category %category% ; v:price ?price FILTER(?price > 100 && ?price < 1000) } ORDER BY ?price ?product LIMIT 20

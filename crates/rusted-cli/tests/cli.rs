@@ -165,10 +165,15 @@ fn usage_and_operation_errors() {
     // Aide et version.
     assert!(work.ok(&["help"]).contains("Commandes :"));
     assert!(work.ok(&["--help"]).contains("Commandes :"));
-    for command in ["load", "query", "update", "dump", "serve", "convert", "stats", "checkpoint", "bench"] {
+    for command in ["load", "query", "update", "dump", "serve", "convert", "stats", "checkpoint", "optimize", "bench"] {
         assert!(work.ok(&["help", command]).starts_with("Usage : rusted "), "{command}");
         assert!(work.ok(&[command, "--help"]).starts_with("Usage : rusted "), "{command}");
+        // Toute commande qui ouvre un dossier accepte les options de stockage ; le banc
+        // de mesure aussi, qui mesure l'un ou l'autre mode.
+        let takes_storage_options = command != "convert";
+        assert_eq!(work.ok(&["help", command]).contains("--storage-memory <octets>"), takes_storage_options, "{command}");
     }
+    assert!(work.ok(&["help", "storage"]).contains("rusted load --location neuf --storage disk"));
     assert!(work.ok(&["--version"]).starts_with("rusted "));
     // Erreurs d'usage : code 2.
     assert!(work.fails(&[], 2).contains("Commandes :"));
@@ -203,12 +208,27 @@ fn usage_and_operation_errors() {
         &["dump", "--location", "store", "extra"],
         &["stats"],
         &["checkpoint"],
+        &["optimize"],
+        &["optimize", "--location", "store", "extra"],
+        &["load", "--location", "store", "--storage", "tape", "data.ttl"],
+        &["load", "--location", "store", "--storage", "disk", "--storage", "disk", "data.ttl"],
+        &["load", "--location", "store", "--storage", "disk", "--storage-memory", "beaucoup", "data.ttl"],
+        &["load", "--location", "store", "--storage", "disk", "--storage-memory", "8M", "data.ttl"],
+        &["load", "--location", "store", "--storage-memory", "0", "data.ttl"],
+        &["query", "--storage", "disk", "ASK {}"],
+        &["query", "--data", "data.ttl", "--storage", "disk", "ASK {}"],
+        &["query", "--storage-memory", "64M", "ASK {}"],
+        &["serve", "--storage", "disk"],
         &["serve", "--threads", "0"],
         &["serve", "--max-body-size", "beaucoup"],
         &["serve", "--read-only=oui"],
         &["convert"],
         &["convert", "a.ttl", "b.nt", "c.nt"],
         &["bench", "--triples", "12"],
+        &["bench", "--storage", "tape"],
+        &["bench", "--storage-memory", "64M"],
+        &["bench", "--storage", "memory", "--storage-memory", "64M"],
+        &["bench", "--storage", "disk", "--storage-memory", "8M"],
     ] {
         let message = work.fails(arguments, 2);
         assert!(message.starts_with("rusted : ") && message.contains("rusted help"), "{arguments:?} : {message}");
@@ -363,6 +383,127 @@ fn serving_over_http() {
     assert_eq!(work.ok(&["dump", "--location", "store"]).lines().count(), 5);
 }
 
+/// Lignes triées d'un export.
+fn sorted_lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn disk_storage_mode() {
+    let work = Workspace::new();
+    // Les mêmes commandes sur deux dossiers : l'un en mode disque, l'autre en mémoire.
+    let output = work.run(&["load", "--location", "disk", "--storage", "disk", "--storage-memory", "16M", "data.ttl"]);
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("5 quads lus, 5 ajoutés") && log.contains("stockage : "), "{log}");
+    work.ok(&["load", "--location", "plain", "data.ttl"]);
+    assert!(Path::new(&work.path("disk/MANIFEST")).exists() && !Path::new(&work.path("disk/checkpoint.bin")).exists());
+    assert!(!Path::new(&work.path("plain/MANIFEST")).exists());
+    // Le mode n'a plus à être répété : il est reconnu.
+    for store in ["disk", "plain"] {
+        work.ok(&["load", "--location", store, "--graph", "http://example.org/g", "--format", "turtle", "data.ttl"]);
+        work.ok(&["update", "--location", store, "INSERT DATA { <http://example.org/carol> <http://xmlns.com/foaf/0.1/name> \"Carol\" } ; CREATE GRAPH <http://example.org/vide>"]);
+    }
+    let names = "PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?g ?n WHERE { { ?p foaf:name ?n } UNION { GRAPH ?g { ?p foaf:name ?n } } } ORDER BY ?g ?n";
+    let expected = work.ok(&["query", "--location", "plain", names]);
+    assert_eq!(expected.lines().count(), 6);
+    assert_eq!(work.ok(&["query", "--location", "disk", names]), expected);
+    assert_eq!(work.ok(&["query", "--location", "disk", "--storage", "disk", "--storage-memory", "64M", names]), expected);
+    let dump = work.ok(&["dump", "--location", "plain"]);
+    assert_eq!(dump.lines().count(), 11);
+    assert_eq!(sorted_lines(&work.ok(&["dump", "--location", "disk"])), sorted_lines(&dump));
+    for arguments in [&["--graph", "http://example.org/g", "--format", "nt"][..], &["--default-graph", "--format", "ttl"]] {
+        let export = |store: &str| work.ok(&[&["dump", "--location", store][..], arguments].concat());
+        assert_eq!(sorted_lines(&export("disk")), sorted_lines(&export("plain")), "{arguments:?}");
+    }
+    // Mesures : le mode, et en mode disque les fichiers, les niveaux, le budget, le cache.
+    let stats = work.ok(&["stats", "--location", "disk"]);
+    for expected in [
+        "mode de stockage              : disk",
+        "triplets du graphe par défaut : 6",
+        "graphes nommés                : 2",
+        "fichiers de données           : ",
+        "fichiers d'index              : ",
+        "entrées tenues par le journal : ",
+        "budget mémoire du stockage    : 256.0 Mio",
+        "cache de blocs                : ",
+    ] {
+        assert!(stats.contains(expected), "{expected} : {stats}");
+    }
+    assert!(work.ok(&["stats", "--location", "disk", "--storage-memory", "32M"]).contains("budget mémoire du stockage    : 32.0 Mio"));
+    let stats = work.ok(&["stats", "--location", "plain"]);
+    assert!(stats.contains("mode de stockage              : memory") && !stats.contains("budget"), "{stats}");
+    // Point de contrôle et compactage : le contenu ne change pas.
+    work.ok(&["checkpoint", "--location", "disk"]);
+    assert!(work.ok(&["stats", "--location", "disk"]).contains("entrées tenues par le journal : 0"));
+    let output = work.run(&["optimize", "--location", "disk"]);
+    assert!(output.status.success() && String::from_utf8_lossy(&output.stderr).contains("index compactés"));
+    assert_eq!(sorted_lines(&work.ok(&["dump", "--location", "disk"])), sorted_lines(&dump));
+    let output = work.run(&["optimize", "--location", "plain"]);
+    assert!(output.status.success() && String::from_utf8_lossy(&output.stderr).contains("rien à compacter"));
+
+    // Un mode qui n'est pas celui du dossier est refusé : le message nomme le mode
+    // trouvé et la marche à suivre. Le dossier n'en souffre pas.
+    let refusal = work.fails(&["stats", "--location", "disk", "--storage", "memory"], 1);
+    assert!(refusal.contains("mode disque") && refusal.contains("rusted dump") && refusal.contains("--storage memory"), "{refusal}");
+    let refusal = work.fails(&["update", "--location", "plain", "--storage", "disk", "CLEAR ALL"], 1);
+    assert!(refusal.contains("mode mémoire") && refusal.contains("rusted dump") && refusal.contains("--storage disk"), "{refusal}");
+    assert_eq!(sorted_lines(&work.ok(&["dump", "--location", "disk"])), sorted_lines(&dump));
+    assert_eq!(work.ok(&["dump", "--location", "plain"]), dump);
+    // Un budget donné à un magasin en mémoire est signalé comme sans effet.
+    let output = work.run(&["stats", "--location", "plain", "--storage-memory", "32M"]);
+    assert!(output.status.success() && String::from_utf8_lossy(&output.stderr).contains("sans effet"));
+    // Un budget refusé ne crée rien.
+    assert!(work.fails(&["load", "--location", "petit", "--storage", "disk", "--storage-memory", "1M", "data.ttl"], 2).contains("16M"));
+    assert!(!Path::new(&work.path("petit")).exists());
+
+    // Conversion d'un mode à l'autre : export, puis chargement dans un dossier neuf.
+    work.ok(&["dump", "--location", "plain", "--output", "plain.nq"]);
+    work.ok(&["load", "--location", "converted", "--storage", "disk", "plain.nq"]);
+    assert!(work.ok(&["stats", "--location", "converted"]).contains("mode de stockage              : disk"));
+    work.ok(&["dump", "--location", "converted", "--output", "converted.nq"]);
+    work.ok(&["load", "--location", "back", "--storage", "memory", "converted.nq"]);
+    assert_eq!(work.ok(&["dump", "--location", "back"]).lines().count(), 11);
+    assert_eq!(work.ok(&["query", "--location", "converted", names]), expected);
+    assert_eq!(work.ok(&["query", "--location", "back", names]), expected);
+
+    // Un fichier invalide ne modifie pas un magasin en mode disque.
+    std::fs::write(work.path("broken.nt"), "<http://e/s> <http://e/p> \"v\" .\nn'importe quoi\n").unwrap();
+    assert!(work.fails(&["load", "--location", "disk", "broken.nt"], 1).contains("ligne 2"));
+    assert_eq!(sorted_lines(&work.ok(&["dump", "--location", "disk"])), sorted_lines(&dump));
+
+    // Le serveur : ce qui est écrit par HTTP est retrouvé par la ligne de commande, même
+    // si le serveur est arrêté sans ménagement ; un dossier ouvert est verrouillé.
+    let mut server = spawn_server(&work, &["--location", "disk", "--storage-memory", "16M", "--no-sync"]);
+    let ask = http_request("GET", &format!("{}/sparql?query=ASK%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D", server.url), &[], None).unwrap();
+    assert_eq!((ask.status, String::from_utf8_lossy(&ask.body).trim()), (200, r#"{"head":{},"boolean":true}"#));
+    let put = http_request(
+        "PUT",
+        &format!("{}/store?graph=http%3A%2F%2Fe%2Fg", server.url),
+        &[("Content-Type", "text/turtle")],
+        Some(DATA.as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(put.status, 201);
+    let update = http_request(
+        "POST",
+        &format!("{}/update", server.url),
+        &[("Content-Type", "application/sparql-update")],
+        Some(b"DROP GRAPH <http://example.org/g> ; INSERT DATA { <http://e/s> <http://e/p> 1 }"),
+    )
+    .unwrap();
+    assert_eq!(update.status, 204);
+    let export = http_request("GET", &format!("{}/store?graph=http%3A%2F%2Fe%2Fg", server.url), &[("Accept", "application/n-triples")], None).unwrap();
+    assert_eq!((export.status, String::from_utf8_lossy(&export.body).lines().count()), (200, 5));
+    assert!(work.fails(&["stats", "--location", "disk"], 1).contains("déjà ouvert"));
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    // 11 quads, moins les 5 du graphe supprimé, plus les 5 du graphe écrit et 1 triplet.
+    assert_eq!(work.ok(&["dump", "--location", "disk"]).lines().count(), 12);
+}
+
 #[test]
 fn benchmark_runs() {
     let work = Workspace::new();
@@ -378,6 +519,91 @@ fn benchmark_runs() {
     assert!(work.fails(&["bench", "--triples", "20000", "--location", "occupied"], 2).contains("vide"));
     work.ok(&["bench", "--triples", "20000", "--quick", "--location", "kept", "--keep"]);
     assert!(Path::new(&work.path("kept/checkpoint.bin")).exists());
+    // Le mode explicite est le mode par défaut.
+    let explicit = work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "memory"]);
+    assert!(explicit.contains("| CP-01 |") && !explicit.contains("| CD-08 |"), "{explicit}");
+}
+
+#[test]
+fn benchmark_runs_in_disk_mode() {
+    let work = Workspace::new();
+    let report = work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "disk", "--storage-memory", "16M"]);
+    assert!(report.contains("| Id | Mesure | Résultat | Objectif |"), "{report}");
+    assert!(report.contains("Mode de stockage : disk, budget mémoire du stockage de 16 Mio."), "{report}");
+    for id in ["CD-02", "CD-04", "CD-05", "CD-06", "CD-07", "CD-08", "CD-09", "CD-10", "CD-12"] {
+        assert!(report.contains(&format!("| {id} |")), "{id} manque : {report}");
+    }
+    assert!(!report.contains("| CP-01 |"), "{report}");
+    assert!(report.contains("20 000 triplets"));
+    // Les données engendrées et le magasin restent dans le dossier demandé.
+    work.ok(&["bench", "--triples", "20000", "--quick", "--storage", "disk", "--location", "kept", "--keep"]);
+    assert!(Path::new(&work.path("kept/donnees.nt")).exists());
+    assert!(Path::new(&work.path("kept/magasin/MANIFEST")).exists());
+    // Le magasin laissé est un magasin en mode disque ordinaire : 20 000 triplets et les 5 200 des transactions.
+    let stats = work.ok(&["stats", "--location", "kept/magasin"]);
+    assert!(stats.contains("mode de stockage") && stats.contains("disk"), "{stats}");
+    assert!(stats.contains("25200"), "{stats}");
+}
+
+/// Le mode disque dans un processus confiné à 32 Mio d'espace d'adressage, sous un
+/// budget de 16 Mio : 600 000 triplets — une cinquantaine de mébioctets de fichiers —
+/// sont chargés, comptés, copiés dans un graphe nommé, puis ce graphe est supprimé.
+/// Le mode mémoire ne peut pas même les charger dans cet espace ; et `COPY` n'y
+/// tiendrait pas davantage s'il gardait en mémoire le graphe qu'il copie (un million
+/// d'emplacements de 24 octets, une fois le vecteur agrandi).
+///
+/// `MALLOC_ARENA_MAX=1` : voir [`confined_query`].
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_mode_fits_a_confined_process() {
+    const SUBJECTS: usize = 60_000;
+    let work = Workspace::new();
+    let mut data = String::with_capacity(64 << 20);
+    for i in 0..SUBJECTS {
+        let subject = format!("<http://example.org/s/{i}>");
+        data.push_str(&format!("{subject} <http://example.org/nom> \"sujet numéro {i}\" .\n"));
+        data.push_str(&format!("{subject} <http://example.org/rang> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i % 1000));
+        for k in 0..8 {
+            let other = (i * 7919 + k * 104_729) % SUBJECTS;
+            data.push_str(&format!("{subject} <http://example.org/p{k}> <http://example.org/s/{other}> .\n"));
+        }
+    }
+    std::fs::write(work.path("grand.nt"), data).unwrap();
+    let confined = |arguments: &[&str]| -> Output {
+        Command::new("sh")
+            .args(["-c", "ulimit -c 0; ulimit -v 32768 && exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_rusted")])
+            .args(arguments)
+            .env("MALLOC_ARENA_MAX", "1")
+            .current_dir(&work.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |arguments: &[&str]| -> String {
+        let output = confined(arguments);
+        assert!(output.status.success(), "{arguments:?} : {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // Témoin : dans cet espace, le mode mémoire ne peut pas charger ces données.
+    let output = confined(&["load", "--location", "memoire", "grand.nt"]);
+    assert!(!output.status.success(), "le confinement est sans effet");
+
+    ok(&["load", "--location", "disque", "--storage", "disk", "--storage-memory", "16M", "grand.nt"]);
+    let count = |pattern: &str| -> String {
+        let query = format!("SELECT (COUNT(*) AS ?n) WHERE {{ {pattern} }}");
+        ok(&["query", "--location", "disque", "--storage-memory", "16M", &query])
+    };
+    let update = |update: &str| ok(&["update", "--location", "disque", "--storage-memory", "16M", update]);
+    assert!(count("?s ?p ?o").contains("\"600000\""));
+    update("COPY DEFAULT TO <http://example.org/copie>");
+    assert!(count("GRAPH <http://example.org/copie> { ?s ?p ?o }").contains("\"600000\""));
+    assert!(count("GRAPH ?g { <http://example.org/s/59999> ?p ?o }").contains("\"10\""));
+    assert!(count("?s ?p ?o").contains("\"600000\""));
+    update("DROP GRAPH <http://example.org/copie>");
+    let stats = ok(&["stats", "--location", "disque", "--storage-memory", "16M"]);
+    assert!(stats.contains("triplets du graphe par défaut : 600000"), "{stats}");
+    assert!(stats.contains("quads des graphes nommés      : 0"), "{stats}");
+    assert!(stats.contains("graphes nommés                : 0"), "{stats}");
 }
 
 /// Requête de quelques lignes dont le résultat double de taille à chaque `BIND`.

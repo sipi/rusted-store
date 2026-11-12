@@ -1,7 +1,13 @@
 //! # rusted-store
 //!
 //! Magasin de quads **RDF 1.2** interrogeable en **SPARQL 1.2**, en mémoire ou durable
-//! sur disque (journal des transactions et points de contrôle).
+//! sur disque.
+//!
+//! Un magasin durable a l'un de deux modes de stockage, fixé à la création de son
+//! répertoire (voir [`StorageMode`]) : **mémoire** — tout le jeu de données en mémoire,
+//! le disque ne portant qu'un journal et des points de contrôle — ou **disque** — les
+//! données dans des fichiers lus à la demande, la mémoire du stockage étant bornée par
+//! un budget.
 //!
 //! ```
 //! use rusted_store::{QueryResults, RdfFormat, Store};
@@ -32,11 +38,11 @@ pub use rusted_sparql::{
     parse_query, parse_query_within, parse_update, parse_update_within,
 };
 pub use rusted_sparql::algebra::UpdateOperation;
-pub use rusted_storage::StorageError;
+pub use rusted_storage::{CacheStats, DiskStats, IoStats, StorageError};
 
 use rusted_io::serializer::QuadWriter;
 use rusted_sparql::{CollectSink, GraphResultsWriter, ResultsWriter};
-use rusted_storage::{BlankNodeMap, GraphSelector, Id, PersistOptions, Snapshot, Storage};
+use rusted_storage::{BlankNodeMap, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, Storage};
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -129,6 +135,45 @@ impl From<io::Error> for Error {
     }
 }
 
+/// Mode de stockage d'un magasin durable. Il est fixé à la création du répertoire de
+/// données ; passer de l'un à l'autre se fait par export puis chargement dans un
+/// répertoire neuf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Tout le jeu de données en mémoire : le disque porte le journal des
+    /// transactions et des points de contrôle, relus en entier à l'ouverture. Le plus
+    /// rapide, pour des données qui tiennent en mémoire.
+    Memory,
+    /// Les données dans des fichiers lus à la demande, la mémoire du stockage étant
+    /// bornée par un budget ([`StoreOptions::storage_memory`]). Pour des données plus
+    /// grandes que la mémoire ; l'ouverture ne dépend pas de leur volume.
+    Disk,
+}
+
+impl StorageMode {
+    /// Nom du mode, tel que la ligne de commande l'attend.
+    pub fn name(self) -> &'static str {
+        match self {
+            StorageMode::Memory => "memory",
+            StorageMode::Disk => "disk",
+        }
+    }
+
+    /// Mode désigné par `name` (`memory` ou `disk`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "memory" => Some(StorageMode::Memory),
+            "disk" => Some(StorageMode::Disk),
+            _ => None,
+        }
+    }
+}
+
+/// Budget mémoire par défaut du stockage en mode disque, en octets.
+pub const DEFAULT_STORAGE_MEMORY: u64 = rusted_storage::DEFAULT_MEMORY;
+/// Plus petit budget mémoire accepté en mode disque, en octets.
+pub const MIN_STORAGE_MEMORY: u64 = rusted_storage::MIN_MEMORY;
+
 /// Réglages d'un magasin, fixés à sa création.
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
@@ -150,6 +195,15 @@ pub struct StoreOptions {
     pub allow_file_load: bool,
     /// Autorise `SERVICE <http://…>` et `LOAD <http://…>`.
     pub allow_network: bool,
+    /// Magasin persistant : mode de stockage. `None` : celui du répertoire s'il
+    /// contient déjà un magasin, sinon [`StorageMode::Memory`]. Un mode qui n'est pas
+    /// celui du répertoire est refusé à l'ouverture.
+    pub storage: Option<StorageMode>,
+    /// Mode disque : budget mémoire du stockage, en octets — cache de blocs, niveaux
+    /// d'index récents, tampons des fusions. Au moins [`MIN_STORAGE_MEMORY`] ; il peut
+    /// changer d'une ouverture à l'autre. La mémoire de travail des requêtes
+    /// ([`StoreOptions::memory_limit`]) n'en fait pas partie.
+    pub storage_memory: u64,
 }
 
 impl Default for StoreOptions {
@@ -162,6 +216,8 @@ impl Default for StoreOptions {
             memory_limit: None,
             allow_file_load: false,
             allow_network: false,
+            storage: None,
+            storage_memory: DEFAULT_STORAGE_MEMORY,
         }
     }
 }
@@ -266,14 +322,20 @@ pub struct Stats {
     pub named_graph_quads: usize,
     /// Graphes nommés existants, vides compris.
     pub named_graphs: usize,
-    /// Chaînes distinctes du dictionnaire (IRI, formes lexicales, étiquettes).
+    /// Chaînes distinctes du dictionnaire (IRI, formes lexicales, étiquettes). En mode
+    /// disque, les IRI de types de données, tenues à part, n'y sont pas comptées.
     pub strings: u64,
     /// Termes-triplets distincts.
     pub triple_terms: u64,
-    /// Mémoire occupée par les index, en octets (dictionnaire non compris).
+    /// Mémoire occupée par les index, en octets (dictionnaire non compris ; en mode
+    /// disque : niveaux récents et sommets des fichiers ouverts, cache non compris).
     pub index_bytes: usize,
     /// Vrai si les transactions sont journalisées sur disque.
     pub persistent: bool,
+    /// Mode de stockage (un magasin non durable est en mémoire).
+    pub storage: StorageMode,
+    /// Mode disque : fichiers, niveaux, cache.
+    pub disk: Option<DiskStats>,
 }
 
 /// Préfixes proposés par défaut aux sorties Turtle et TriG.
@@ -326,10 +388,64 @@ impl Store {
     }
 
     /// Comme [`Store::open`], avec des réglages particuliers.
+    ///
+    /// Le mode de stockage est celui de [`StoreOptions::storage`] ; à défaut, celui du
+    /// répertoire s'il contient déjà un magasin, sinon le mode mémoire.
     pub fn open_with(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self, Error> {
-        let persist = PersistOptions { sync: options.sync, checkpoint_wal_bytes: options.checkpoint_wal_bytes };
-        let storage = rusted_storage::open_persistent(path.as_ref(), persist)?;
+        let path = path.as_ref();
+        let mode = options.storage.or_else(|| Self::storage_mode_of(path)).unwrap_or(StorageMode::Memory);
+        let storage = match mode {
+            StorageMode::Memory => {
+                let persist = PersistOptions { sync: options.sync, checkpoint_wal_bytes: options.checkpoint_wal_bytes };
+                rusted_storage::open_persistent(path, persist)?
+            }
+            StorageMode::Disk => {
+                let disk = DiskOptions {
+                    memory: options.storage_memory,
+                    sync: options.sync,
+                    checkpoint_wal_bytes: options.checkpoint_wal_bytes,
+                    ..DiskOptions::default()
+                };
+                rusted_storage::open_on_disk(path, &disk)?
+            }
+        };
         Ok(Self { storage: Arc::new(storage), options: Arc::new(options) })
+    }
+
+    /// Magasin posé sur un moteur de stockage déjà ouvert. Sert à régler le moteur plus
+    /// finement que ne le permet [`StoreOptions`] (essais : voir
+    /// `rusted_storage::DiskOptions`) ; les champs de `options` qui décrivent le
+    /// stockage (`storage`, `storage_memory`, `sync`, `checkpoint_wal_bytes`) sont alors
+    /// sans effet.
+    pub fn from_storage(storage: Storage, options: StoreOptions) -> Self {
+        Self { storage: Arc::new(storage), options: Arc::new(options) }
+    }
+
+    /// Mode de stockage du magasin que contient le répertoire `path` ; `None` s'il
+    /// n'en contient pas.
+    pub fn storage_mode_of(path: impl AsRef<Path>) -> Option<StorageMode> {
+        let path = path.as_ref();
+        if path.join("MANIFEST").exists() {
+            Some(StorageMode::Disk)
+        } else if rusted_storage::is_memory_store(path) {
+            Some(StorageMode::Memory)
+        } else {
+            None
+        }
+    }
+
+    /// Mode de stockage de ce magasin (un magasin non durable est en mémoire).
+    pub fn storage_mode(&self) -> StorageMode {
+        if self.storage.disk_context().is_some() { StorageMode::Disk } else { StorageMode::Memory }
+    }
+
+    /// En mode disque : erreur si une lecture de fichier a échoué depuis l'ouverture
+    /// (fichier altéré, erreur d'entrée-sortie). Les résultats produits depuis peuvent
+    /// être incomplets, et le magasin doit être rouvert. Les requêtes, les exports et
+    /// les écritures font ce contrôle d'eux-mêmes ; il sert après les accès qui ne
+    /// rendent pas d'erreur ([`Store::contains`], [`Store::quads_matching`]…).
+    pub fn health(&self) -> Result<(), Error> {
+        Ok(self.storage.health()?)
     }
 
     /// Réglages du magasin.
@@ -565,6 +681,8 @@ impl Store {
                 dataset: options.dataset.as_ref(),
             };
             rusted_sparql::evaluate_query(query, snapshot.dictionary(), snapshot.state(), &sparql_options, sink)?;
+            // Mode disque : une lecture qui a échoué a pu tronquer les résultats.
+            self.storage.health()?;
             Ok(())
         })?
     }
@@ -793,6 +911,8 @@ impl Store {
                 }
             }
         }
+        // Mode disque : une lecture qui a échoué a tronqué l'export.
+        self.storage.health()?;
         writer.finish()?.flush()?;
         Ok(())
     }
@@ -811,11 +931,16 @@ impl Store {
             triple_terms: snapshot.dictionary().triple_count(),
             index_bytes: state.memory_bytes(),
             persistent: self.storage.is_persistent(),
+            storage: self.storage_mode(),
+            disk: self.storage.disk_stats(),
         }
     }
 
     /// Écrit un point de contrôle : le journal repart de zéro et la prochaine
-    /// ouverture n'a plus à le rejouer. Renvoie `false` pour un magasin en mémoire.
+    /// ouverture n'a plus à le rejouer. Renvoie `false` pour un magasin non durable.
+    ///
+    /// En mode disque, tout ce que seul le journal protégeait est écrit dans les
+    /// fichiers d'index.
     pub fn checkpoint(&self) -> Result<bool, Error> {
         Ok(self.storage.checkpoint()?)
     }
@@ -824,6 +949,10 @@ impl Store {
     /// et la mémoire des quads supprimés encore masqués dans un niveau ancien est
     /// rendue. (Sans cet appel, elle l'est quand les suppressions en attente dépassent
     /// le quart des quads du magasin, ou quand leur niveau est fusionné.)
+    ///
+    /// En mode disque, chaque index est réécrit en un seul fichier : l'opération lit et
+    /// écrit toutes les données, et demande, le temps de la réécriture, un espace
+    /// disque libre égal à celui qu'elles occupent.
     pub fn optimize(&self) -> Result<(), Error> {
         let mut tx = self.storage.transaction();
         tx.compact();

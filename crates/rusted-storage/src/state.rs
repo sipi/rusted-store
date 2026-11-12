@@ -9,8 +9,11 @@
 //! Un `State` se clone en temps constant (les niveaux des index sont partagés) : c'est
 //! ce qui sert d'instantané aux lecteurs et de copie de travail à l'écrivain.
 
+use crate::disk::context::DiskContext;
 use crate::id::{self, Id};
 use crate::lsm::{Key, LsmIndex, Scan};
+use crate::storage::{Family, StorageError};
+use std::sync::Arc;
 
 /// Quad encodé : `[sujet, prédicat, objet, graphe]`, le graphe par défaut valant
 /// [`id::NONE`].
@@ -128,8 +131,26 @@ impl Iterator for QuadScan<'_> {
 }
 
 impl State {
+    /// État vide, tout en mémoire.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// État vide dont les index écrivent leurs niveaux anciens dans le répertoire de
+    /// `context` (mode disque).
+    pub fn with_disk(context: &Arc<DiskContext>) -> Self {
+        Self {
+            spo: LsmIndex::with_disk(context),
+            pos: LsmIndex::with_disk(context),
+            osp: LsmIndex::with_disk(context),
+            gspo: LsmIndex::with_disk(context),
+            gpos: LsmIndex::with_disk(context),
+            gosp: LsmIndex::with_disk(context),
+            spog: LsmIndex::with_disk(context),
+            posg: LsmIndex::with_disk(context),
+            ospg: LsmIndex::with_disk(context),
+            graphs: LsmIndex::with_disk(context),
+        }
     }
 
     /// Nombre de triplets du graphe par défaut.
@@ -254,17 +275,31 @@ impl State {
     }
 
     /// Fusionne les niveaux de tous les index (lectures plus rapides).
-    pub fn compact(&mut self) {
-        self.spo.compact();
-        self.pos.compact();
-        self.osp.compact();
-        self.gspo.compact();
-        self.gpos.compact();
-        self.gosp.compact();
-        self.spog.compact();
-        self.posg.compact();
-        self.ospg.compact();
-        self.graphs.compact();
+    pub fn compact(&mut self) -> Result<(), StorageError> {
+        self.spo.compact()?;
+        self.pos.compact()?;
+        self.osp.compact()?;
+        self.gspo.compact()?;
+        self.gpos.compact()?;
+        self.gosp.compact()?;
+        self.spog.compact()?;
+        self.posg.compact()?;
+        self.ospg.compact()?;
+        self.graphs.compact()
+    }
+
+    /// Nombre de tranches triées (fichiers) des index (mode disque).
+    pub fn run_count(&self) -> usize {
+        self.spo.runs().count()
+            + self.pos.runs().count()
+            + self.osp.runs().count()
+            + self.gspo.runs().count()
+            + self.gpos.runs().count()
+            + self.gosp.runs().count()
+            + self.spog.runs().count()
+            + self.posg.runs().count()
+            + self.ospg.runs().count()
+            + self.graphs.runs().count()
     }
 
     /// Nombre maximal de niveaux non vides parmi les index.
@@ -302,52 +337,146 @@ impl State {
     // ----- modification (lots normalisés) --------------------------------------
 
     /// Applique au graphe par défaut un lot normalisé, donné dans l'ordre SPO.
-    pub(crate) fn apply_triples(&mut self, adds: Vec<Key<3>>, dels: Vec<Key<3>>) {
+    ///
+    /// En mode disque, une erreur d'écriture peut laisser les trois permutations en
+    /// désaccord : l'état ne doit alors plus être publié (la transaction échoue).
+    pub(crate) fn apply_triples(&mut self, adds: Vec<Key<3>>, dels: Vec<Key<3>>) -> Result<(), StorageError> {
         if adds.is_empty() && dels.is_empty() {
-            return;
+            return Ok(());
         }
         let State { spo, pos, osp, .. } = self;
         if adds.len() + dels.len() >= PARALLEL_THRESHOLD {
-            std::thread::scope(|scope| {
-                scope.spawn(|| apply_permuted(pos, &adds, &dels, POS_FROM_SPO));
-                apply_permuted(osp, &adds, &dels, OSP_FROM_SPO);
+            let (first, second) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| apply_permuted(pos, &adds, &dels, POS_FROM_SPO));
+                let second = apply_permuted(osp, &adds, &dels, OSP_FROM_SPO);
+                (first.join().expect("fil d'application d'un lot"), second)
             });
+            first?;
+            second?;
         } else {
-            apply_permuted(pos, &adds, &dels, POS_FROM_SPO);
-            apply_permuted(osp, &adds, &dels, OSP_FROM_SPO);
+            apply_permuted(pos, &adds, &dels, POS_FROM_SPO)?;
+            apply_permuted(osp, &adds, &dels, OSP_FROM_SPO)?;
         }
-        spo.apply(adds, dels);
+        spo.apply(adds, dels)
     }
 
     /// Applique aux graphes nommés un lot normalisé, donné dans l'ordre GSPO.
-    pub(crate) fn apply_quads(&mut self, adds: Vec<Key<4>>, dels: Vec<Key<4>>) {
+    pub(crate) fn apply_quads(&mut self, adds: Vec<Key<4>>, dels: Vec<Key<4>>) -> Result<(), StorageError> {
         if adds.is_empty() && dels.is_empty() {
-            return;
+            return Ok(());
         }
         let State { gspo, gpos, gosp, spog, posg, ospg, .. } = self;
         if adds.len() + dels.len() >= PARALLEL_THRESHOLD {
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    apply_permuted(gpos, &adds, &dels, GPOS_FROM_GSPO);
-                    apply_permuted(gosp, &adds, &dels, GOSP_FROM_GSPO);
-                    apply_permuted(spog, &adds, &dels, SPOG_FROM_GSPO);
+            let (first, second) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    apply_permuted(gpos, &adds, &dels, GPOS_FROM_GSPO)?;
+                    apply_permuted(gosp, &adds, &dels, GOSP_FROM_GSPO)?;
+                    apply_permuted(spog, &adds, &dels, SPOG_FROM_GSPO)
                 });
-                apply_permuted(posg, &adds, &dels, POSG_FROM_GSPO);
-                apply_permuted(ospg, &adds, &dels, OSPG_FROM_GSPO);
+                let second = apply_permuted(posg, &adds, &dels, POSG_FROM_GSPO)
+                    .and_then(|()| apply_permuted(ospg, &adds, &dels, OSPG_FROM_GSPO));
+                (first.join().expect("fil d'application d'un lot"), second)
             });
+            first?;
+            second?;
         } else {
-            apply_permuted(gpos, &adds, &dels, GPOS_FROM_GSPO);
-            apply_permuted(gosp, &adds, &dels, GOSP_FROM_GSPO);
-            apply_permuted(spog, &adds, &dels, SPOG_FROM_GSPO);
-            apply_permuted(posg, &adds, &dels, POSG_FROM_GSPO);
-            apply_permuted(ospg, &adds, &dels, OSPG_FROM_GSPO);
+            apply_permuted(gpos, &adds, &dels, GPOS_FROM_GSPO)?;
+            apply_permuted(gosp, &adds, &dels, GOSP_FROM_GSPO)?;
+            apply_permuted(spog, &adds, &dels, SPOG_FROM_GSPO)?;
+            apply_permuted(posg, &adds, &dels, POSG_FROM_GSPO)?;
+            apply_permuted(ospg, &adds, &dels, OSPG_FROM_GSPO)?;
         }
-        gspo.apply(adds, dels);
+        gspo.apply(adds, dels)
     }
 
     /// Applique à l'ensemble des graphes nommés un lot normalisé.
-    pub(crate) fn apply_graphs(&mut self, adds: Vec<Key<1>>, dels: Vec<Key<1>>) {
-        self.graphs.apply(adds, dels);
+    pub(crate) fn apply_graphs(&mut self, adds: Vec<Key<1>>, dels: Vec<Key<1>>) -> Result<(), StorageError> {
+        self.graphs.apply(adds, dels)
+    }
+
+    /// Nombre d'entrées que les index d'une famille tiennent en mémoire seulement
+    /// (mode disque : ce que le journal protège).
+    pub(crate) fn volatile_len(&self, family: Family) -> usize {
+        match family {
+            Family::Default => self.spo.volatile_len() + self.pos.volatile_len() + self.osp.volatile_len(),
+            Family::Named => {
+                self.gspo.volatile_len()
+                    + self.gpos.volatile_len()
+                    + self.gosp.volatile_len()
+                    + self.spog.volatile_len()
+                    + self.posg.volatile_len()
+                    + self.ospg.volatile_len()
+            }
+            Family::Graphs => self.graphs.volatile_len(),
+            Family::Dictionary => 0,
+        }
+    }
+
+    /// Écrit dans des fichiers les niveaux volatils des index d'une famille : après
+    /// l'appel, la famille est tout entière dans ses fichiers. Sans effet en mode
+    /// mémoire. Le contenu de l'état ne change pas.
+    pub(crate) fn flush_family(&mut self, family: Family) -> Result<(), StorageError> {
+        let parallel = self.volatile_len(family) >= PARALLEL_THRESHOLD;
+        match family {
+            Family::Default => {
+                let State { spo, pos, osp, .. } = self;
+                if parallel {
+                    let (first, second) = std::thread::scope(|scope| {
+                        let first = scope.spawn(|| pos.flush_volatile());
+                        let second = osp.flush_volatile();
+                        (first.join().expect("fil d'écriture d'un index"), second)
+                    });
+                    first?;
+                    second?;
+                } else {
+                    pos.flush_volatile()?;
+                    osp.flush_volatile()?;
+                }
+                spo.flush_volatile()
+            }
+            Family::Named => {
+                let State { gspo, gpos, gosp, spog, posg, ospg, .. } = self;
+                if parallel {
+                    let (first, second) = std::thread::scope(|scope| {
+                        let first = scope.spawn(|| {
+                            gpos.flush_volatile()?;
+                            gosp.flush_volatile()?;
+                            spog.flush_volatile()
+                        });
+                        let second = posg.flush_volatile().and_then(|()| ospg.flush_volatile());
+                        (first.join().expect("fil d'écriture d'un index"), second)
+                    });
+                    first?;
+                    second?;
+                } else {
+                    gpos.flush_volatile()?;
+                    gosp.flush_volatile()?;
+                    spog.flush_volatile()?;
+                    posg.flush_volatile()?;
+                    ospg.flush_volatile()?;
+                }
+                gspo.flush_volatile()
+            }
+            Family::Graphs => self.graphs.flush_volatile(),
+            Family::Dictionary => Ok(()),
+        }
+    }
+
+    /// Vide le graphe par défaut.
+    pub(crate) fn clear_default(&mut self) {
+        self.spo.clear();
+        self.pos.clear();
+        self.osp.clear();
+    }
+
+    /// Vide tous les graphes nommés, qui continuent d'exister.
+    pub(crate) fn clear_named(&mut self) {
+        self.gspo.clear();
+        self.gpos.clear();
+        self.gosp.clear();
+        self.spog.clear();
+        self.posg.clear();
+        self.ospg.clear();
     }
 }
 
@@ -365,8 +494,8 @@ fn apply_permuted<const N: usize>(
     adds: &[Key<N>],
     dels: &[Key<N>],
     order: [usize; N],
-) {
-    index.apply(permuted(adds, order), permuted(dels, order));
+) -> Result<(), StorageError> {
+    index.apply(permuted(adds, order), permuted(dels, order))
 }
 
 #[cfg(test)]
@@ -384,7 +513,7 @@ mod tests {
                 }
             }
         }
-        state.apply_triples(triples, vec![]);
+        state.apply_triples(triples, vec![]).unwrap();
         let mut quads = Vec::new();
         for g in 50..=51u64 {
             for s in 1..=2u64 {
@@ -393,8 +522,8 @@ mod tests {
                 }
             }
         }
-        state.apply_quads(quads, vec![]);
-        state.apply_graphs(vec![[50], [51], [52]], vec![]);
+        state.apply_quads(quads, vec![]).unwrap();
+        state.apply_graphs(vec![[50], [51], [52]], vec![]).unwrap();
         state
     }
 
@@ -444,13 +573,13 @@ mod tests {
         assert!(state.contains_graph(52) && !state.contains_graph(53));
         assert_eq!(state.quads().count(), 26);
         let snapshot = state.clone();
-        state.apply_triples(vec![], vec![[1, 10, 100]]);
-        state.apply_quads(vec![[52, 7, 7, 7]], vec![[51, 1, 10, 100]]);
+        state.apply_triples(vec![], vec![[1, 10, 100]]).unwrap();
+        state.apply_quads(vec![[52, 7, 7, 7]], vec![[51, 1, 10, 100]]).unwrap();
         assert!(snapshot.contains(&[1, 10, 100, 0]) && !state.contains(&[1, 10, 100, 0]));
         assert!(state.contains(&[7, 7, 7, 52]) && !snapshot.contains(&[7, 7, 7, 52]));
         assert_eq!(state.scan(GraphSelector::AnyNamed, 0, 0, 7).collect::<Vec<_>>(), [[7, 7, 7, 52]]);
         assert_eq!(state.count(GraphSelector::Default, 0, 10, 100), 2);
-        state.compact();
+        state.compact().unwrap();
         assert_eq!(state.len(), 25);
         assert!(state.max_level_count() <= 1);
     }

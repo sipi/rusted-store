@@ -89,7 +89,7 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
 /// Poursuit le calcul d'un CRC (valeur interne, initialisée à `!0`).
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
@@ -115,9 +115,9 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Écrivain calculant le CRC de ce qu'il transmet.
-struct CrcWriter<W: Write> {
-    inner: W,
-    crc: u32,
+pub(crate) struct CrcWriter<W: Write> {
+    pub(crate) inner: W,
+    pub(crate) crc: u32,
 }
 
 impl<W: Write> Write for CrcWriter<W> {
@@ -134,11 +134,11 @@ impl<W: Write> Write for CrcWriter<W> {
 
 // ----- encodage ----------------------------------------------------------------------
 
-fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
+pub(crate) fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
-fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
+pub(crate) fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
     let mut buffer = [0u8; 10];
     let mut length = 0;
     loop {
@@ -155,7 +155,7 @@ fn put_varint(out: &mut impl Write, mut value: u64) -> io::Result<()> {
     out.write_all(&buffer[..length])
 }
 
-fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result<()> {
+pub(crate) fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result<()> {
     put_varint(out, keys.len() as u64)?;
     for key in keys {
         for &component in key {
@@ -165,22 +165,22 @@ fn put_keys<const N: usize>(out: &mut impl Write, keys: &[Key<N>]) -> io::Result
     Ok(())
 }
 
-fn corrupted(message: &str) -> StorageError {
+pub(crate) fn corrupted(message: &str) -> StorageError {
     StorageError::Corrupted(message.to_owned())
 }
 
 /// Lecteur d'une zone d'octets ; toute lecture au-delà de la fin est une corruption.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
 
-    fn take(&mut self, length: usize) -> Result<&'a [u8], StorageError> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], StorageError> {
         let end = self.position.checked_add(length).filter(|&end| end <= self.bytes.len());
         let end = end.ok_or_else(|| corrupted("fin de zone inattendue"))?;
         let slice = &self.bytes[self.position..end];
@@ -188,23 +188,23 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, StorageError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, StorageError> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, StorageError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, StorageError> {
         let bytes = self.take(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, StorageError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, StorageError> {
         let bytes = self.take(8)?;
         let mut array = [0u8; 8];
         array.copy_from_slice(bytes);
         Ok(u64::from_le_bytes(array))
     }
 
-    fn varint(&mut self) -> Result<u64, StorageError> {
+    pub(crate) fn varint(&mut self) -> Result<u64, StorageError> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -217,7 +217,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Nombre d'éléments de `size` octets annoncé ; refusé s'il dépasse ce qui reste.
-    fn count(&mut self, size: usize) -> Result<usize, StorageError> {
+    pub(crate) fn count(&mut self, size: usize) -> Result<usize, StorageError> {
         let count = self.varint()?;
         let remaining = (self.bytes.len() - self.position) as u64;
         if count.checked_mul(size as u64).is_none_or(|total| total > remaining) {
@@ -226,7 +226,7 @@ impl<'a> Reader<'a> {
         Ok(count as usize)
     }
 
-    fn keys<const N: usize>(&mut self) -> Result<Vec<Key<N>>, StorageError> {
+    pub(crate) fn keys<const N: usize>(&mut self) -> Result<Vec<Key<N>>, StorageError> {
         let count = self.count(N * 8)?;
         let mut keys = Vec::with_capacity(count);
         for _ in 0..count {
@@ -239,7 +239,7 @@ impl<'a> Reader<'a> {
         Ok(keys)
     }
 
-    fn is_at_end(&self) -> bool {
+    pub(crate) fn is_at_end(&self) -> bool {
         self.position == self.bytes.len()
     }
 }
@@ -352,7 +352,7 @@ fn read_dictionary(
 
 // ----- modifications -----------------------------------------------------------------
 
-fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
+pub(crate) fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
     put_varint(out, changes.len() as u64)?;
     for change in changes {
         match change {
@@ -382,7 +382,7 @@ fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_changes(reader: &mut Reader<'_>) -> Result<Vec<Change>, StorageError> {
+pub(crate) fn read_changes(reader: &mut Reader<'_>) -> Result<Vec<Change>, StorageError> {
     let count = reader.count(1)?;
     let mut changes = Vec::with_capacity(count);
     for _ in 0..count {
@@ -412,7 +412,7 @@ fn check_sorted<const N: usize>(keys: &[Key<N>]) -> Result<(), StorageError> {
     }
 }
 
-fn check_change(change: &Change) -> Result<(), StorageError> {
+pub(crate) fn check_change(change: &Change) -> Result<(), StorageError> {
     match change {
         Change::Triples { adds, dels } => check_sorted(adds).and(check_sorted(dels)),
         Change::Quads { adds, dels } => check_sorted(adds).and(check_sorted(dels)),
@@ -487,15 +487,15 @@ fn read_checkpoint(
     check_sorted(&graphs)?;
     check_sorted(&triples)?;
     check_sorted(&quads)?;
-    state.apply_triples(triples, Vec::new());
-    state.apply_quads(quads, Vec::new());
-    state.apply_graphs(graphs, Vec::new());
+    state.apply_triples(triples, Vec::new())?;
+    state.apply_quads(quads, Vec::new())?;
+    state.apply_graphs(graphs, Vec::new())?;
     Ok(sequence)
 }
 
 // ----- journal -----------------------------------------------------------------------
 
-fn wal_name(sequence: u64) -> String {
+pub(crate) fn wal_name(sequence: u64) -> String {
     format!("wal-{sequence}.log")
 }
 
@@ -530,7 +530,9 @@ fn replay_wal(
         let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let Some(payload) = bytes.get(position + 8..position + 8 + length) else { break };
-        if crc32(payload) != crc {
+        // Un enregistrement n'est jamais vide : une fin de fichier remplie de zéros
+        // (allongement du fichier sans ses données, lors d'une panne) n'en est pas un.
+        if length == 0 || crc32(payload) != crc {
             break;
         }
         // L'enregistrement est intact : une incohérence serait une vraie corruption.
@@ -542,7 +544,7 @@ fn replay_wal(
         }
         for change in changes {
             check_change(&change)?;
-            change.apply(state);
+            change.apply(state)?;
         }
         position += 8 + length;
     }
@@ -628,7 +630,8 @@ impl CommitHook for Persistence {
     fn on_commit(
         &mut self,
         dictionary: &Dictionary,
-        state: &State,
+        _writer: &mut DictWriter,
+        state: &mut State,
         changes: Option<&[Change]>,
     ) -> Result<(), StorageError> {
         match changes {
@@ -644,15 +647,47 @@ impl CommitHook for Persistence {
     }
 }
 
+/// Prend le verrou du répertoire de données : un seul magasin l'ouvre à la fois. Le
+/// verrou est relâché à la fermeture du fichier rendu.
+pub(crate) fn lock_directory(directory: &Path) -> Result<File, StorageError> {
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).open(directory.join(LOCK_FILE))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(StorageError::Locked(directory.to_owned())),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Vrai si `directory` contient un magasin en mode mémoire : un point de contrôle, ou
+/// des journaux sans manifeste.
+pub fn is_memory_store(directory: &Path) -> bool {
+    if directory.join(crate::disk::manifest::FILE_NAME).exists() {
+        return false;
+    }
+    if directory.join(CHECKPOINT_FILE).exists() {
+        return true;
+    }
+    fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("wal-") && name.ends_with(".log")
+        })
+    })
+}
+
 /// Ouvre (ou crée) un magasin persistant dans `directory` : restaure le dernier point
 /// de contrôle, rejoue le journal, puis journalise toute transaction validée.
 pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, StorageError> {
     fs::create_dir_all(directory)?;
-    let lock = OpenOptions::new().write(true).create(true).truncate(false).open(directory.join(LOCK_FILE))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err(StorageError::Locked(directory.to_owned())),
-        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    let lock = lock_directory(directory)?;
+    if directory.join(crate::disk::manifest::FILE_NAME).exists() {
+        // Ouvrir ce répertoire ici effacerait ses journaux : il appartient au mode disque.
+        return Err(StorageError::Mode(format!(
+            "le répertoire {} contient un magasin en mode disque ; il ne s'ouvre pas en mode mémoire \
+             (conversion : `rusted dump`, puis `rusted load --storage memory` dans un répertoire neuf)",
+            directory.display()
+        )));
     }
     // Un fichier temporaire est le reste d'un point de contrôle interrompu.
     let _ = fs::remove_file(directory.join(CHECKPOINT_TMP));
@@ -712,7 +747,7 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dict::BlankNodeMap;
     use crate::state::{GraphSelector, QuadIds};
@@ -722,10 +757,10 @@ mod tests {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     /// Répertoire temporaire supprimé en fin de test.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("rusted-persist-{label}-{}-{unique}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
@@ -749,7 +784,7 @@ mod tests {
     }
 
     /// Quad numéro `n`, de forme variée : littéraux, langues, termes-triplets, graphes.
-    fn quad(n: usize) -> Quad {
+    pub(crate) fn quad(n: usize) -> Quad {
         let subject = if n % 5 == 0 {
             Subject::BlankNode(BlankNode::new_unchecked(format!("b{}", n % 3)))
         } else {
@@ -774,7 +809,7 @@ mod tests {
         Quad { subject, predicate: iri(&format!("p{}", n % 4)), object, graph_name }
     }
 
-    fn encode(tx: &mut crate::Transaction<'_>, quad: &Quad, blank_nodes: &mut BlankNodeMap) -> QuadIds {
+    pub(crate) fn encode(tx: &mut crate::Transaction<'_>, quad: &Quad, blank_nodes: &mut BlankNodeMap) -> QuadIds {
         let mut interner = tx.interner();
         [
             interner.subject(&quad.subject, blank_nodes),
@@ -785,7 +820,7 @@ mod tests {
     }
 
     /// Contenu décodé d'un magasin, trié : indépendant des identifiants.
-    fn content(storage: &Storage) -> Vec<String> {
+    pub(crate) fn content(storage: &Storage) -> Vec<String> {
         let snapshot = storage.snapshot();
         let dictionary = snapshot.dictionary();
         let mut lines: Vec<String> = snapshot
@@ -820,7 +855,7 @@ mod tests {
     }
 
     /// Exécute une suite de transactions variées ; renvoie le contenu après chacune.
-    fn run_transactions(storage: &Storage, count: usize) -> Vec<Vec<String>> {
+    pub(crate) fn run_transactions(storage: &Storage, count: usize) -> Vec<Vec<String>> {
         let mut blank_nodes = BlankNodeMap::default();
         let mut states = Vec::new();
         for t in 0..count {
@@ -950,7 +985,7 @@ mod tests {
         (lengths, states)
     }
 
-    fn copy_directory(from: &Path, to: &Path) {
+    pub(crate) fn copy_directory(from: &Path, to: &Path) {
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
@@ -1022,6 +1057,47 @@ mod tests {
                 assert_eq!(content(&storage), expected, "enregistrement {record}, octet {position}");
             }
         }
+    }
+
+    #[test]
+    fn zero_filled_tail_is_not_a_record() {
+        let dir = TempDir::new("zeros");
+        let (lengths, states) = journal_lengths(&dir.0, 0, 3);
+        let journal = fs::read(dir.0.join(wal_name(0))).unwrap();
+        // Après une panne, le fichier peut s'être allongé sans que ses données soient
+        // écrites : la fin remplie de zéros n'est pas un enregistrement.
+        for padding in [1usize, 7, 8, 9, 100] {
+            let copy = TempDir::new("zeros-copy");
+            let mut padded = journal.clone();
+            padded.resize(journal.len() + padding, 0);
+            fs::write(copy.0.join(wal_name(0)), &padded).unwrap();
+            let storage = open(&copy.0, fast()).unwrap();
+            assert_eq!(&content(&storage), states.last().unwrap(), "{padding} octets nuls");
+            // La suite se raccorde à la fin du dernier enregistrement valide.
+            let mut tx = storage.transaction();
+            let ids = encode(&mut tx, &quad(2000 + padding), &mut BlankNodeMap::default());
+            tx.insert(ids);
+            tx.commit().unwrap();
+            let after = content(&storage);
+            drop(storage);
+            assert!(fs::metadata(copy.0.join(wal_name(0))).unwrap().len() > *lengths.last().unwrap());
+            assert_eq!(content(&open(&copy.0, fast()).unwrap()), after, "reprise après {padding} octets nuls");
+        }
+    }
+
+    #[test]
+    fn disk_mode_directories_are_refused() {
+        let dir = TempDir::new("mode");
+        fs::write(dir.0.join(crate::disk::manifest::FILE_NAME), b"manifeste").unwrap();
+        fs::write(dir.0.join(wal_name(3)), b"journal du mode disque").unwrap();
+        assert!(!is_memory_store(&dir.0));
+        assert!(matches!(open(&dir.0, fast()), Err(StorageError::Mode(_))));
+        // Rien n'a été touché.
+        assert!(dir.0.join(wal_name(3)).exists());
+        let memory = TempDir::new("mode-memoire");
+        assert!(!is_memory_store(&memory.0), "un répertoire vide n'a pas encore de mode");
+        drop(open(&memory.0, fast()).unwrap());
+        assert!(is_memory_store(&memory.0));
     }
 
     #[test]

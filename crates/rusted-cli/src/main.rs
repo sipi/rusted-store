@@ -9,8 +9,9 @@ mod bench;
 use rusted_io::serializer::QuadWriter;
 use rusted_server::{Server, ServerOptions};
 use rusted_store::{
-    DEFAULT_PREFIXES, Error, GraphName, LoadOptions, NamedNode, QueryForm, QueryOptions, QueryParseError,
-    RdfFormat, ResultsFormat, Store, StoreOptions, UpdateOptions, parse_query_within,
+    DEFAULT_PREFIXES, DEFAULT_STORAGE_MEMORY, Error, GraphName, LoadOptions, MIN_STORAGE_MEMORY, NamedNode, QueryForm,
+    QueryOptions, QueryParseError, RdfFormat, ResultsFormat, StorageMode, Store, StoreOptions, UpdateOptions,
+    parse_query_within,
 };
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -32,17 +33,67 @@ Commandes :
   convert     convertit un document RDF d'une syntaxe à une autre
   stats       affiche les mesures d'un magasin
   checkpoint  écrit un point de contrôle (abrège la prochaine ouverture)
+  optimize    compacte les index d'un magasin en mode disk (accélère les lectures)
   bench       mesure les performances sur des données synthétiques
   help        affiche l'aide d'une commande
 
 « rusted help <commande> » détaille les options de chaque commande.
+« rusted help storage » présente les deux modes de stockage : memory et disk.
 Formats RDF : nt (N-Triples), nq (N-Quads), ttl (Turtle), trig (TriG), rdf (RDF/XML, en lecture seulement).
 Formats de résultats : json, xml, csv, tsv.
 ";
 
+/// Options de stockage, communes aux commandes qui ouvrent un dossier.
+macro_rules! storage_options_help {
+    () => {
+        "
+Stockage (« rusted help storage ») :
+  --storage <mode>           mode d'un dossier neuf : memory (par défaut) ou disk ;
+                             un dossier existant garde le sien
+  --storage-memory <octets>  mode disk : budget mémoire du stockage (suffixes K, M, G ;
+                             défaut : 256M ; minimum : 16M)
+"
+    };
+}
+
+const STORAGE_HELP: &str = "\
+Modes de stockage
+
+Un dossier de magasin a l'un de deux modes, fixé à sa création :
+
+  memory  Tout le jeu de données est en mémoire ; le disque porte un journal et des
+          points de contrôle, relus en entier à l'ouverture. Le plus rapide, pour
+          des données qui tiennent en mémoire. C'est le mode par défaut.
+  disk    Les données sont dans des fichiers lus à la demande ; la mémoire du
+          stockage est bornée par un budget, et la durée d'ouverture ne dépend pas
+          du volume des données. Pour des données plus grandes que la mémoire.
+
+Options des commandes load, query, update, dump, serve, stats, checkpoint, optimize :
+
+  --storage <mode>           Mode d'un dossier neuf : memory ou disk. Un dossier
+                             existant garde son mode, reconnu à l'ouverture :
+                             l'option est alors inutile, et un autre mode refusé.
+  --storage-memory <octets>  Mode disk : budget mémoire du stockage — cache de blocs,
+                             index récents, tampons d'écriture (suffixes K, M, G ;
+                             défaut : 256M ; minimum : 16M). Il n'est pas enregistré
+                             et peut changer d'une ouverture à l'autre. La mémoire de
+                             travail des requêtes (--memory-limit) s'y ajoute.
+
+Un magasin sans dossier (sans --location) est toujours en mémoire.
+
+Changer de mode : exporter, puis charger dans un dossier neuf.
+
+  rusted dump --location ancien --output donnees.nq
+  rusted load --location neuf --storage disk donnees.nq
+
+« rusted stats » affiche le mode d'un dossier. « rusted optimize » réécrit chaque
+index d'un magasin en mode disk en un seul fichier.
+";
+
 fn help(command: &str) -> Option<&'static str> {
     Some(match command {
-        "load" => "\
+        "storage" => STORAGE_HELP,
+        "load" => concat!("\
 Usage : rusted load --location <dossier> [options] <fichier>…
 
 Charge des fichiers RDF. Chaque fichier est chargé en une transaction : un fichier
@@ -53,8 +104,8 @@ invalide ne modifie pas le magasin. « - » désigne l'entrée standard (avec --
   --graph <iri>         graphe recevant les triplets (par défaut : le graphe par défaut)
   --base <iri>          IRI de base des références relatives (par défaut : celle du fichier)
   --no-sync             ne force pas l'écriture sur disque à chaque transaction
-",
-        "query" => "\
+", storage_options_help!()),
+        "query" => concat!("\
 Usage : rusted query [options] [<requête>]
 
 Exécute une requête SPARQL et écrit ses résultats sur la sortie standard.
@@ -70,8 +121,8 @@ Exécute une requête SPARQL et écrit ses résultats sur la sortie standard.
   --memory-limit <octets>   plafond de la mémoire de travail de la requête, analyse
                             comprise (suffixes K, M, G ; par défaut : aucun)
   --allow-network           autorise SERVICE vers des points d'accès http://
-",
-        "update" => "\
+", storage_options_help!()),
+        "update" => concat!("\
 Usage : rusted update [options] [<mise à jour>]
 
 Exécute une mise à jour SPARQL ; toutes ses opérations forment une transaction.
@@ -88,8 +139,8 @@ Exécute une mise à jour SPARQL ; toutes ses opérations forment une transactio
   --allow-file-load        autorise LOAD <file://…>
   --allow-network          autorise LOAD et SERVICE vers des adresses http://
   --no-sync                ne force pas l'écriture sur disque à chaque transaction
-",
-        "dump" => "\
+", storage_options_help!()),
+        "dump" => concat!("\
 Usage : rusted dump --location <dossier> [options]
 
 Exporte le contenu du magasin (par défaut : tout, en N-Quads, sur la sortie standard).
@@ -99,8 +150,8 @@ Exporte le contenu du magasin (par défaut : tout, en N-Quads, sur la sortie sta
   --graph <iri>         n'exporte que ce graphe nommé
   --default-graph       n'exporte que le graphe par défaut
   --output <fichier>    écrit dans ce fichier
-",
-        "serve" => "\
+", storage_options_help!()),
+        "serve" => concat!("\
 Usage : rusted serve [options]
 
 Sert le magasin par HTTP : /sparql (requêtes et mises à jour), /query, /update,
@@ -122,7 +173,7 @@ derrière un frontal pour l'exposer.
   --allow-file-load        autorise LOAD <file://…>
   --allow-network          autorise LOAD et SERVICE vers des adresses http://
   --no-sync                ne force pas l'écriture sur disque à chaque transaction
-",
+", storage_options_help!()),
         "convert" => "\
 Usage : rusted convert [options] [<entrée> [<sortie>]]
 
@@ -133,17 +184,30 @@ standard et écrit sur la sortie standard.
   --to <format>    format de sortie (par défaut : d'après l'extension, sinon nq)
   --base <iri>     IRI de base des références relatives
 ",
-        "stats" => "\
-Usage : rusted stats --location <dossier>
+        "stats" => concat!("\
+Usage : rusted stats --location <dossier> [options]
 
-Affiche le nombre de triplets, de graphes et de termes, et la mémoire des index.
-",
-        "checkpoint" => "\
-Usage : rusted checkpoint --location <dossier>
+Affiche le mode de stockage, le nombre de triplets, de graphes et de termes, et la
+mémoire des index. En mode disk s'y ajoutent la taille des fichiers, le nombre de
+fichiers d'index et de niveaux, le budget mémoire et l'occupation du cache.
+", storage_options_help!()),
+        "checkpoint" => concat!("\
+Usage : rusted checkpoint --location <dossier> [options]
 
 Écrit un point de contrôle : le journal des transactions repart de zéro et la
-prochaine ouverture n'a plus à le rejouer.
-",
+prochaine ouverture n'a plus à le rejouer. En mode disk, tout ce que seul le journal
+protégeait est écrit dans les fichiers d'index.
+", storage_options_help!()),
+        "optimize" => concat!("\
+Usage : rusted optimize --location <dossier> [options]
+
+Compacte un magasin en mode disk : chaque index est réécrit en un seul fichier, ce
+qui accélère les lectures. L'opération lit et écrit toutes les données ; le temps de
+la réécriture, elle demande autant d'espace disque libre qu'elles en occupent.
+
+Sans objet pour un magasin en mode memory, dont les index sont reconstruits à chaque
+ouverture : la commande le signale et ne fait rien.
+", storage_options_help!()),
         "bench" => bench::HELP,
         _ => return None,
     })
@@ -345,13 +409,50 @@ fn memory_limit(arguments: &Arguments) -> Result<Option<Option<u64>>, Failure> {
     }
 }
 
+/// Options de stockage que toute commande ouvrant un dossier accepte.
+const STORAGE_OPTIONS: [&str; 2] = ["storage", "storage-memory"];
+
+/// Options à valeur d'une commande : les siennes, puis celles du stockage.
+fn with_storage_options<'a>(own: &[&'a str]) -> Vec<&'a str> {
+    own.iter().copied().chain(STORAGE_OPTIONS).collect()
+}
+
+/// Mode de stockage (`--storage`) et budget mémoire du mode disque
+/// (`--storage-memory`) demandés.
+fn storage_options(arguments: &Arguments) -> Result<(Option<StorageMode>, Option<u64>), Failure> {
+    let mode = match arguments.value("storage")? {
+        None => None,
+        Some(name) => match StorageMode::from_name(name) {
+            Some(mode) => Some(mode),
+            None => return usage(format!("valeur invalide pour --storage : {name} (memory ou disk)")),
+        },
+    };
+    let memory = match arguments.value("storage-memory")? {
+        None => None,
+        Some(text) => match byte_size(text) {
+            Some(bytes) if bytes >= MIN_STORAGE_MEMORY => Some(bytes),
+            Some(_) => {
+                return usage(format!(
+                    "--storage-memory doit valoir au moins {}M : {text}",
+                    MIN_STORAGE_MEMORY >> 20
+                ));
+            }
+            None => return usage(format!("valeur invalide pour --storage-memory : {text}")),
+        },
+    };
+    Ok((mode, memory))
+}
+
 /// Ouvre le magasin désigné par `--location`, ou en crée un en mémoire, chargé des
 /// fichiers `--data`.
 fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failure> {
+    let (storage, storage_memory) = storage_options(arguments)?;
     let options = StoreOptions {
         sync: !arguments.flag("no-sync"),
         allow_file_load: arguments.flag("allow-file-load"),
         allow_network: arguments.flag("allow-network"),
+        storage,
+        storage_memory: storage_memory.unwrap_or(DEFAULT_STORAGE_MEMORY),
         ..StoreOptions::default()
     };
     let data: Vec<&str> = arguments.values("data").collect();
@@ -361,12 +462,27 @@ fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failu
                 return usage("--data ne s'emploie pas avec --location : chargez les fichiers par « rusted load »");
             }
             match Store::open_with(location, options) {
-                Ok(store) => Ok(store),
+                Ok(store) => {
+                    if storage_memory.is_some() && store.storage_mode() == StorageMode::Memory {
+                        eprintln!(
+                            "rusted : --storage-memory est sans effet, le magasin {location} est en mode memory \
+                             (tout son contenu est en mémoire)"
+                        );
+                    }
+                    Ok(store)
+                }
                 Err(error) => operation(format!("ouverture de {location} impossible : {error}")),
             }
         }
         None if need_location => usage("l'option --location est requise"),
         None => {
+            // Sans dossier, le magasin est en mémoire : le mode disque n'a pas de sens.
+            if storage == Some(StorageMode::Disk) {
+                return usage("--storage disk exige --location : sans dossier, le magasin est en mémoire");
+            }
+            if storage_memory.is_some() {
+                return usage("--storage-memory ne concerne que le mode disk, qui exige --location");
+            }
             let store = Store::with_options(options);
             for file in data {
                 let format = format_of(file)?;
@@ -410,7 +526,7 @@ fn output(path: Option<&str>) -> Result<Box<dyn Write + Send>, Failure> {
 }
 
 fn load(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &["location", "format", "graph", "base"], &["no-sync"])?;
+    let arguments = Arguments::parse(raw, &with_storage_options(&["location", "format", "graph", "base"]), &["no-sync"])?;
     if arguments.positional.is_empty() {
         return usage("aucun fichier à charger");
     }
@@ -442,11 +558,25 @@ fn load(raw: &[String]) -> Result<(), Failure> {
             report.read as f64 / seconds.max(1e-9)
         );
     }
+    if let Some(disk) = store.stats().disk {
+        eprintln!(
+            "stockage : {} écrits, {} lus dans les fichiers, {} sur disque",
+            mebibytes(disk.io.bytes_written),
+            mebibytes(disk.io.bytes_read),
+            mebibytes(disk.file_bytes)
+        );
+    }
     Ok(())
 }
 
+/// Taille lisible, en mébioctets.
+fn mebibytes(bytes: u64) -> String {
+    format!("{:.1} Mio", bytes as f64 / (1 << 20) as f64)
+}
+
 fn query(raw: &[String]) -> Result<(), Failure> {
-    let valued = ["location", "data", "file", "results-format", "output", "base", "timeout", "memory-limit"];
+    let valued =
+        with_storage_options(&["location", "data", "file", "results-format", "output", "base", "timeout", "memory-limit"]);
     let arguments = Arguments::parse(raw, &valued, &["allow-network"])?;
     let text = operation_text(&arguments, "requête")?;
     let base = arguments.value("base")?.map(str::to_owned);
@@ -492,7 +622,7 @@ fn query(raw: &[String]) -> Result<(), Failure> {
 }
 
 fn update(raw: &[String]) -> Result<(), Failure> {
-    let valued = ["location", "data", "file", "dump", "base", "timeout", "memory-limit"];
+    let valued = with_storage_options(&["location", "data", "file", "dump", "base", "timeout", "memory-limit"]);
     let arguments = Arguments::parse(raw, &valued, &["allow-file-load", "allow-network", "no-sync"])?;
     let text = operation_text(&arguments, "mise à jour")?;
     let dump = arguments.value("dump")?;
@@ -512,7 +642,8 @@ fn update(raw: &[String]) -> Result<(), Failure> {
 }
 
 fn dump(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &["location", "format", "graph", "output"], &["default-graph"])?;
+    let arguments =
+        Arguments::parse(raw, &with_storage_options(&["location", "format", "graph", "output"]), &["default-graph"])?;
     arguments.no_positional()?;
     let path = arguments.value("output")?;
     let format = match (arguments.value("format")?, path) {
@@ -549,7 +680,16 @@ fn byte_size(text: &str) -> Option<u64> {
 }
 
 fn serve(raw: &[String]) -> Result<(), Failure> {
-    let valued = ["location", "data", "bind", "timeout", "memory-limit", "threads", "max-pending", "max-body-size"];
+    let valued = with_storage_options(&[
+        "location",
+        "data",
+        "bind",
+        "timeout",
+        "memory-limit",
+        "threads",
+        "max-pending",
+        "max-body-size",
+    ]);
     let flags = ["read-only", "cors", "log", "allow-file-load", "allow-network", "no-sync"];
     let arguments = Arguments::parse(raw, &valued, &flags)?;
     arguments.no_positional()?;
@@ -593,7 +733,13 @@ fn serve(raw: &[String]) -> Result<(), Failure> {
         env!("CARGO_PKG_VERSION"),
         stats.default_graph_triples + stats.named_graph_quads,
         stats.named_graphs,
-        if stats.persistent { "magasin durable" } else { "magasin en mémoire" },
+        match (stats.persistent, stats.disk) {
+            (false, _) => "magasin en mémoire".to_owned(),
+            (true, None) => "magasin durable en mode memory".to_owned(),
+            (true, Some(disk)) => {
+                format!("magasin durable en mode disk (budget du stockage : {})", mebibytes(disk.memory_budget))
+            }
+        },
         if options.read_only { ", lecture seule" } else { "" },
     );
     eprintln!("écoute sur http://{address}/ — points d'accès : /sparql, /query, /update, /store");
@@ -667,35 +813,83 @@ fn convert(raw: &[String]) -> Result<(), Failure> {
 }
 
 fn stats(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &["location"], &[])?;
+    let arguments = Arguments::parse(raw, &with_storage_options(&["location"]), &[])?;
     arguments.no_positional()?;
     arguments.required("location")?;
     let stats = open_store(&arguments, true)?.stats();
     let quads = stats.default_graph_triples + stats.named_graph_quads;
-    let report = format!(
-        "triplets du graphe par défaut : {}\nquads des graphes nommés      : {}\ngraphes nommés                : {}\n\
+    // Un volume rapporté au nombre de quads n'a de sens que s'il y en a.
+    let per_quad = |bytes: u64| match quads {
+        0 => String::new(),
+        _ => format!(" ({:.0} octets par quad)", bytes as f64 / quads as f64),
+    };
+    let mut report = format!(
+        "mode de stockage              : {}\n\
+         triplets du graphe par défaut : {}\nquads des graphes nommés      : {}\ngraphes nommés                : {}\n\
          chaînes du dictionnaire       : {}\ntermes-triplets               : {}\n\
-         mémoire des index             : {:.1} Mio ({:.0} octets par quad)\n",
+         mémoire des index             : {:.1} Mio{}\n",
+        stats.storage.name(),
         stats.default_graph_triples,
         stats.named_graph_quads,
         stats.named_graphs,
         stats.strings,
         stats.triple_terms,
         stats.index_bytes as f64 / (1 << 20) as f64,
-        stats.index_bytes as f64 / quads.max(1) as f64
+        per_quad(stats.index_bytes as u64)
     );
+    if let Some(disk) = stats.disk {
+        report.push_str(&format!(
+            "fichiers de données           : {}{}\n\
+             fichiers d'index              : {} ({} niveau{} au plus par index)\n\
+             entrées tenues par le journal : {}\n\
+             budget mémoire du stockage    : {}\n\
+             cache de blocs                : {} occupés sur {}\n",
+            mebibytes(disk.file_bytes),
+            per_quad(disk.file_bytes),
+            disk.run_files,
+            disk.max_levels,
+            if disk.max_levels > 1 { "x" } else { "" },
+            disk.volatile_entries,
+            mebibytes(disk.memory_budget),
+            mebibytes(disk.cache.bytes),
+            mebibytes(disk.cache.capacity),
+        ));
+    }
     io::stdout().write_all(report.as_bytes())?;
     Ok(())
 }
 
 fn checkpoint(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &["location"], &[])?;
+    let arguments = Arguments::parse(raw, &with_storage_options(&["location"]), &[])?;
     arguments.no_positional()?;
     arguments.required("location")?;
     let store = open_store(&arguments, true)?;
     let started = Instant::now();
     store.checkpoint()?;
     eprintln!("point de contrôle écrit en {:.2} s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn optimize(raw: &[String]) -> Result<(), Failure> {
+    let arguments = Arguments::parse(raw, &with_storage_options(&["location"]), &[])?;
+    arguments.no_positional()?;
+    arguments.required("location")?;
+    let store = open_store(&arguments, true)?;
+    let Some(before) = store.stats().disk else {
+        eprintln!("magasin en mode memory : ses index sont reconstruits à chaque ouverture, rien à compacter");
+        return Ok(());
+    };
+    let started = Instant::now();
+    store.optimize()?;
+    let after = store.stats().disk.unwrap_or(before);
+    eprintln!(
+        "index compactés en {:.2} s : {} fichiers d'index au lieu de {}, {} sur disque au lieu de {}",
+        started.elapsed().as_secs_f64(),
+        after.run_files,
+        before.run_files,
+        mebibytes(after.file_bytes),
+        mebibytes(before.file_bytes)
+    );
     Ok(())
 }
 
@@ -720,6 +914,7 @@ fn run(arguments: &[String]) -> Result<(), Failure> {
         "convert" => convert(rest),
         "stats" => stats(rest),
         "checkpoint" => checkpoint(rest),
+        "optimize" => optimize(rest),
         "bench" => bench::run(rest),
         "help" | "--help" | "-h" => {
             match rest.first() {

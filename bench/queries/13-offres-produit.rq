@@ -1,0 +1,12 @@
+# title: Dix offres les moins chères d'un produit
+# category: accès ponctuels
+# mix: yes
+# ordered: yes
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?offer ?price ?vendor ?days WHERE {
+  ?offer v:product %product% ; v:price ?price ; v:vendor ?org ; v:deliveryDays ?days .
+  ?org v:name ?vendor .
+} ORDER BY ?price ?offer LIMIT 10

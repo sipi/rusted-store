@@ -13,6 +13,10 @@ Usage : rusted-testsuite [options] <rdf|sparql|all>
 
 Options :
   --root <dir>       clone local de w3c/rdf-tests (défaut : testsuite-data/rdf-tests)
+  --storage <mode>   mode de stockage des magasins des tests : memory (défaut) ou disk.
+                     En mode disk, chaque magasin est créé dans un répertoire
+                     temporaire, réglé pour que ses données passent par les fichiers,
+                     puis fermé et rouvert avant d'être interrogé ou comparé.
   --filter <texte>   n'exécute que les tests dont l'identifiant contient <texte>
   --report <fichier> écrit la synthèse au format Markdown
   --verbose          affiche le détail de chaque échec
@@ -28,10 +32,19 @@ fn main() -> ExitCode {
     let mut list_skipped = false;
     let mut by_approval = false;
     let mut command: Option<String> = None;
+    let mut disk = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => root = args.next().map(PathBuf::from),
+            "--storage" => match args.next().as_deref() {
+                Some("memory") => disk = false,
+                Some("disk") => disk = true,
+                other => {
+                    eprintln!("valeur invalide pour --storage : {} (memory ou disk)\n{USAGE}", other.unwrap_or(""));
+                    return ExitCode::from(2);
+                }
+            },
             "--filter" => filter = args.next(),
             "--report" => report_path = args.next().map(PathBuf::from),
             "--verbose" | "-v" => verbose = true,
@@ -60,7 +73,17 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let files = TestFiles::new(root);
+    let files = if disk {
+        match TestFiles::on_disk(root) {
+            Ok(files) => files,
+            Err(e) => {
+                eprintln!("erreur : {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        TestFiles::new(root)
+    };
     let mut report = Report::default();
     let result = match command.as_str() {
         "rdf" => rdf_tests::run_all(&files, filter.as_deref()).map(|r| report.extend(r)),
@@ -92,6 +115,12 @@ fn main() -> ExitCode {
         }
     }
     print!("{}", report.summary());
+    if files.stores().is_on_disk() {
+        println!(
+            "\nmode de stockage : disk — {} magasins créés dans des fichiers, fermés et rouverts avant lecture",
+            files.stores().created_on_disk()
+        );
+    }
     if by_approval {
         println!("\nstatut d'approbation      réussis  échecs ignorés");
         for (status, counts) in report.by_approval() {

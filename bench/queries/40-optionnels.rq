@@ -1,0 +1,12 @@
+# title: Trois OPTIONAL indépendants
+# category: optionnels et négation
+PREFIX v: <http://bench.example/v#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?p ?name ?email ?height ?motto WHERE {
+  ?p v:country %country% ; v:name ?name
+  OPTIONAL { ?p v:email ?email }
+  OPTIONAL { ?p v:height ?height }
+  OPTIONAL { ?p v:motto ?motto }
+}
