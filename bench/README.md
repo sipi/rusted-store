@@ -50,6 +50,7 @@ Options principales :
 |---|---|---|
 | `--only` | volets à exécuter : `completude`, `justesse`, `performances` | les trois |
 | `--triples` | taille du jeu de données des mesures | 100 000 / 1 000 000 |
+| `--check-triples` | taille du jeu de données de la comparaison de justesse — à garder petit, voir ci-dessous | 3 000 |
 | `--queries` | requêtes aléatoires de la comparaison | 500 / 3 000 |
 | `--updates` | mises à jour aléatoires de la comparaison | 150 / 600 |
 | `--instances` | jeux de paramètres par requête mesurée | 3 / 10 |
@@ -62,6 +63,12 @@ Options principales :
 | `--render resultats.json` | ne rien mesurer : réécrire le rapport à partir de mesures enregistrées | — |
 
 Même graine, mêmes données, mêmes paramètres, mêmes requêtes aléatoires : un écart se rejoue.
+
+Le jeu de la comparaison de justesse est petit à dessein : les requêtes aléatoires comprennent des produits de
+motifs, dont le résultat croît bien plus vite que les données, et le client du banc garde chaque résultat en
+mémoire pour le comparer. Avec `--check-triples 60000`, le client a dépassé les 3,8 Gio de la machine d'essai et
+le système l'a arrêté — en laissant derrière lui les serveurs qu'il avait lancés, qu'il a fallu arrêter à la
+main (`pkill -f 'rusted serve'`, `pkill -f 'oxigraph serve'`).
 
 ## Méthode
 
@@ -280,8 +287,8 @@ de dix fois le budget. Linux seulement. Des rapports sont versionnés dans
 
 **Comparaison de deux exécutables** (`compare_bench.py`). Lance tour à tour deux exécutables `rusted`
 sur `rusted bench`, plusieurs fois, et compare les médianes de chaque mesure ; sert à vérifier qu'un
-changement ne dégrade pas les performances (objectif CD-11 : le mode mémoire ne perd pas plus de 10 %
-à l'ajout du mode disque) :
+changement ne dégrade pas les performances (objectif CD-11 du mode disque : le mode mémoire ne perd pas
+plus de 10 % à l'ajout du mode disque) :
 
 ```sh
 python3 bench/compare_bench.py avant/rusted apres/rusted --runs 15

@@ -1,6 +1,7 @@
 # Mesures de performance
 
 > Résultats du banc `rusted bench` (lot L11). Les objectifs CP-01 à CP-08 sont ceux du document 3, § 3.3.
+> Les §§ 1 à 5 portent sur le mode mémoire, mode de stockage par défaut ; le mode disque est au § 7.
 
 ## 1. Conditions
 
@@ -415,32 +416,83 @@ qui échouent si l'un d'eux est abaissé, et ceux du stockage par `index_memory_
 ## 6. Comparaison avec un autre moteur
 
 Les mesures ci-dessus sont prises dans le processus. Le banc comparatif (`scripts/benchmark.sh`,
-[`bench/README.md`](../bench/README.md)) mesure, lui, ce que voit un client HTTP, et soumet Oxigraph 0.5.13 aux
-mêmes épreuves ; rapport d'une exécution : [`banc-comparatif.md`](banc-comparatif.md). Sur un million de
-triplets et la machine du § 1 :
+[`bench/README.md`](../bench/README.md)) mesure, lui, ce que voit un client HTTP, et soumet aux mêmes épreuves
+rusted-store dans ses deux modes de stockage et Oxigraph 0.5.13 ; rapport d'une exécution :
+[`banc-comparatif.md`](banc-comparatif.md). Sur un million de quads et la machine du § 1 :
 
-| | rusted-store | Oxigraph, sur disque | Oxigraph, en mémoire |
-|---|---:|---:|---:|
-| Chargement | 1,2 s | 6,3 s | 2,6 s (par HTTP) |
-| Ouverture du serveur sur les données chargées | 247 ms | 42 ms | — |
-| Mémoire résidente en fin de mesures | 141 Mio | 95 Mio | 352 Mio |
-| Latence médiane de 70 requêtes, rapportée à celle de rusted-store (moyenne géométrique) | 1 | 7,6 | 3,7 |
-| Débit à 4 clients | 10 400 requêtes/s | 4 400 | 7 200 |
-| `INSERT DATA` d'un triplet (médiane) | 0,65 ms | 0,16 ms | 0,13 ms |
+| | rusted-store, mode mémoire | rusted-store, mode disque (budget de 256 Mio) | Oxigraph, sur disque | Oxigraph, en mémoire |
+|---|---:|---:|---:|---:|
+| Chargement | 0,97 s | 1,4 s | 5,0 s | 2,4 s (par HTTP) |
+| Mémoire résidente au plus haut du chargement | 190 Mio | 44 Mio | 1 125 Mio | — |
+| Taille sur disque | 33 Mio | 110 Mio | 103 Mio | — |
+| Ouverture du serveur sur les données chargées | 225 ms | 21 ms | 42 ms | — |
+| Mémoire résidente en fin de mesures | 141 Mio | 77 Mio | 94 Mio | 352 Mio |
+| Latence médiane de 70 requêtes, rapportée à celle du mode mémoire (moyenne géométrique) | 1 | 1,19 | 7,75 | 3,47 |
+| Débit à 4 clients | 11 400 requêtes/s | 10 700 | 5 400 | 8 500 |
+| `INSERT DATA` d'un triplet (médiane) | 0,53 ms | 0,54 ms | 0,11 ms | 0,11 ms |
 
-À lire avec cinq réserves, détaillées dans le rapport.
+À lire avec six réserves, détaillées dans le rapport.
 
-- **Les durées varient d'une exécution à l'autre.** Une exécution précédente, sur une autre instance du bac à
-  sable, donnait 8,1 et 3,8 pour les rapports de latence, 0,9 s et 4,8 s pour les chargements, 22 ms pour
-  l'ouverture d'Oxigraph. Chargement et ouverture ne sont mesurés qu'une fois par exécution.
-- **La moyenne recouvre des rapports très inégaux.** Leur médiane est de 6,4 (Oxigraph sur disque) et 3,8 (en
-  mémoire). Sur les accès ponctuels ils vont de 1,0 à 3,3 ; quatre requêtes dépassent 100 face à Oxigraph sur
-  disque, deux face à Oxigraph en mémoire, et sans elles la moyenne serait de 6,0 et 3,2.
-- **Les architectures diffèrent.** rusted-store garde tout en mémoire vive et relit son point de contrôle à
-  l'ouverture : son ouverture est plus lente et croît avec les données (CP-08, § 3), sa mémoire résidente
-  dépasse celle d'Oxigraph sur disque.
+- **Le mode disque est mesuré ici dans son cas favorable** : le jeu (110 Mio de fichiers) tient dans son cache
+  (192 Mio) et dans la mémoire de la machine. Le rapport de 1,19 est le surcoût du chemin de lecture quand rien
+  n'est à relire — de 0,82 à 2,8 selon la requête, 1,02 à 1,13 sur les accès ponctuels ; les plus pénalisées
+  lisent le texte de nombreux littéraux (expressions rationnelles, tris de libellés, littéraux à direction de
+  base). Quand les données dépassent le cache, l'écart se creuse : § 7.
+- **Les durées varient d'une exécution à l'autre.** L'exécution précédente, la veille et sans le mode disque,
+  donnait 7,6 et 3,7 pour les rapports de latence face à Oxigraph, 1,2 s et 6,3 s pour les chargements ; une
+  plus ancienne, sur une autre instance du bac à sable, 8,1 et 3,8, 0,9 s et 4,8 s, et 22 ms pour l'ouverture
+  d'Oxigraph. Chargement et ouverture ne sont mesurés qu'une fois par exécution.
+- **La moyenne recouvre des rapports très inégaux.** Face à Oxigraph, leur médiane est de 6,4 (sur disque) et
+  3,7 (en mémoire). Sur les accès ponctuels ils vont de 1,1 à 2,4 ; quatre requêtes dépassent 100 face à
+  Oxigraph sur disque, deux face à Oxigraph en mémoire, et sans elles la moyenne serait de 6,1 et 3,0.
+- **Les architectures diffèrent.** En mode mémoire, rusted-store garde tout en mémoire vive et relit son point
+  de contrôle à l'ouverture : son ouverture est plus lente et croît avec les données (CP-08, § 3), sa mémoire
+  résidente dépasse celle d'Oxigraph sur disque. En mode disque, il s'ouvre sans rien relire et sa mémoire est
+  bornée par son budget.
 - **Les latences comprennent l'aller-retour HTTP et le client**, soit l'essentiel du temps des requêtes
-  ponctuelles : 0,13 à 0,18 ms vues du client, contre une quinzaine de microsecondes dans le processus pour une
+  ponctuelles : 0,14 à 0,18 ms vues du client, contre une quinzaine de microsecondes dans le processus pour une
   requête en étoile (§ 2).
 - **Les écritures ne se comparent qu'à garanties égales.** rusted-store synchronise son journal sur disque à
-  chaque transaction ; le banc ne vérifie pas ce que garantit Oxigraph quand il acquitte une écriture.
+  chaque transaction, dans les deux modes ; le banc ne vérifie pas ce que garantit Oxigraph quand il acquitte
+  une écriture.
+
+## 7. Mode disque
+
+Le mode disque (`--storage disk`) garde les données dans des fichiers lus à la demande et borne la mémoire du
+stockage par un budget (`--storage-memory`). Ses objectifs, numérotés à part, sont au document
+[`disque/03-contraintes-techniques.md`](disque/03-contraintes-techniques.md), § D3.3 ; ses mesures complètes,
+leurs sources et leurs réserves, au document [`disque/05-planification.md`](disque/05-planification.md), § D5.6.
+Onze objectifs sur douze sont atteints. L'essentiel, sur la machine du § 1 et les données du § 1 :
+
+| 10 millions de triplets | Mode mémoire | Mode disque, budget de 2 Gio | Budget de 256 Mio | Budget de 64 Mio |
+|---|---:|---:|---:|---:|
+| Chargement (triplets/s) | 1 690 000 | 535 000 | 343 000 | 121 000 |
+| Mémoire résidente : magasin chargé (mode mémoire), plus haut du chargement (mode disque) | 813 Mio | 422 Mio | 225 Mio | 63 Mio |
+| Espace disque | 31 octets par triplet | 84 octets par triplet | 84 | 84 |
+| Ouverture | 1,7 s | 0,3 ms | 0,4 ms | 0,3 ms |
+| Recherche dans l'index, cache établi | 0,8 µs | 2,5 µs | 5,0 µs | 15,3 µs |
+| Requête en étoile de 4 motifs (médiane) | 13,0 µs | 19,8 µs | 63,6 µs | 92,3 µs |
+| Parcours d'un index (triplets/s) | 282 millions | 67 millions | 40 millions | 27 millions |
+| `SELECT (COUNT(*))` (triplets/s) | 40 millions | 24 millions | 18 millions | 16 millions |
+| Filtre numérique sur toutes les personnes | 27,6 ms | 67,0 ms | 63,1 ms | 64,5 ms |
+| Jointure de deux motifs sur tout le graphe | 2,9 s | 4,7 s | 14,0 s | 54,2 s |
+| Transaction durable d'un triplet | 0,35 ms | 0,40 ms | 0,39 ms | 0,48 ms |
+
+- **Mémoire.** Sous 16 Mio de budget et des fichiers de 227 Mio, le serveur occupe 3,7 Mio à l'ouverture,
+  25,7 Mio après le corpus du banc, 31,2 Mio au plus haut sous 16 clients ; la borne annoncée — 1,25 × budget
+  + 32 Mio, plus le plafond par requête pour chaque requête simultanée — est tenue dans toutes les phases
+  (`bench/disk_memory.py`).
+- **Objectif non atteint.** La requête ponctuelle devait coûter au plus 3 fois celle du mode mémoire : 1,5 fois
+  quand les données tiennent dans le cache, 4,9 fois sous 256 Mio et 7,1 fois sous 64 Mio, où le cache contient
+  le quart puis le seizième des fichiers.
+- **Aucune de ces durées n'a attendu un disque** : les fichiers tenaient dans la mémoire de la machine. Elles
+  mesurent le chemin de lecture, non un support lent.
+- **Le mode mémoire n'a pas ralenti** : quinze exécutions alternées de `rusted bench` avant et après l'ajout du
+  mode disque donnent chaque objectif CP à 3 % près ou meilleur
+  ([`disque/mesures/non-regression-mode-memoire.md`](disque/mesures/non-regression-mode-memoire.md)).
+
+```sh
+cargo run --release -p rusted-cli -- bench --storage disk --storage-memory 256M --triples 10000000 --location /chemin/vide
+python3 bench/disk_memory.py --budget 16M          # mémoire résidente contre la borne annoncée
+python3 bench/compare_bench.py avant/rusted apres/rusted --runs 15
+```

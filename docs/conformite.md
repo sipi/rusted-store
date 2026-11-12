@@ -24,6 +24,15 @@ périmètre du projet (document 1, § 1.5) :
 Référentiel : dépôt `w3c/rdf-tests`, révision `202a74e`, épinglée par `scripts/fetch-w3c-tests.sh`.
 Le détail par suite figure au § 6.
 
+**Les deux modes de stockage rendent le même décompte.** Le tableau ci-dessus est celui du mode mémoire, où le
+magasin de chaque test est en mémoire vive. Avec `cargo run -p rusted-testsuite -- --storage disk all`, chaque
+magasin d'un test est créé en mode disque dans un dossier temporaire, puis fermé et rouvert avant d'être
+interrogé ou comparé : 2683 réussis, 0 échec, 147 ignorés. Ces magasins sont ouverts sous des réglages réduits,
+pour que les quelques triplets d'un test passent par les fichiers d'index et non par les seuls niveaux en
+mémoire. Les suites de syntaxe RDF n'emploient pas de magasin : ce sont, parmi les 1 339 tests SPARQL exécutés,
+les tests d'évaluation, de mise à jour et de protocole qui éprouvent le stockage. `cargo test` rejoue les
+suites SPARQL dans les deux modes quand elles sont présentes et vérifie que les décomptes sont égaux.
+
 ## 2. Ce que vérifie chaque type de test
 
 | Type de test | Vérification |
@@ -222,35 +231,40 @@ Ces points ne font échouer aucun test mais s'écartent des spécifications ou l
 
 ## 8. Tests propres au projet
 
-`cargo test --workspace` exécute 240 tests, dont les suites W3C ci-dessus (un test, sans objet si elles
-ne sont pas téléchargées) :
+`cargo test --workspace` exécute 331 tests, dont les suites W3C ci-dessus (deux tests, un par mode de
+stockage, sans objet si elles ne sont pas téléchargées) ; un test de plus, ignoré par défaut, est une campagne
+de deux minutes en mode disque — transactions aléatoires, réouvertures, pannes d'écriture simulées, 60 graines
+(`cargo test -p rusted-storage --lib -- --ignored`) :
 
 | Crate | Tests | Objet |
 |---|---:|---|
 | `rusted-model` | 15 | termes, IRI (exemples de la RFC 3986), langues, types XSD |
 | `rusted-io` | 33 | analyseurs et sérialiseurs, XML, JSON ; lectures sous borne de mémoire |
-| `rusted-storage` | 46 | identifiants, dictionnaire, index (dont la mémoire, qui doit suivre le contenu après doublons et suppressions), transactions, instantanés ; journal et points de contrôle (journal tronqué à chaque octet, enregistrement altéré, point de contrôle endommagé ou interrompu) |
+| `rusted-storage` | 108 | identifiants, dictionnaire, index (dont la mémoire, qui doit suivre le contenu après doublons et suppressions), transactions, instantanés ; journal et points de contrôle (journal tronqué à chaque octet, enregistrement altéré, point de contrôle endommagé ou interrompu) ; **mode disque** (49 tests des modules `disk::*`, la campagne ignorée non comprise, et ceux des index et du dictionnaire sur disque) : cache de blocs et réserve de tampons, tranches triées, fichiers altérés ou tronqués, fusions, index confronté à un modèle sous opérations aléatoires, fichier de textes, manifeste, arrêt à chaque étape d'une validation, disque plein |
 | `rusted-sparql` | 43 | analyse, expressions rationnelles, empreintes, formats de résultats (dont leur lecture sous borne de mémoire) ; évaluation de bout en bout |
-| `rusted-store` | 52 | API ; durabilité ; lectures concurrentes ; **entrées pathologiques** (imbrications et longueurs démesurées, expressions rationnelles coûteuses, échéances, documents dont la lecture naïve coûte un temps quadratique) ; **plafond de mémoire** (19 tests : chaque structure que l'évaluation conserve, résultats rendus en mémoire, analyse et planification des requêtes, réponses de `SERVICE`, documents de `LOAD`, quads à écrire et termes ajoutés au dictionnaire ; coûts unitaires confrontés aux capacités réelles) |
+| `rusted-store` | 76 | API ; durabilité ; lectures concurrentes ; **les 15 scénarios d'intégration joués dans chacun des deux modes de stockage** (en mode disque sous des réglages réduits, un test vérifiant qu'ils passent bien par les fichiers), et 8 tests propres au mode disque : requêtes et mises à jour comparées au mode mémoire, réouverture, lecteurs pendant une écriture, mode choisi à la création puis reconnu, mode discordant et budget trop petit refusés, fichier altéré signalé et non servi ; **entrées pathologiques** (imbrications et longueurs démesurées, expressions rationnelles coûteuses, échéances, documents dont la lecture naïve coûte un temps quadratique) ; **plafond de mémoire** (19 tests : chaque structure que l'évaluation conserve, résultats rendus en mémoire, analyse et planification des requêtes, réponses de `SERVICE`, documents de `LOAD`, quads à écrire et termes ajoutés au dictionnaire ; coûts unitaires confrontés aux capacités réelles) |
 | `rusted-server` | 38 | HTTP (analyse, corps, réponses, négociation) ; protocoles de bout en bout, dont `SERVICE` et `LOAD` entre deux serveurs ; requêtes refusées pour leur taille (413) ou leur mémoire (503) |
-| `rusted-cli` | 8 | l'exécutable `rusted`, lancé pour de bon — dont deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
-| `rusted-testsuite` | 5 | isomorphisme ; suites W3C |
+| `rusted-cli` | 10 | l'exécutable `rusted`, lancé pour de bon — options de stockage, `optimize` et `bench --storage disk` compris — dont deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
+| `rusted-testsuite` | 8 | isomorphisme ; magasins de test en mode disque ; suites W3C dans les deux modes |
 
 ## 9. Confrontation à un autre moteur
 
 Les suites du W3C comparent rusted-store à des résultats attendus. Le banc comparatif (`scripts/benchmark.sh`,
 [`bench/README.md`](../bench/README.md)) y ajoute deux épreuves indépendantes du harnais, passées par HTTP sur
-rusted-store et sur Oxigraph 0.5.13 ; rapport d'une exécution : [`banc-comparatif.md`](banc-comparatif.md).
+rusted-store — dans chacun de ses deux modes de stockage — et sur Oxigraph 0.5.13 ; rapport d'une exécution :
+[`banc-comparatif.md`](banc-comparatif.md). Les décomptes qui suivent valent pour les deux modes : le rapport
+les donne à l'identique.
 
 - **285 sondes de fonctionnalités**, chacune portant son résultat attendu : 278 réussies. Six des sept autres
   recoupent des manques déjà documentés : écriture RDF/XML (deux sondes), JSON-LD en lecture et en écriture
   (trois), références arrière des expressions rationnelles (une, § 7). La septième porte sur N3, format hors du
   périmètre du projet. Seules les références arrière sont un écart de conformité ; les formats sont une
   couverture qu'aucune spécification n'impose.
-- **Comparaison différentielle** : mêmes données, mêmes requêtes et mêmes mises à jour sur les deux moteurs,
-  résultats comparés par valeur. Aucun écart sur les 221 requêtes écrites, les 3 000 requêtes et les 600 mises à
-  jour aléatoires du rapport, ni sur deux campagnes plus longues, de 20 000 requêtes et 2 000 mises à jour
-  aléatoires chacune (graines 7 et 11).
+- **Comparaison différentielle** : mêmes données, mêmes requêtes et mêmes mises à jour sur rusted-store et sur
+  Oxigraph, résultats comparés par valeur. Aucun écart sur les 221 requêtes écrites, les 3 000 requêtes et les
+  600 mises à jour aléatoires du rapport, en mode mémoire comme en mode disque. Deux campagnes plus longues, de
+  20 000 requêtes et 2 000 mises à jour aléatoires chacune (graines 7 et 11), n'ont pas montré d'écart non
+  plus ; elles ont été menées en mode mémoire seulement, avant l'ajout du mode disque.
 - **Portée de cet accord.** Il vaut pour le générateur et les données tels qu'ils sont versionnés. Leur mise
   au point avait d'abord fait apparaître des écarts, dont aucun, après examen, ne désignait un défaut de
   rusted-store : points que les spécifications laissent aux moteurs (ordre entre termes que rien n'ordonne,

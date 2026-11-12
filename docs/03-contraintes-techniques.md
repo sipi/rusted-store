@@ -74,7 +74,7 @@ Principes de conception qui en découlent :
 
 | Grandeur | Limite v1 | Raison |
 |---|---|---|
-| Taille du jeu de données | Doit tenir en mémoire vive, avec une marge pour les écritures : jusqu'à une fois la taille des index en plus pendant une validation qui fusionne des niveaux | Store en mémoire avec durabilité (§ 3.6) ; index à niveaux immuables (document 4, § 4.4.3) |
+| Taille du jeu de données | En mode mémoire : doit tenir en mémoire vive, avec une marge pour les écritures — jusqu'à une fois la taille des index en plus pendant une validation qui fusionne des niveaux. En mode disque : bornée par l'espace disque et par les limites de [`disque/03-contraintes-techniques.md`](disque/03-contraintes-techniques.md), § D3.4 ; essayée jusqu'à 10 millions de triplets | Store en mémoire avec durabilité (§ 3.6) ; index à niveaux immuables (document 4, § 4.4.3) |
 | Chaînes distinctes (IRI, formes lexicales) | 2³⁹ | Champ de 40 bits, dont 1 bit réservé aux termes locaux à une requête |
 | Types de données distincts, étiquettes de langue distinctes | 2¹⁹ chacun | Champ auxiliaire de 20 bits, dont 1 bit local |
 | Termes-triplets distincts, nœuds anonymes | 2⁵⁹ | Charge utile de 60 bits, dont 1 bit local pour les termes-triplets |
@@ -104,7 +104,7 @@ Principes de conception qui en découlent :
 
 | Id | Contrainte |
 |---|---|
-| CD-01 | Modèle : **store en mémoire, durable sur disque** — journal d'écriture anticipée (WAL) + points de contrôle. Les index ne sont pas paginés sur disque en v1. |
+| CD-01 | Modèle : **store en mémoire, durable sur disque** — journal d'écriture anticipée (WAL) + points de contrôle. Les index ne sont pas paginés sur disque en v1. *Un second mode, où index et dictionnaire résident dans des fichiers lus à la demande, a été ajouté ensuite ; ses contraintes sont dans [`disque/03-contraintes-techniques.md`](disque/03-contraintes-techniques.md). Attention aux identifiants : ce document-là numérote ses propres objectifs chiffrés CD-01 à CD-12, sans rapport avec les contraintes CD-01 à CD-06 de la présente section.* |
 | CD-02 | Un *commit* n'est acquitté qu'après écriture du journal ; la synchronisation physique (`fsync`) est configurable : activée par défaut (durabilité stricte), désactivable (`StoreOptions::sync`, option `--no-sync` : laissée au système, pour les chargements). |
 | CD-03 | Chaque enregistrement du journal porte longueur et somme de contrôle (CRC-32) ; la reprise s'arrête au premier enregistrement invalide. |
 | CD-04 | Un point de contrôle est écrit dans un fichier temporaire, synchronisé, puis renommé : il est soit complet, soit absent. |

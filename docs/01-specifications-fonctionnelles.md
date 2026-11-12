@@ -207,7 +207,7 @@ modèle RDF 1.2 ; toutes les opérations faillibles retournent un `Result` typé
 | JSON-LD, RDFa | Pas de version alignée sur RDF 1.2 dans le lot de documents du groupe de travail. |
 | Canonicalisation RDF (RDFC-1.0) | Non requise par RDF 1.2 / SPARQL 1.2. |
 | Recherche plein texte, GeoSPARQL | Extensions hors standard visé. |
-| Données plus grandes que la mémoire vive | La v1 est un store **en mémoire avec durabilité sur disque** (voir document 3). |
+| Données plus grandes que la mémoire vive | La v1 est un store **en mémoire avec durabilité sur disque** (voir document 3). *Levé depuis par un second mode de stockage, le mode disque, spécifié à part : [`disque/01-specifications-fonctionnelles.md`](disque/01-specifications-fonctionnelles.md).* |
 | TLS natif (HTTPS serveur et `SERVICE` vers `https://`) | Contrainte « zéro dépendance » ; un frontal TLS (proxy inverse) est recommandé. |
 | Authentification, contrôle d'accès | Délégués au frontal ; seul un mode lecture seule est fourni. |
 
@@ -236,7 +236,7 @@ couvertes par des tests ; les résultats de conformité et de performance sont p
 | EF-IO-09 Lecture en flux | Partiel | N-Triples et N-Quads sont lus ligne à ligne, à mémoire constante. Turtle, TriG et RDF/XML sont lus en entier avant analyse. |
 | EF-IO-11 Annonce de version en écriture | Non réalisé | Aucune directive de version n'est écrite (elle est facultative). |
 | — Écriture RDF/XML | Non prévu | RDF/XML est un format de lecture : il n'est proposé ni par le serveur (406), ni par la ligne de commande, ni par l'API (`RdfFormat::supports_writing`). |
-| EF-STO-11 Compactage | Réalisé (API) | `Store::optimize` ; pas de commande dédiée. Sans appel explicite, les suppressions en attente sont fusionnées dès qu'elles dépassent le quart des quads du magasin. |
+| EF-STO-11 Compactage | Réalisé | `Store::optimize` ; la commande `rusted optimize`, ajoutée avec le mode disque, n'agit que sur un magasin de ce mode. Sans appel explicite, les suppressions en attente sont fusionnées dès qu'elles dépassent le quart des quads du magasin. |
 | EF-SQ-17 `SERVICE` | Réalisé | Vers `http://` seulement, sur autorisation explicite (`allow_network`). |
 | EF-SQ-19 Graphe par défaut « union » | Non réalisé | |
 | EF-SQ-20 Garde-fous | Réalisé | Délai d'évaluation ; plafond de mémoire de travail par requête et par mise à jour, de l'analyse à l'évaluation, `SERVICE` et `LOAD` compris (document 4, § 4.5.9) ; bornes de taille des requêtes (document 3, § 3.4). L'annulation se fait par l'échéance ; il n'y a pas d'annulation à la demande. Le plafond est une estimation, étalonnée sur la mémoire réellement allouée ; il ne couvre ni les chargements hors SPARQL, ni les opérations de gestion de graphes (`COPY`, `MOVE`, `ADD`, `CLEAR GRAPH`, `DROP GRAPH`), ni les fusions de niveaux de l'index qu'une écriture peut déclencher. |
@@ -247,4 +247,4 @@ couvertes par des tests ; les résultats de conformité et de performance sont p
 | EF-CLI | Réalisé | Commandes du § 1.3.8. |
 | EF-API Instantané explicite | Partiel | Chaque appel de l'API publique travaille sur son propre instantané ; l'instantané explicite n'est exposé que par l'API de bas niveau (`Store::storage`). |
 | § 1.5 TLS | Hors périmètre, confirmé | Ni HTTPS serveur, ni `SERVICE`/`LOAD` vers `https://`. |
-| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence). Non-régression : 240 tests. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |
+| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence). Non-régression : 240 tests au terme de ces lots, 331 depuis l'ajout du mode disque. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |

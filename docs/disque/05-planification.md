@@ -75,8 +75,9 @@ Légende : ✅ réalisé et vérifié · 🟡 partiel (préciser) · ⬜ à fair
 | LD8 Mesures et publication | 🟡 | Mesures faites et publiées (D5.6) : onze objectifs sur douze atteints. **CD-05 n'est atteint que lorsque les données tiennent dans le cache** : à 10 millions de triplets sous 256 Mio, la requête ponctuelle coûte 4,9 fois celle du mode mémoire, contre 3 visées. |
 | LD9 à LD13 Évolutions | ⬜ | Non commencées : filtres de Bloom, chargement par tri externe, compression, fusions partielles et en arrière-plan, termes-triplets sur disque, `COPY`, `MOVE` et `ADD` par tranches. |
 
-`cargo test --workspace` : 331 tests réussis, contre 240 avant le chantier, plus une campagne aléatoire de
-reprise ignorée par défaut (deux minutes).
+`cargo test --workspace` : 331 tests réussis, contre 240 avant le chantier, plus une campagne ignorée par
+défaut (deux minutes : transactions aléatoires, réouvertures et pannes d'écriture simulées sur 60 graines),
+rejouée sur le code livré.
 
 ## D5.6 Mesures
 
@@ -177,7 +178,12 @@ Bloom (LD9) et le chargement par tri externe (LD10). La dernière ligne a été 
 occupait le second cœur ; sa durée est indicative.
 
 Le banc comparatif (`scripts/benchmark.sh`) mesure en outre le mode disque par HTTP, à côté du mode mémoire et
-d'Oxigraph, sur un million de triplets — jeu qui tient dans le cache : [`../banc-comparatif.md`](../banc-comparatif.md).
+d'Oxigraph, sur un million de quads — jeu qui tient dans le cache : [`../banc-comparatif.md`](../banc-comparatif.md).
+Dans ce cas favorable, sous 256 Mio de budget : mêmes réponses que la référence (aucun écart) ; latences médianes
+de 70 requêtes à 1,19 fois celles du mode mémoire en moyenne géométrique (de 0,82 à 2,8 selon la requête) ;
+débit à 4 clients de 10 700 requêtes par seconde contre 11 400 ; chargement en 1,4 s contre 0,97 s ; ouverture
+du serveur en 21 ms contre 225 ms ; 77 Mio de mémoire résidente en fin de mesures contre 141 Mio ; 110 Mio sur
+disque contre 33 Mio.
 
 ## D5.7 État des exigences
 

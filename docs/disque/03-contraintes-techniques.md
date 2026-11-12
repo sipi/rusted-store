@@ -28,6 +28,10 @@ Mesurés sur la machine de développement décrite dans [`performances.md`](../p
 3,8 Gio de mémoire, disque du bac à sable), avec les données synthétiques de `rusted bench`. « Budget » désigne
 le budget mémoire du stockage (`--storage-memory`).
 
+Les identifiants CD-01 à CD-12 ci-dessous sont ceux des **objectifs chiffrés du mode disque**. Ils n'ont pas de
+rapport avec les contraintes de durabilité que le document 3 du projet numérote aussi CD-01 à CD-06 (§ 3.6) :
+hors de la présente série de documents, ils sont cités comme « objectif CD-05 du mode disque ».
+
 | Id | Objectif | Cible | Mesure |
 |---|---|---|---|
 | CD-01 | Mémoire résidente au repos : magasin ouvert, puis après des requêtes traitées une à la fois | ≤ 1,25 × budget + 32 Mio, pour des fichiers pesant ≥ 10 × le budget | `VmRSS` du serveur après ouverture puis après une série de requêtes (`bench/disk_memory.py`) |

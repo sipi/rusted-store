@@ -17,10 +17,11 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 
 | | |
 |---|---|
-| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP) ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
+| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP), dans chacun des deux modes de stockage ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
-| Tests | 240 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident. |
-| Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de triplets, latences médianes de 70 requêtes 3,7 fois (Oxigraph en mémoire) à 7,6 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; ouverture et écritures unitaires plus lentes. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
+| Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
+| Tests | 331 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage. |
+| Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
 Ce qui n'est **pas** fait est listé plus bas, sous « Limites connues ».
@@ -220,19 +221,25 @@ Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
 ## Tests et conformité
 
 ```sh
-cargo test --workspace                      # 240 tests
-scripts/fetch-w3c-tests.sh                  # télécharge w3c/rdf-tests à la révision épinglée
-cargo run -p rusted-testsuite -- all        # 2683 réussis, 0 échec, 147 ignorés
-cargo run --release -p rusted-cli -- bench  # banc de mesure
-scripts/benchmark.sh --quick                # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
+cargo test --workspace                                     # 331 tests
+scripts/fetch-w3c-tests.sh                                 # télécharge w3c/rdf-tests à la révision épinglée
+cargo run -p rusted-testsuite -- all                       # 2683 réussis, 0 échec, 147 ignorés
+cargo run -p rusted-testsuite -- --storage disk all        # les mêmes suites, magasins en mode disque : même décompte
+cargo run --release -p rusted-cli -- bench                 # banc de mesure, mode mémoire
+cargo run --release -p rusted-cli -- bench --storage disk  # banc de mesure, mode disque
+python3 bench/disk_memory.py --budget 16M                  # mode disque : mémoire résidente contre la borne annoncée
+scripts/benchmark.sh --quick                               # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
 ```
 
-Sans les suites du W3C, `cargo test` passe et signale que le test de conformité est sans objet.
+Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Un test de
+plus, ignoré par défaut, est une campagne de deux minutes en mode disque — transactions aléatoires,
+réouvertures, pannes d'écriture simulées, 60 graines : `cargo test -p rusted-storage --lib -- --ignored`.
 
-Le banc comparatif ([`bench/`](bench/README.md)) soumet rusted-store et Oxigraph aux mêmes épreuves :
-285 sondes de fonctionnalités, les mêmes requêtes et mises à jour — écrites ou tirées au hasard — dont les
-résultats sont comparés, puis des mesures de chargement, de latence, de débit et d'écriture. Il demande
-`python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
+Le banc comparatif ([`bench/`](bench/README.md)) soumet rusted-store — dans ses deux modes de stockage — et
+Oxigraph aux mêmes épreuves : 285 sondes de fonctionnalités, les mêmes requêtes et mises à jour — écrites ou
+tirées au hasard — dont les résultats sont comparés, puis des mesures de chargement, de latence, de débit et
+d'écriture. Il demande `python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
+`bench/disk_memory.py` demande l'exécutable compilé (`cargo build --release`) et Linux.
 
 ## Limites connues
 
