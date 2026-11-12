@@ -15,6 +15,10 @@ Trois volets, chacun facultatif (`--only`) :
 
 Le rapport (`rapport.md`) et les mesures brutes (`resultats.json`) sont écrits dans le
 dossier de sortie.
+
+Code de sortie : 0 dès que le rapport est écrit, quoi qu'il contienne ; 2 si le banc ne peut
+pas démarrer. Avec `--fail-on-differences`, celui du verdict du volet de justesse
+(`correctness_verdict`) : 0 sans écart, 1 au premier écart, 2 si rien n'est établi.
 """
 import argparse
 import collections
@@ -44,6 +48,12 @@ def log(message):
     sys.stderr.flush()
 
 
+def fatal(message):
+    """Le banc ne peut pas être mené : code de sortie 2, comme pour une option invalide."""
+    log(message)
+    sys.exit(2)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description="Banc comparatif : complétude, justesse, performances.")
     parser.add_argument("--quick", action="store_true", help="passe rapide (quelques minutes) : moins de données et de requêtes")
@@ -69,12 +79,17 @@ def arguments():
     parser.add_argument("--out", default="", help="dossier du rapport (défaut : <travail>/resultats/<date>)")
     parser.add_argument("--render", default="", metavar="RESULTATS.JSON",
                         help="ne rien mesurer : réécrire le rapport à partir de mesures enregistrées")
+    parser.add_argument("--fail-on-differences", action="store_true",
+                        help="code de sortie 1 si le volet de justesse montre un écart, 2 s'il n'a pas été mené à son terme "
+                             "(sans cette option, le code de sortie ne dit rien des résultats)")
     options = parser.parse_args()
     base = QUICK if options.quick else FULL
     for name, value in base.items():
         if getattr(options, name, None) is None:
             setattr(options, name, value)
     options.only = {part.strip().lower().replace("é", "e") for part in options.only.split(",") if part.strip()}
+    if options.fail_on_differences and not options.render and "justesse" not in options.only:
+        parser.error("--fail-on-differences juge le volet de justesse, absent de --only")
     return options
 
 
@@ -322,6 +337,37 @@ def run_correctness(specs, reference, work, out, options, rdf12):
     return result
 
 
+def correctness_verdict(results):
+    """Ce que `--fail-on-differences` conclut du volet de justesse : (code de sortie, phrase).
+
+    0 : volet mené à son terme, sans écart. 1 : au moins un écart. 2 : rien n'est établi —
+    volet absent ou interrompu, pas de moteur de référence, export impossible, moteur
+    relancé en cours de route (ce qu'il a manqué n'a pas été comparé), ou aucune
+    comparaison faite."""
+    section = results.get("correctness")
+    if not isinstance(section, dict):
+        return 2, "volet non exécuté"
+    if "error" in section:
+        return 2, "volet non mené à son terme : %s" % section["error"]
+    reference = section.get("reference")
+    differences = section.get("differences", [])
+    if differences:
+        engines_at_odds = sorted({item["engine"] for item in differences})
+        return 1, "%d écart(s) avec %s (%s)" % (len(differences), reference, ", ".join(engines_at_odds))
+    gaps = ["export impossible pour %s" % name for name, entry in section.get("dump", {}).items()
+            if entry.get("status") != "identiques"]
+    gaps += ["%s relancé %d fois" % item for item in section.get("restarts", {}).items()]
+    tallies = [section.get("corpus", {}), section.get("random", {}), section.get("updates", {}).get("engines", {})]
+    compared = sorted({name for tally in tallies for name in tally})
+    gaps += ["aucun accord relevé pour %s" % name for name in compared
+             if not sum(tally.get(name, {}).get("accord", 0) for tally in tallies)]
+    if not compared:
+        gaps.append("aucune comparaison faite")
+    if gaps:
+        return 2, "volet incomplet : " + " ; ".join(gaps)
+    return 0, "aucun écart avec %s (%s)" % (reference, ", ".join(compared))
+
+
 # =========================================================================== performances
 
 def run_performance(specs, work, options, rdf12):
@@ -405,6 +451,7 @@ def main():
         with open(path, "w", encoding="utf-8") as stream:
             stream.write(report.render(results))
         print(path)
+        conclude(options, results)
         return
     begin = time.time()
     work = os.path.abspath(options.work)
@@ -418,14 +465,17 @@ def main():
     specs = []
     for name in wanted:
         if name not in known:
-            sys.exit("moteur inconnu : %s (connus : %s)" % (name, ", ".join(known)))
+            fatal("moteur inconnu : %s (connus : %s)" % (name, ", ".join(known)))
         if known[name].available():
             specs.append(known[name])
         else:
             log("moteur absent, ignoré : %s (%s)" % (name, (known[name].serve or known[name].serve_memory)[0]))
     if not specs:
-        sys.exit("aucun moteur disponible : lancez scripts/benchmark.sh, qui compile rusted-store et installe la référence")
+        fatal("aucun moteur disponible : lancez scripts/benchmark.sh, qui compile rusted-store et installe la référence")
     plain = [spec.name for spec in specs if not spec.variant_of]
+    if options.reference and "justesse" in options.only and options.reference not in plain:
+        # Sans cela, la comparaison se ferait sans le moteur demandé, ou pas du tout.
+        fatal("moteur de référence indisponible : %s (moteurs à comparer disponibles : %s)" % (options.reference, ", ".join(plain)))
     reference = options.reference or ("oxigraph" if "oxigraph" in plain[1:] else (plain[1] if len(plain) > 1 else ""))
     compared = [spec for spec in specs if not spec.variant_of]
     results = {"meta": {"date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "machine": engines.machine(),
@@ -474,6 +524,16 @@ def main():
         stream.write(report.render(results))
     log("Rapport : %s" % path)
     print(path)
+    conclude(options, results)
+
+
+def conclude(options, results):
+    """Avec `--fail-on-differences`, termine sur le verdict du volet de justesse."""
+    if not options.fail_on_differences:
+        return
+    code, sentence = correctness_verdict(results)
+    log("Justesse : %s" % sentence)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
