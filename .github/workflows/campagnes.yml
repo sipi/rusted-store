@@ -63,8 +63,24 @@ jobs:
       - name: Rust, à la version du projet
         uses: ./.github/actions/rust
 
+      # Un test ignoré renommé ou supprimé donnerait « 0 passed » et un code de sortie nul :
+      # la campagne doit avoir eu lieu.
       - name: Campagne
-        run: cargo test -p rusted-storage --lib --locked -- --ignored
+        run: |
+          code=0
+          cargo test -p rusted-storage --lib --locked -- --ignored 2>&1 | tee "$RUNNER_TEMP/reprise.txt" || code=$?
+          reussis="$(awk '/^test result:/ { ok += $4 } END { printf "%d", ok }' "$RUNNER_TEMP/reprise.txt")"
+          bilan="$(awk '/^test result:/ { printf "réussie : %d ; en échec : %d ; durée : %s", $4, $6, $NF }' "$RUNNER_TEMP/reprise.txt")"
+          if [ "$code" -eq 0 ] && [ "$reussis" -eq 0 ]; then
+            bilan="aucune campagne exécutée : le test ignoré de rusted-storage est introuvable"
+            code=1
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Reprise après incident::$bilan"
+          else
+            echo "::error title=Reprise après incident::${bilan:-campagne non exécutée}"
+          fi
+          exit "$code"
 
   justesse:
     name: Justesse face à Oxigraph
@@ -105,8 +121,20 @@ jobs:
             taille=(--queries 10000 --updates 2000)
           fi
           echo "Graine : $graine"
+          code=0
           scripts/benchmark.sh "${taille[@]}" --only justesse --reference oxigraph --seed "$graine" \
-            --fail-on-differences --out target/banc/rapport
+            --fail-on-differences --out target/banc/rapport 2>&1 | tee "$RUNNER_TEMP/justesse.txt" || code=$?
+          verdict="$(grep '^Justesse : ' "$RUNNER_TEMP/justesse.txt" | tail -n 1 | sed 's/^Justesse : //' || true)"
+          if [ -z "$verdict" ]; then
+            derniere="$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/justesse.txt" | tail -n 1 | cut -c 1-300 || true)"
+            verdict="pas de verdict — dernière ligne du banc : $derniere"
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Justesse face à Oxigraph::$verdict — ${taille[*]}, graine $graine"
+          else
+            echo "::error title=Justesse face à Oxigraph::$verdict — ${taille[*]}, graine $graine (code $code)"
+          fi
+          exit "$code"
 
       - name: Rapport
         if: ${{ !cancelled() }}
