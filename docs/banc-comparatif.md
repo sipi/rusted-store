@@ -22,6 +22,11 @@
 > 7,75 et 3,47) ; les chargements de rusted-store et d'Oxigraph sur disque étaient plus longs d'un quart. Les
 > grandeurs mesurées une seule fois par exécution sont les moins sûres : l'`INSERT DATA` de 10 000 triplets par
 > rusted-store y prenait 40,0 ms (ici 23,5), et 21,6 ms dans une exécution plus ancienne encore.
+>
+> **Ce rapport précède le dernier changement de code de la branche** : `COPY`, `MOVE` et `ADD` lisent désormais
+> leur graphe source au fil de l'eau. Le volet de justesse a été rejoué ensuite avec 500 requêtes et 3 000 mises
+> à jour aléatoires (graine 23), dont 286 `COPY`, `MOVE` et `ADD` : aucun écart avec Oxigraph, dans les deux
+> modes. Les mesures de performances n'ont pas été refaites.
 
 > Produit par `scripts/benchmark.sh` le 2026-11-12 08:06 (mode complet, graine 1) en 11 min 12 s.
 
