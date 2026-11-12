@@ -264,7 +264,9 @@ les donne à l'identique.
   Oxigraph, résultats comparés par valeur. Aucun écart sur les 221 requêtes écrites, les 3 000 requêtes et les
   600 mises à jour aléatoires du rapport, en mode mémoire comme en mode disque. Deux campagnes plus longues, de
   20 000 requêtes et 2 000 mises à jour aléatoires chacune (graines 7 et 11), n'ont pas montré d'écart non
-  plus ; elles ont été menées en mode mémoire seulement, avant l'ajout du mode disque.
+  plus ; elles ont été menées en mode mémoire seulement, avant l'ajout du mode disque. Une dernière, de 500
+  requêtes et 3 000 mises à jour aléatoires (graine 23, dont 286 `COPY`, `MOVE` et `ADD`), a été menée dans les
+  deux modes sur le code final, après que ces trois opérations ont été réécrites : aucun écart.
 - **Portée de cet accord.** Il vaut pour le générateur et les données tels qu'ils sont versionnés. Leur mise
   au point avait d'abord fait apparaître des écarts, dont aucun, après examen, ne désignait un défaut de
   rusted-store : points que les spécifications laissent aux moteurs (ordre entre termes que rien n'ordonne,
