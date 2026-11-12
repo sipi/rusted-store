@@ -1,11 +1,12 @@
 # Banc comparatif : complétude, justesse, performances
 
-Ce dossier contient un banc d'essai qui confronte rusted-store à un moteur de référence,
-[Oxigraph](https://github.com/oxigraph/oxigraph), sur trois volets :
+Ce dossier contient un banc d'essai qui confronte rusted-store — dans ses deux modes de stockage, en
+mémoire et sur disque — à un moteur de référence, [Oxigraph](https://github.com/oxigraph/oxigraph), sur
+trois volets :
 
 | Volet | Question | Moyen |
 |---|---|---|
-| **Complétude** | Quelles fonctionnalités des spécifications sont prises en charge ? | Suites de tests du W3C (rusted-store) ; 285 sondes passées sur chaque moteur |
+| **Complétude** | Quelles fonctionnalités des spécifications sont prises en charge ? | Suites de tests du W3C (rusted-store, dans ses deux modes) ; 285 sondes passées sur chaque moteur |
 | **Justesse** | Les réponses sont-elles les bonnes ? | Mêmes données, mêmes requêtes, mêmes mises à jour sur chaque moteur ; résultats comparés à ceux de la référence |
 | **Performances** | À quelle vitesse, avec quelle mémoire ? | Chargement, ouverture, empreinte, latence de 70 requêtes, débit, écritures |
 
@@ -14,6 +15,10 @@ HTTP (SPARQL Protocol, Graph Store Protocol) : il ne dépend du code d'aucun d'e
 des résultats ne fait confiance à aucun.
 
 Un rapport d'exécution est versionné à titre d'exemple : [`docs/banc-comparatif.md`](../docs/banc-comparatif.md).
+
+Deux outils voisins, dans ce dossier, servent au mode disque (voir « Outils du mode disque », plus bas) :
+`disk_memory.py` mesure la mémoire résidente sous un petit budget, `compare_bench.py` compare deux
+exécutables sur les mesures de `rusted bench`.
 
 ## Lancer le banc
 
@@ -53,7 +58,7 @@ Options principales :
 | `--timeout` | délai par requête, en secondes | 30 / 120 |
 | `--seed` | graine de tous les tirages | 1 |
 | `--strict` | comparer les formes lexicales des littéraux, et non leurs valeurs | non |
-| `--engines`, `--reference`, `--engines-file` | choix des moteurs (voir « Ajouter un moteur ») | rusted-store, oxigraph, oxigraph-memoire |
+| `--engines`, `--reference`, `--engines-file` | choix des moteurs (voir « Ajouter un moteur ») | rusted-store, rusted-store-disque, oxigraph, oxigraph-memoire |
 | `--render resultats.json` | ne rien mesurer : réécrire le rapport à partir de mesures enregistrées | — |
 
 Même graine, mêmes données, mêmes paramètres, mêmes requêtes aléatoires : un écart se rejoue.
@@ -63,7 +68,11 @@ Même graine, mêmes données, mêmes paramètres, mêmes requêtes aléatoires 
 ### Complétude
 
 **Suites du W3C.** Le harnais du dépôt (`rusted-testsuite`) exécute les suites officielles sur
-rusted-store ; le banc reprend ses décomptes par famille. Oxigraph n'y est pas soumis par ce banc.
+rusted-store ; le banc reprend ses décomptes par famille. Quand le moteur `rusted-store-disque` est du
+banc, les suites sont exécutées une seconde fois avec des magasins en mode disque
+(`rusted-testsuite --storage disk` : chaque magasin d'un test est créé dans des fichiers, fermé puis
+rouvert avant d'être interrogé ou comparé), et le rapport dit si le décompte est le même. Oxigraph n'y
+est pas soumis par ce banc.
 
 **Sondes** (`benchlib/probes.py`). Chaque sonde vérifie une fonctionnalité sur un jeu de données de
 quelques dizaines de triplets et porte son résultat attendu — le plus souvent une requête `ASK` qui
@@ -127,9 +136,23 @@ Sur ces points la comparaison ne dit donc rien ; ce sont des sondes qui les vér
 ### Performances
 
 Chaque moteur est mesuré **seul**, dans son mode durable et sa configuration par défaut, par le même
-client HTTP, sur la machine qui exécute le banc (`benchlib/perf.py`). Oxigraph est mesuré deux fois : sur
-disque (`oxigraph`), puis sans stockage, toutes données en mémoire vive (`oxigraph-memoire`) — la
-configuration la plus proche de celle de rusted-store pour les lectures.
+client HTTP, sur la machine qui exécute le banc (`benchlib/perf.py`). Deux moteurs sont mesurés deux
+fois :
+
+- rusted-store en mode mémoire (`rusted-store` : toutes les données en mémoire vive, le disque pour la
+  durabilité) puis en mode disque (`rusted-store-disque` : `--storage disk`, données dans des fichiers lus
+  à la demande, mémoire du stockage bornée par `--storage-memory`). Le budget du mode disque est de 256 Mio,
+  la valeur par défaut de l'exécutable ; la variable d'environnement `RUSTED_BENCH_DISK_MEMORY` le change
+  (`RUSTED_BENCH_DISK_MEMORY=64M scripts/benchmark.sh`). Sous le budget par défaut, le jeu d'un million de
+  triplets tient tout entier dans le cache : pour mesurer un cache plus petit que les données, il faut
+  réduire le budget ou grossir le jeu ;
+- Oxigraph sur disque (`oxigraph`), puis sans stockage, toutes données en mémoire vive
+  (`oxigraph-memoire`) — la configuration la plus proche de celle de rusted-store en mode mémoire pour
+  les lectures.
+
+`rusted-store-disque` est un moteur à part entière : il passe les sondes et ses réponses sont comparées
+à celles de la référence, comme celles du mode mémoire. `oxigraph-memoire` n'est qu'une variante de
+mesure : ni sondée ni comparée.
 
 1. chargement en masse par la commande du moteur : durée, mémoire résidente au plus haut, taille sur disque ;
 2. ouverture du serveur jusqu'à la première réponse ; mémoire résidente ;
@@ -154,9 +177,14 @@ résultats, qui lève les écarts d'arrondi.
   milliseconde par requête). Elles dominent les requêtes les plus courtes ; les mesures dans le
   processus restent celles de `rusted bench` (`docs/performances.md`). Sur une petite machine, le
   client borne aussi le débit mesuré.
-- **Les architectures diffèrent.** rusted-store garde toutes les données en mémoire vive et relit
-  son point de contrôle à l'ouverture ; Oxigraph lit un stockage sur disque (RocksDB). Empreinte
-  mémoire et durée d'ouverture se lisent avec cela en tête.
+- **Les architectures diffèrent.** En mode mémoire, rusted-store garde toutes les données en mémoire
+  vive et relit son point de contrôle à l'ouverture ; en mode disque, il lit ses fichiers à la demande,
+  à travers un cache de blocs borné, et s'ouvre sans rien relire ; Oxigraph lit un stockage sur disque
+  (RocksDB). Empreinte mémoire et durée d'ouverture se lisent avec cela en tête.
+- **Le système d'exploitation garde en mémoire les fichiers qu'on vient d'écrire.** Sur un jeu qui
+  tient dans la mémoire de la machine, les lectures d'un moteur sur disque ne touchent pas le
+  support : ce banc mesure le coût du chemin de lecture (cache du moteur, appels système, sommes de
+  contrôle), non celui d'un disque.
 - **Les écritures ne sont comparables qu'à garanties égales.** rusted-store synchronise son journal
   sur disque à chaque transaction ; le banc ne vérifie pas ce que garantit l'autre moteur.
 - Les données sont synthétiques ; les durées varient d'une exécution à l'autre.
@@ -208,6 +236,11 @@ stockage ; à défaut, `serve` reçoit un dossier temporaire. Le chemin `store` 
 document N-Quads en `POST` et rendre tout le jeu de données en N-Quads sur `GET`. Seuls rusted-store
 et Oxigraph ont été essayés.
 
+Les moteurs intégrés sont décrits de la même façon dans `benchlib/engines.py` ; `rusted-store-disque`
+y est l'exécutable `rusted` lancé avec `--storage disk`. Sans Oxigraph,
+`--engines rusted-store,rusted-store-disque` prend le second moteur pour référence : les réponses du
+mode mémoire sont alors comparées à celles du mode disque.
+
 ## Ce que le banc a appris d'Oxigraph 0.5.13
 
 Relevés en mettant le banc au point, utiles pour lire les rapports ; chacun correspond à une sonde
@@ -225,6 +258,40 @@ ou à une précaution du banc.
 | Un `ORDER BY` sur une variable pouvant prendre tous les nœuds d'un graphe (IRI, nœuds anonymes, littéraux de tous types) a arrêté le serveur une fois (« user-provided comparison function does not correctly implement a total order ») ; non reproduit isolément. | Le générateur ne trie pas de telles variables, dont l'ordre relatif est de toute façon libre ; le pilote relance un serveur qui ne répond plus et le signale. |
 | L'option `--timeout-s` crée un fil d'exécution par requête, qui vit toute la durée du délai : à haut débit, le serveur atteint la limite de fils du système. | Oxigraph est lancé sans cette option ; le délai est tenu par le client, qui relance le serveur. |
 
+## Outils du mode disque
+
+**Mémoire résidente** (`disk_memory.py`). Vérifie que la mémoire du mode disque est bornée par son
+budget et non par le volume des données (documents `docs/disque/01`, § D1.4, et `docs/disque/03`,
+objectifs CD-01 à CD-03) :
+
+```sh
+python3 bench/disk_memory.py                      # budget de 16 Mio, le minimum
+python3 bench/disk_memory.py --budget 64M --clients 8 --out rapport.md
+```
+
+Le script engendre un jeu de données dont les fichiers pèsent plus de dix fois le budget, le charge
+par `rusted load`, puis lance le serveur et relève sa mémoire résidente (`VmRSS`, `VmHWM` de `/proc`)
+au repos, après des requêtes ponctuelles, après le corpus du banc, sous une charge à plusieurs clients,
+après un export complet et après des écritures. Chaque relevé est comparé à la borne annoncée :
+1,25 × budget + 32 Mio au repos et en chargement, augmentée du plafond par requête pour chaque requête
+simultanée. Code de retour : 0 si toutes les bornes sont tenues, 1 sinon, 2 si les fichiers pèsent moins
+de dix fois le budget. Linux seulement. Des rapports sont versionnés dans
+[`docs/disque/mesures/`](../docs/disque/mesures/).
+
+**Comparaison de deux exécutables** (`compare_bench.py`). Lance tour à tour deux exécutables `rusted`
+sur `rusted bench`, plusieurs fois, et compare les médianes de chaque mesure ; sert à vérifier qu'un
+changement ne dégrade pas les performances (objectif CD-11 : le mode mémoire ne perd pas plus de 10 %
+à l'ajout du mode disque) :
+
+```sh
+python3 bench/compare_bench.py avant/rusted apres/rusted --runs 15
+python3 bench/compare_bench.py avant/rusted apres/rusted --runs 7 -- --storage disk
+```
+
+Code de retour : 1 si une mesure porteuse d'un objectif se dégrade de plus du seuil (`--threshold`,
+10 % par défaut). Sur une machine partagée, une seule exécution ne dit rien : le débit du parcours
+brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise au point.
+
 ## Vérifier le banc lui-même
 
 ```sh
@@ -237,7 +304,10 @@ valeur et les autres littéraux tels qu'ils sont écrits, et que les générateu
 
 ## Limites
 
-- Les suites du W3C ne sont exécutées que sur rusted-store.
+- Les suites du W3C ne sont exécutées que sur rusted-store (dans ses deux modes de stockage).
+- Le mode disque est mesuré sur un jeu qui tient dans son cache et dans la mémoire de la machine : le
+  comportement sur des données plus grandes que la mémoire est mesuré ailleurs (`rusted bench --storage
+  disk`, `disk_memory.py`), et sans disque lent.
 - Pas de jeu de données réel ni de banc normalisé (BSBM, LUBM, WatDiv) : les données sont celles du
   générateur, et le banc n'a pas été exécuté au-delà d'un million de triplets.
 - Le client et les serveurs partagent la machine ; aucune mesure en réseau.

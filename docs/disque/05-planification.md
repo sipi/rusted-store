@@ -64,13 +64,157 @@ Légende : ✅ réalisé et vérifié · 🟡 partiel (préciser) · ⬜ à fair
 
 | Lot | État | Précision |
 |---|---|---|
-| LD0 Conception | ✅ | Documents D1 à D5. |
-| LD1 Socle disque | ⬜ | |
-| LD2 Index à niveaux sur disque | ⬜ | |
-| LD3 Dictionnaire sur disque | ⬜ | |
-| LD4 Persistance | ⬜ | |
-| LD5 Transactions | ⬜ | |
-| LD6 Façade, ligne de commande, serveur | ⬜ | |
-| LD7 Équivalence | ⬜ | |
-| LD8 Mesures et publication | ⬜ | |
-| LD9 à LD13 Évolutions | ⬜ | |
+| LD0 Conception | ✅ | Documents D1 à D5. D3 et D4 ont été réalignés sur la réalisation ; ce qui diffère de la conception initiale est listé au document D4, § D4.13. |
+| LD1 Socle disque | ✅ | Contexte, cache de blocs à horloge, tranches triées (écrivain, curseur, lecteur séquentiel), somme de contrôle par bloc, cycle de vie des fichiers. Ajouté après mesure : les blocs du cache tiennent dans une réserve de tampons réemployés (D4, § D4.2). |
+| LD2 Index à niveaux sur disque | ✅ | `LsmIndex` à niveaux en mémoire puis sur disque, fusion en flux, parcours mixtes ; confronté à un modèle sous opérations aléatoires, avec des blocs de quelques clés. |
+| LD3 Dictionnaire sur disque | ✅ | Textes dans `strings.dat`, index hachage → identifiant à niveaux. Restent en mémoire : types de données et langues (bornés), termes-triplets (LD13). |
+| LD4 Persistance | ✅ | Manifeste, journal segmenté, repères de rejeu par famille, reprise, fichiers orphelins ; arrêt injecté à chaque étape d'une validation, journal tronqué. |
+| LD5 Transactions | ✅ | Lots appliqués d'office au-delà du seuil, vidage d'un graphe nommé par tranches, erreurs de lecture et d'écriture propagées (disque plein), point de contrôle, compactage. `COPY`, `MOVE` et `ADD` ne sont pas traités par tranches (LD13). |
+| LD6 Façade, ligne de commande, serveur | ✅ | `StoreOptions::storage` et `storage_memory` ; `--storage`, `--storage-memory` ; reconnaissance et refus du mode ; `rusted optimize`, `rusted help storage` ; statistiques. |
+| LD7 Équivalence | ✅ | Les 15 scénarios d'intégration du magasin rejoués en mode disque ; suites du W3C : 2 683 réussis, 0 échec, 147 ignorés, comme en mode mémoire ; banc comparatif : moteur `rusted-store-disque`, aucun écart avec la référence. |
+| LD8 Mesures et publication | 🟡 | Mesures faites et publiées (D5.6) : onze objectifs sur douze atteints. **CD-05 n'est atteint que lorsque les données tiennent dans le cache** : à 10 millions de triplets sous 256 Mio, la requête ponctuelle coûte 4,9 fois celle du mode mémoire, contre 3 visées. |
+| LD9 à LD13 Évolutions | ⬜ | Non commencées : filtres de Bloom, chargement par tri externe, compression, fusions partielles et en arrière-plan, termes-triplets sur disque, `COPY`, `MOVE` et `ADD` par tranches. |
+
+`cargo test --workspace` : 331 tests réussis, contre 240 avant le chantier, plus une campagne aléatoire de
+reprise ignorée par défaut (deux minutes).
+
+## D5.6 Mesures
+
+Machine : bac à sable de développement — Intel Xeon à 2,6 GHz, **2 cœurs virtuels**, 3,8 Gio de mémoire, Linux
+x86-64 ; Rust 1.95.0, profil `release`. Données synthétiques de `rusted bench` (98 Mio de N-Triples par million
+de triplets) et du banc comparatif. Les sorties des outils sont versionnées dans [`mesures/`](mesures/) ; les
+valeurs ci-dessous en sont tirées, sans sélection de la meilleure exécution. `B` désigne le budget
+(`--storage-memory`).
+
+**Une réserve vaut pour toutes les durées** : les fichiers du magasin tiennent dans la mémoire de la machine,
+et le système d'exploitation garde en mémoire ceux qu'il vient d'écrire. Aucune lecture n'a attendu un disque.
+Ces mesures donnent le coût du chemin de lecture — cache de blocs, appels système, sommes de contrôle —, non
+celui d'un support lent. Les mesures de mémoire, elles, ne dépendent pas du support.
+
+| Id | Cible | Mesuré | Verdict |
+|---|---|---|---|
+| CD-01 | mémoire résidente au repos ≤ 1,25 × B + 32 Mio, fichiers ≥ 10 × B | B = 16 Mio (fichiers de 226,8 Mio, 14,2 × B ; borne 52 Mio) : 3,7 Mio à l'ouverture, 15,7 Mio après 3 000 requêtes ponctuelles, 25,7 Mio après le corpus du banc. B = 64 Mio (870,8 Mio, 13,6 × B ; borne 112 Mio) : 4,1, 52,4 et 78,2 Mio | **atteint** |
+| CD-02 | mémoire résidente au plus haut d'un chargement, même borne | `rusted load` : 18,1 Mio (B = 16 Mio, 2 millions de quads), 68,2 Mio (B = 64 Mio, 8 millions de quads). `rusted bench`, 10 millions de triplets : 63 Mio sous 64 Mio, 225 Mio sous 256 Mio (borne 352 Mio) | **atteint** |
+| CD-03 | sous requêtes simultanées ≤ borne + plafond par requête × requêtes simultanées | plafond de 32 Mio. B = 16 Mio : 27,4 Mio au plus haut à 4 clients (borne 180 Mio), 17,5 Mio ensuite ; 31,2 Mio à 16 clients (borne 564 Mio). B = 64 Mio, 4 clients : 85,8 Mio au plus haut (borne 240 Mio), 69,8 Mio ensuite. La borne au repos est tenue aussi après la charge | **atteint** |
+| CD-04 | ouverture ≤ 200 ms, indépendante du nombre de quads | 0,16 à 0,41 ms, de 1 à 10 millions de triplets | **atteint** |
+| CD-05 | requête ponctuelle (étoile de 4 motifs) ≤ 3 × le mode mémoire | médianes. 1 million de triplets, B = 256 Mio : 13,5 µs contre 10,8 µs (1,25 ×). 10 millions (mode mémoire : 13,0 µs) : 19,8 µs sous 2 Gio (1,5 ×) ; **63,6 µs sous 256 Mio (4,9 ×)** ; **92,3 µs sous 64 Mio (7,1 ×)** | **atteint quand les données tiennent dans le cache ; non atteint sinon** |
+| CD-06 | ≤ 2 blocs lus par niveau sur disque et par recherche, cache vide | par recherche : 0,72 bloc (index d'un niveau), 1,34 à 1,39 (deux niveaux), 1,68 (trois niveaux) | **atteint** |
+| CD-07 | parcours complet d'un index ≥ 10 millions de clés/s | 160 millions/s à 1 million de triplets ; à 10 millions : 67 millions/s sous 2 Gio, 40 millions/s sous 256 Mio, 27 millions/s sous 64 Mio | **atteint** |
+| CD-08 | chargement de 10 millions de triplets sous 256 Mio ≥ 100 000 triplets/s | 343 000 triplets/s (29,2 s). Sous 64 Mio : 121 000 ; sous 2 Gio : 535 000. Mode mémoire : 1 690 000 | **atteint** |
+| CD-09 | ≤ 110 octets par triplet ; ≤ 2 × ce volume pendant une fusion | 84 octets par triplet ; au plus haut d'un chargement, 1,05 à 1,49 fois le volume final (relevé toutes les 50 ms) | **atteint** |
+| CD-10 | transaction durable d'un triplet ≤ 1 ms | 0,36 à 0,48 ms (mode mémoire : 0,35 à 0,40 ms) | **atteint** |
+| CD-11 | mode mémoire : pas de dégradation au-delà de 10 % | 15 exécutions alternées de `rusted bench` contre l'exécutable d'avant le chantier : chaque mesure porteuse d'un objectif à 3 % près ou meilleure ; plus forte dégradation 2,7 % | **atteint** |
+| CD-12 | mémoire fixe par fichier d'index ≤ 1 Kio + 128 octets par million de clés | 132 à 276 octets par fichier | **atteint** |
+
+Détail des sources : `mesures/memoire-16M.md`, `memoire-16M-16-clients.md`, `memoire-64M.md` (CD-01 à CD-03) ;
+`bench-disque-*.md` et `bench-memoire-*.md` (CD-04 à CD-10, CD-12) ; `non-regression-mode-memoire.md` (CD-11).
+
+### CD-05 : ce que coûte un cache plus petit que les données
+
+La cible a été écrite pour un cache « chaud ». La mesure tire ses sujets au hasard dans tout le jeu, et chaque
+requête touche plusieurs blocs : l'index du dictionnaire et la page de texte du sujet, les blocs de l'index des
+triplets, puis les pages de texte des valeurs rendues. Quand les fichiers (805 Mio) dépassent le cache (192 Mio
+sous un budget de 256 Mio, 48 Mio sous 64 Mio), une part de ces blocs n'y est pas : pendant les recherches
+élémentaires qui précèdent, 3 accès sur 100 lisent un fichier sous 256 Mio, 17 sur 100 sous 64 Mio, 1 sur 100
+sous 2 Gio. Chaque lecture coûte un appel système, une somme de contrôle et une copie ; sur un disque réellement
+sollicité, elle coûterait un accès au support. Le rapport au mode mémoire suit donc la part des données que le
+cache contient :
+
+| 10 millions de triplets | Cache | Fichiers | Étoile de 4 motifs (médiane) | Rapport au mode mémoire | Jointure de deux motifs sur tout le graphe |
+|---|---:|---:|---:|---:|---:|
+| mode mémoire | — | — | 13,0 µs | 1 | 2,9 s |
+| B = 2 Gio | 1 792 Mio | 805 Mio | 19,8 µs | 1,5 | 4,7 s |
+| B = 256 Mio | 192 Mio | 805 Mio | 63,6 µs | 4,9 | 14,0 s |
+| B = 64 Mio | 48 Mio | 805 Mio | 92,3 µs | 7,1 | 54,2 s |
+
+La dernière colonne montre l'autre face du même coût : une jointure qui sonde l'index au hasard, des millions de
+fois, est celle que le mode disque pénalise le plus. Les parcours ordonnés (filtre, agrégation, tri sur toutes
+les personnes) restent, eux, entre 1,3 et 2,4 fois le temps du mode mémoire quel que soit le budget.
+
+Ce qui réduirait l'écart, par ordre d'effet attendu : la compression des blocs (LD11 : trois à cinq fois plus
+de données dans le même cache), les filtres de Bloom (LD9 : une recherche ne lit que les niveaux qui
+contiennent la clé), et les jointures par fusion ou par hachage du moteur de requêtes, déjà identifiées au
+document 4, § 4.11.
+
+### Autres valeurs
+
+| Mesure | 10 millions de triplets, B = 256 Mio |
+|---|---|
+| Recherche dans l'index, cache établi | 5,0 µs (mode mémoire : 0,8 µs) ; 97,2 % des accès servis par le cache |
+| `SELECT (COUNT(*)) { ?s ?p ?o }` | 18 millions de triplets/s (mode mémoire : 40 millions) |
+| Réouverture après 5 200 transactions (rejeu du journal) | 35 ms (mode mémoire : 1,7 s) |
+| Compactage (`rusted optimize`) | 2,2 s |
+| Mémoire résidente au plus haut, toutes mesures | 225 Mio (mode mémoire : 813 Mio pour le magasin seul) |
+| Part fixe : serveur sur un magasin vide | 3,5 à 3,9 Mio |
+
+### Graphe nommé plus grand que le budget (EF-DSK-OPS-05)
+
+Mesure à la main, par `rusted load --graph`, puis `rusted update`, sous un budget de 16 Mio (borne : 52 Mio) :
+
+| Opération | Mémoire résidente au plus haut | Remarque |
+|---|---:|---|
+| Chargement de 3 millions de triplets dans un seul graphe nommé | 17,1 Mio | fichiers de 573 Mio, soit 36 fois le budget |
+| `CLEAR GRAPH` de ce graphe | 17,8 Mio | 22 s ; restent 22,7 Mio de fichiers : les textes du dictionnaire, jamais repris |
+| `DROP GRAPH` de ce graphe | 17,8 Mio | 21 s |
+
+### Ce qu'un chargement lit et écrit
+
+Un chargement passe par les niveaux de l'index : chaque triplet est réécrit à chaque fusion du niveau qui le
+porte, et chaque terme est cherché dans le dictionnaire, chaque clé dans l'index. Plus le budget est petit, plus
+ces recherches lisent les fichiers. Volumes relevés par `rusted load` pour 3 millions de triplets (248 Mio de
+N-Triples) :
+
+| Destination, budget | Durée | Mémoire au plus haut | Fichiers obtenus | Écrit | Lu dans les fichiers |
+|---|---:|---:|---:|---:|---:|
+| graphe par défaut, 256 Mio | 4,4 s | 112 Mio | 229 Mio | 828 Mio (3,6 ×) | 880 Mio (3,8 ×) |
+| graphe par défaut, 64 Mio | 7,1 s | 62 Mio | 229 Mio | 1 276 Mio (5,6 ×) | 2 447 Mio (11 ×) |
+| graphe par défaut, 16 Mio | 24,9 s | 17 Mio | 229 Mio | 2 489 Mio (11 ×) | 19 932 Mio (87 ×) |
+| un graphe nommé, 16 Mio | 37,1 s | 17 Mio | 573 Mio | 6 490 Mio (11 ×) | 23 959 Mio (42 ×) |
+
+Ces lectures ont été servies par la mémoire du système. **Sur un disque réellement sollicité, un chargement
+sous petit budget serait bien plus lent que ces durées ne le montrent** : c'est ce que visent les filtres de
+Bloom (LD9) et le chargement par tri externe (LD10). La dernière ligne a été mesurée pendant qu'une autre tâche
+occupait le second cœur ; sa durée est indicative.
+
+Le banc comparatif (`scripts/benchmark.sh`) mesure en outre le mode disque par HTTP, à côté du mode mémoire et
+d'Oxigraph, sur un million de triplets — jeu qui tient dans le cache : [`../banc-comparatif.md`](../banc-comparatif.md).
+
+## D5.7 État des exigences
+
+Exigences du document D1, § D1.2. ✅ réalisée et vérifiée · 🟡 partielle · ⬜ non réalisée.
+
+| Exigences | État | Précision |
+|---|---|---|
+| EF-DSK-MODE-01 à 06 | ✅ | Essais de la façade et de l'exécutable : création, reconnaissance, refus d'un mode contraire (le message nomme le mode trouvé et la conversion par `rusted dump` puis `rusted load`), `--storage disk` refusé sans `--location`. |
+| EF-DSK-MODE-07 (P3) | ⬜ | Pas de conversion en place. |
+| EF-DSK-MEM-01, 02 | ✅ | Budget réglable, non enregistré ; refusé sous 16 Mio. |
+| EF-DSK-MEM-03 | ✅ | Mesuré (CD-01 à CD-03), pour des fichiers de 14 fois le budget. |
+| EF-DSK-MEM-04, 05 | ✅ | Ce que le budget couvre et ne couvre pas : document D4, § D4.2, et README. Part fixe mesurée : 3,5 à 3,9 Mio. |
+| EF-DSK-MEM-06 | ✅ | Textes et index du dictionnaire sur disque, lus à travers le cache. Types de données et langues restent en mémoire, bornés à 2¹⁹ entrées chacun. |
+| EF-DSK-MEM-07 (P2) | ⬜ | Les termes-triplets restent en mémoire : 144 octets par terme-triplet distinct, sans borne. |
+| EF-DSK-EQ-01 à 04 | ✅ | Suites du W3C, scénarios d'intégration et banc comparatif en mode disque ; l'évaluateur, ses délais et ses plafonds sont les mêmes. |
+| EF-DSK-DUR-01 | 🟡 | Réalisée avec la synchronisation, réglage par défaut. `--no-sync` n'a pas le sens du mode mémoire : seul le journal cesse d'être synchronisé, les fichiers de données le restent (D4, § D4.13). |
+| EF-DSK-DUR-02 à 07 | ✅ | Arrêt injecté à chaque étape d'une validation ; ouverture en moins d'une milliseconde, rejeu du journal borné ; bloc altéré : erreur qui nomme le fichier et le bloc ; disque plein : la transaction échoue seule ; verrou ; version de format vérifiée. |
+| EF-DSK-OPS-01 à 06 | ✅ | Parcours : un bloc retenu par niveau sur disque. Chargement, export, écritures, point de contrôle et compactage mesurés sous le budget (CD-01 à CD-03) ; vidage et suppression d'un graphe nommé de 36 fois le budget, par tranches (D5.6, « Graphe nommé plus grand que le budget »). Le remplacement d'un graphe par le Graph Store Protocol vide par tranches, puis charge le document reçu : celui-ci est borné par `--max-body-size`, et lu en entier s'il est en Turtle, TriG ou RDF/XML. |
+| EF-DSK-OPS-07 (P2) | ⬜ | `COPY`, `MOVE` et `ADD` lisent le graphe source en mémoire, dans les deux modes. |
+| EF-DSK-OPS-08 (P3) | ⬜ | Turtle, TriG et RDF/XML sont lus en entier avant analyse, dans les deux modes. |
+| EF-DSK-OPS-09 (P2) | ⬜ | Pas de tri externe : un chargement passe par les niveaux de l'index. |
+| EF-DSK-OBS-01, 03, 04 | ✅ | `rusted stats`, `Store::stats` ; messages d'erreur nommant le fichier et la cause ; moteur `rusted-store-disque` du banc. |
+| EF-DSK-OBS-02 (P2) | 🟡 | Compteurs dans `Store::stats` (lectures de blocs, succès et échecs du cache, octets lus et écrits) ; `rusted load` en affiche le bilan. Le serveur HTTP ne les expose pas. |
+
+## D5.8 Critères d'acceptation
+
+Critères du document D1, § D1.4.
+
+| Critère | Verdict | Constat |
+|---|---|---|
+| 1. Équivalence | **satisfait** | Suites du W3C en mode disque : 2 683 réussis, 0 échec, 147 ignorés, le décompte du mode mémoire. Banc comparatif : aucun écart entre le mode disque et Oxigraph sur le corpus, 3 000 requêtes et 600 mises à jour aléatoires. |
+| 2. Mémoire bornée | **satisfait** | `bench/disk_memory.py` : toutes les bornes tenues sous 16 et 64 Mio, pour des fichiers de 14 fois le budget, jusqu'à 16 clients. |
+| 3. Reprise | **satisfait** | Essais de `disk::store` : arrêt à chaque étape d'une validation, journalisée ou non ; campagne aléatoire à graines multiples avec pannes d'écriture. |
+| 4. Non-régression | **satisfait** | 331 tests réussis ; mode mémoire à 3 % près de l'exécutable d'avant le chantier (CD-11). |
+| 5. Performances | **satisfait, avec un objectif non atteint** | Mesurées et publiées (D5.6). CD-05 n'est pas atteint quand le cache est plus petit que les données. |
+| 6. Documentation | **satisfait** | README, limites connues, documents D1 à D5, présent état. |
+
+Ce qui n'a pas été vérifié : un disque réellement sollicité (jeu plus grand que la mémoire de la machine) ; un
+jeu de plus de 10 millions de triplets ; une plate-forme autre que Linux x86-64 ; un arrêt réel du système
+pendant une écriture — les essais de reprise simulent l'interruption dans le processus.

@@ -818,11 +818,16 @@ fn stats(raw: &[String]) -> Result<(), Failure> {
     arguments.required("location")?;
     let stats = open_store(&arguments, true)?.stats();
     let quads = stats.default_graph_triples + stats.named_graph_quads;
+    // Un volume rapporté au nombre de quads n'a de sens que s'il y en a.
+    let per_quad = |bytes: u64| match quads {
+        0 => String::new(),
+        _ => format!(" ({:.0} octets par quad)", bytes as f64 / quads as f64),
+    };
     let mut report = format!(
         "mode de stockage              : {}\n\
          triplets du graphe par défaut : {}\nquads des graphes nommés      : {}\ngraphes nommés                : {}\n\
          chaînes du dictionnaire       : {}\ntermes-triplets               : {}\n\
-         mémoire des index             : {:.1} Mio ({:.0} octets par quad)\n",
+         mémoire des index             : {:.1} Mio{}\n",
         stats.storage.name(),
         stats.default_graph_triples,
         stats.named_graph_quads,
@@ -830,17 +835,17 @@ fn stats(raw: &[String]) -> Result<(), Failure> {
         stats.strings,
         stats.triple_terms,
         stats.index_bytes as f64 / (1 << 20) as f64,
-        stats.index_bytes as f64 / quads.max(1) as f64
+        per_quad(stats.index_bytes as u64)
     );
     if let Some(disk) = stats.disk {
         report.push_str(&format!(
-            "fichiers de données           : {} ({:.0} octets par quad)\n\
+            "fichiers de données           : {}{}\n\
              fichiers d'index              : {} ({} niveau{} au plus par index)\n\
              entrées tenues par le journal : {}\n\
              budget mémoire du stockage    : {}\n\
              cache de blocs                : {} occupés sur {}\n",
             mebibytes(disk.file_bytes),
-            disk.file_bytes as f64 / quads.max(1) as f64,
+            per_quad(disk.file_bytes),
             disk.run_files,
             disk.max_levels,
             if disk.max_levels > 1 { "x" } else { "" },

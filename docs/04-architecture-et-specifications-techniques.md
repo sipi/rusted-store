@@ -94,6 +94,12 @@ Sous-modules : `iri` (RFC 3986/3987 : analyse en composantes, résolution de ré
 
 ## 4.4 Stockage (`rusted-storage`)
 
+> Cette section décrit le **mode mémoire**, mode par défaut : tout le jeu de données est en mémoire vive, le
+> disque n'assure que la durabilité. Le **mode disque**, où les données sont dans des fichiers lus à la demande
+> et la mémoire du stockage bornée par un budget, réemploie ces structures — identifiants, index à niveaux,
+> état, transactions — et les prolonge sur disque ; il est décrit dans
+> [`disque/04-architecture-et-specifications-techniques.md`](disque/04-architecture-et-specifications-techniques.md).
+
 ### 4.4.1 Identifiant de terme
 
 Un terme est un `u64` : 4 bits de sorte, 60 bits de charge utile. `0` est réservé (« non lié » dans une solution ;
@@ -519,8 +525,9 @@ appel (`QueryOptions`, `UpdateOptions`) ; **aucun n'est fixé par défaut**. Les
 ## 4.8 Ligne de commande (`rusted-cli`)
 
 Analyse d'arguments écrite à la main ; sous-commandes `load`, `query`, `update`, `dump`, `serve`, `convert`,
-`stats`, `checkpoint`, `bench`, `help` ; codes de retour : 0 succès, 1 échec de l'opération, 2 erreur d'usage.
-`rusted help <commande>` détaille les options.
+`stats`, `checkpoint`, `optimize`, `bench`, `help` ; codes de retour : 0 succès, 1 échec de l'opération, 2 erreur
+d'usage. `rusted help <commande>` détaille les options ; `rusted help storage` décrit les deux modes de
+stockage et les options `--storage` et `--storage-memory`, communes aux commandes qui ouvrent un dossier.
 
 ## 4.9 Erreurs
 
@@ -532,7 +539,7 @@ Analyse d'arguments écrite à la main ; sous-commandes `load`, `query`, `update
 | SPARQL (analyse bornée) | `QueryParseError` | erreur de syntaxe, ou plafond de mémoire dépassé par le texte et son arbre |
 | SPARQL (évaluation) | `EvalError` | syntaxe, fonctionnalité non prise en charge, échec d'une opération de mise à jour, échec d'un appel `SERVICE`, échéance (`Timeout`), plafond de mémoire (`MemoryLimit`), E/S |
 | SPARQL (résultats lus, documents chargés) | `ResultsReadError`, `ServiceError`, `LoadError` | document invalide ou service en échec, distingués de « trop volumineux pour la mémoire qui reste » — ce dernier cas devient `EvalError::MemoryLimit` |
-| Stockage | `StorageError` | E/S, corruption (CRC, format), répertoire verrouillé |
+| Stockage | `StorageError` | E/S, corruption (CRC, format), répertoire verrouillé ; répertoire d'un autre mode de stockage que celui demandé (`Mode`), option de stockage refusée (`Options`) |
 | Façade | `Error` | syntaxe, évaluation, stockage, E/S, format non pris en charge |
 | Serveur | `HttpError` | code d'état et message destiné au client |
 
@@ -564,6 +571,11 @@ Les erreurs d'*expression* SPARQL ne sont pas des erreurs Rust : elles suivent l
    types ; résultats consignés dans [`performances.md`](performances.md), avec l'étalonnage du plafond de
    mémoire (mémoire réellement allouée rapportée au compte).
 
+6. **Mode disque** : les mêmes niveaux, appliqués au stockage sur disque — essais unitaires des formats et du
+   cache, essais de propriété contre un modèle, reprise après interruption à chaque étape d'une validation,
+   disque plein, scénarios d'intégration et suites du W3C rejoués en mode disque, mesure de la mémoire
+   résidente. Détail : [`disque/04-…`](disque/04-architecture-et-specifications-techniques.md), § D4.11.
+
 Résultats de conformité : [`conformite.md`](conformite.md).
 
 ## 4.11 Évolutions identifiées
@@ -573,7 +585,7 @@ Résultats de conformité : [`conformite.md`](conformite.md).
 | Permutation PSO, jointures par fusion | Étoiles sur gros prédicats | `LsmIndex` générique ; `seek` à ajouter |
 | *Leapfrog triejoin* (WCOJ) | Requêtes cycliques | Les permutations ; `seek` à ajouter |
 | Compression différentielle des niveaux | Mémoire ÷ 3 à 5 | Niveaux immuables |
-| Niveaux sur disque (fichiers triés, `mmap`) | Données > RAM | Structure LSM |
+| ~~Niveaux sur disque (fichiers triés, `mmap`)~~ — **réalisé** : mode disque, par lectures de blocs à travers un cache et non par `mmap` (`unsafe` est interdit) ; ses propres évolutions sont au document [`disque/04-…`](disque/04-architecture-et-specifications-techniques.md), § D4.12 | Données > RAM | Structure LSM |
 | Évaluation vectorisée, parallélisme intra-requête | Requêtes analytiques | Lignes de largeur fixe |
 | *Characteristic sets* | Estimation des étoiles | Cache de statistiques |
 | Index des composantes de termes-triplets | Motifs imbriqués sélectifs | Table des termes-triplets |

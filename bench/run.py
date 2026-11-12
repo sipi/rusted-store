@@ -80,8 +80,9 @@ def arguments():
 
 # =========================================================================== complétude
 
-def run_w3c():
-    """Exécute les suites du W3C par le harnais du dépôt ; rend les décomptes par famille."""
+def run_w3c(storage="memory"):
+    """Exécute les suites du W3C par le harnais du dépôt ; rend les décomptes par famille.
+    `storage` : mode de stockage des magasins des tests (« memory » ou « disk »)."""
     data = os.path.join(ROOT, "testsuite-data", "rdf-tests")
     binary = next((path for path in (os.path.join(ROOT, "target", "release", "rusted-testsuite"),
                                      os.path.join(ROOT, "target", "debug", "rusted-testsuite")) if os.path.exists(path)), None)
@@ -89,7 +90,7 @@ def run_w3c():
         return {"available": False,
                 "reason": "harnais non compilé" if binary is None else "suites absentes (scripts/fetch-w3c-tests.sh)"}
     begin = time.time()
-    output = subprocess.run([binary, "all"], capture_output=True, text=True, cwd=ROOT, timeout=1800)
+    output = subprocess.run([binary, "--storage", storage, "all"], capture_output=True, text=True, cwd=ROOT, timeout=1800)
     suites = []
     for line in output.stdout.splitlines():
         match = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+[\d.]+\s*%$", line.strip())
@@ -451,6 +452,9 @@ def main():
         if not options.no_w3c:
             log("  suites de tests du W3C (rusted-store)")
             results["w3c"] = volet("suites W3C", run_w3c)
+            if any(spec.name == "rusted-store-disque" for spec in specs):
+                log("  suites de tests du W3C (rusted-store en mode disque)")
+                results["w3c_disk"] = volet("suites W3C en mode disque", lambda: run_w3c("disk"))
         results["probes"] = volet("sondes", lambda: run_probes(compared, work, options))
     if "justesse" in options.only:
         if reference and len(compared) > 1:

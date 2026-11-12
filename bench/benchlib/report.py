@@ -114,6 +114,15 @@ def _completeness(results, names, summary):
             out.append("Exécutées par le harnais du dépôt (`rusted-testsuite`) sur rusted-store seulement, à la révision `%s` "
                        "de `w3c/rdf-tests`. Les tests ignorés portent sur l'inférence, hors du périmètre du projet "
                        "(détail et tolérances du harnais : `docs/conformite.md`).\n" % w3c.get("revision", "?"))
+            disk = results.get("w3c_disk")
+            if disk is not None and not failed(disk) and disk.get("available"):
+                totals = [sum(item[key] for item in disk["families"]) for key in ("passed", "failed", "skipped")]
+                same = totals == [passed, wrong, skipped]
+                out.append("Les mêmes suites, les magasins des tests étant en mode disque (`rusted-testsuite --storage disk` : "
+                           "chaque magasin est créé dans des fichiers, fermé puis rouvert avant d'être interrogé ou comparé) : "
+                           "**%d réussis, %d échecs, %d ignorés** — %s.\n" % (
+                               totals[0], totals[1], totals[2],
+                               "le même décompte" if same else "**un décompte différent** de celui du mode mémoire"))
             labels = {"rdf/rdf11": "RDF 1.1 — syntaxes", "rdf/rdf12": "RDF 1.2 — syntaxes", "sparql/sparql10": "SPARQL 1.0",
                       "sparql/sparql11": "SPARQL 1.1 — requêtes, mises à jour, formats, protocoles", "sparql/sparql12": "SPARQL 1.2"}
             rows = [[labels.get(item["family"], item["family"]), item["suites"], item["passed"], item["failed"], item["skipped"]]
@@ -125,6 +134,11 @@ def _completeness(results, names, summary):
                 out.append("Suites comptant des échecs : " + ", ".join("`%s` (%d)" % (item["suite"], item["failed"]) for item in failing) + ".\n")
             cells = {name: "non exécutées par ce banc" for name in names}
             cells["rusted-store"] = "%s réussis sur %s exécutés, %s ignorés" % (number(passed), number(passed + wrong), number(skipped))
+            disk = results.get("w3c_disk")
+            if "rusted-store-disque" in cells and disk is not None and not failed(disk) and disk.get("available"):
+                totals = [sum(item[key] for item in disk["families"]) for key in ("passed", "failed", "skipped")]
+                cells["rusted-store-disque"] = "%s réussis sur %s exécutés, %s ignorés" % (
+                    number(totals[0]), number(totals[0] + totals[1]), number(totals[2]))
             summary.append(["Suites de tests du W3C"] + [cells[name] for name in names])
     probes = results.get("probes")
     if probes is not None:

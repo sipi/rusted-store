@@ -86,7 +86,7 @@ Priorités : **P1** indispensable à la première livraison du mode disque ; **P
 
 | Id | Exigence | Prio |
 |---|---|---|
-| EF-DSK-DUR-01 | Une transaction acquittée survit à l'arrêt brutal du processus ; avec la synchronisation activée (réglage par défaut), elle survit aussi à l'arrêt du système. `--no-sync` garde le sens qu'il a en mode mémoire. | P1 |
+| EF-DSK-DUR-01 | Une transaction acquittée survit à l'arrêt brutal du processus ; avec la synchronisation activée (réglage par défaut), elle survit aussi à l'arrêt du système. `--no-sync` garde le sens qu'il a en mode mémoire. *Réalisé autrement : `--no-sync` ne désactive que la synchronisation du journal ; les fichiers de données restent synchronisés avant d'être cités par le manifeste, faute de quoi un arrêt du système pouvait rendre le répertoire illisible.* | P1 |
 | EF-DSK-DUR-02 | Après un arrêt brutal à n'importe quel instant — y compris pendant une fusion de fichiers ou l'écriture du manifeste — l'ouverture restitue exactement l'état de la dernière transaction acquittée. Les fichiers incomplets ou orphelins sont supprimés. | P1 |
 | EF-DSK-DUR-03 | La durée d'ouverture **ne dépend pas de la taille des données**, seulement du journal à rejouer, lui-même borné. | P1 |
 | EF-DSK-DUR-04 | Chaque bloc lu sur disque est vérifié par somme de contrôle. Un bloc altéré produit une **erreur explicite** ; le magasin ne répond jamais à partir de données qu'il sait altérées. | P1 |
@@ -143,4 +143,37 @@ Priorités : **P1** indispensable à la première livraison du mode disque ; **P
 
 ## D1.5 État de réalisation
 
-Tenu à jour dans [`05-planification.md`](05-planification.md), § D5.5.
+Tenu à jour dans [`05-planification.md`](05-planification.md) : lots (§ D5.5), valeurs mesurées (§ D5.6),
+exigences une à une (§ D5.7), critères d'acceptation (§ D5.8).
+
+En bref, à la première livraison : toutes les exigences **P1** sont réalisées, avec une réserve sur
+EF-DSK-DUR-01 (sens de `--no-sync`, ci-dessus). Les exigences **P2** et **P3** ne le sont pas — termes-triplets
+sous le budget (EF-DSK-MEM-07), `COPY`, `MOVE` et `ADD` par tranches (EF-DSK-OPS-07), tri externe
+(EF-DSK-OPS-09), documents Turtle, TriG et RDF/XML en flux (EF-DSK-OPS-08), conversion en place
+(EF-DSK-MODE-07) — à l'exception des compteurs d'activité (EF-DSK-OBS-02), réalisés dans l'API et non exposés
+par le serveur. Les six critères d'acceptation sont satisfaits ; un objectif chiffré sur douze ne l'est pas
+(CD-05, quand le cache est plus petit que les données).
+
+### Ce que le budget couvre (EF-DSK-MEM-04, EF-DSK-MEM-05)
+
+Le détail et les règles de répartition sont au document D4, § D4.2. En résumé :
+
+| | Poste | Borne |
+|---|---|---|
+| **Sous le budget** | part d'écriture : niveaux volatils des index, lot en attente d'une transaction, tampons des fusions | un quart du budget, entre 4 et 256 Mio |
+| | cache de blocs (blocs d'index, pages de texte du dictionnaire) | le reste du budget |
+| **Hors budget** | mémoire de travail des requêtes et des mises à jour | `--memory-limit`, par requête |
+| | blocs retenus par les parcours en cours | 16 Kio par niveau sur disque et par parcours ouvert |
+| | structures fixes par fichier d'index | 132 à 276 octets par fichier mesurés jusqu'à 10 millions de triplets ; 52 à 122 octets de plus par million de clés |
+| | types de données, langues | 2¹⁹ entrées chacun |
+| | termes-triplets (RDF 1.2) | **non bornés** : 144 octets par terme-triplet distinct |
+| | étiquettes de nœuds anonymes d'un document en cours de chargement | **non bornées** : une entrée par étiquette distincte du document |
+| | part fixe du processus | mesurée : 3,5 à 3,9 Mio |
+| | marge de l'allocateur du système | couverte par la borne annoncée |
+
+Borne annoncée de la mémoire résidente d'un serveur, hors les deux postes non bornés :
+
+> 1,25 × budget + 32 Mio + plafond par requête × requêtes simultanées
+
+Elle est vérifiée par `bench/disk_memory.py` ; les valeurs mesurées en sont loin (D5, § D5.6). Le nombre de
+requêtes simultanées est borné par `--threads`.

@@ -2,7 +2,8 @@
 # -----------------------------------------------------------------------------
 # benchmark.sh — banc comparatif : complétude, justesse, performances.
 #
-# Compare rusted-store à un moteur de référence (Oxigraph) sur trois volets :
+# Compare rusted-store, en mode mémoire et en mode disque, à un moteur de référence
+# (Oxigraph) sur trois volets :
 #   - complétude : suites de tests du W3C et sondes de fonctionnalités ;
 #   - justesse   : mêmes données, mêmes requêtes, mêmes mises à jour, résultats comparés ;
 #   - performances : chargement, ouverture, mémoire, latences, débit, écritures.
@@ -21,6 +22,9 @@
 #   OXIGRAPH_VERSION   version d'Oxigraph à installer (défaut : 0.5.13) ; « aucune » pour
 #                      s'en passer : la justesse n'est alors pas comparée
 #   BENCH_WORK         dossier de travail (défaut : target/banc)
+#   RUSTED_BENCH_DISK_MEMORY
+#                      budget mémoire du stockage de rusted-store en mode disque
+#                      (défaut : 256M, la valeur par défaut de l'exécutable)
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
@@ -32,7 +36,7 @@ cd "$ROOT"
 
 for argument in "$@"; do
   if [[ "$argument" == "--help" || "$argument" == "-h" ]]; then
-    sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'
     echo
     exec python3 "$ROOT/bench/run.py" --help
   fi
