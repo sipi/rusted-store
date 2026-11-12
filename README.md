@@ -96,9 +96,9 @@ rusted optimize --location grand    # réécrit chaque index en un seul fichier
 Le budget couvre le cache de blocs, les niveaux récents des index et les tampons d'écriture. S'y ajoute la
 mémoire de travail des requêtes, bornée par `--memory-limit`. La mémoire résidente d'un serveur reste sous
 **1,25 × budget + 32 Mio + `--memory-limit` × requêtes simultanées** : mesuré sous 16 Mio, sur des fichiers de
-227 Mio, le serveur occupe 4 Mio à l'ouverture et 31 Mio au plus haut sous 16 clients. Deux postes échappent au
-budget : les termes-triplets de RDF 1.2 et les étiquettes de nœuds anonymes d'un document en cours de
-chargement (voir « Limites connues »).
+227 Mio, le serveur occupe 4 Mio à l'ouverture et 31 Mio au plus haut sous 16 clients. Trois postes échappent au
+budget : les termes-triplets de RDF 1.2, les étiquettes de nœuds anonymes d'un document en cours de chargement
+et le texte d'un document Turtle, TriG ou RDF/XML, lu en entier avant analyse (voir « Limites connues »).
 
 On change de mode par export puis chargement dans un dossier neuf (`rusted dump`, puis
 `rusted load --storage …`) ; ouvrir un dossier dans l'autre mode est refusé. `rusted help storage` résume ces

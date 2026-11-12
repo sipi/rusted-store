@@ -88,6 +88,7 @@ capacité du niveau 0 et le rapport entre niveaux — pour faire passer quelques
 | Types de données, langues | en mémoire, bornés à 2¹⁹ entrées chacun |
 | Termes-triplets | en mémoire dans la première livraison (144 octets par terme-triplet distinct) — exigence EF-DSK-MEM-07 différée |
 | Table des nœuds anonymes d'un document en cours de chargement | une entrée par étiquette distincte du document |
+| Document Turtle, TriG ou RDF/XML en cours de chargement | lu en entier avant analyse — exigence EF-DSK-OPS-08 différée ; borné par `--max-body-size` au serveur, par le plafond de la mise à jour pour `LOAD` ; N-Triples et N-Quads sont lus ligne à ligne |
 | Allocateur | fragmentation et mémoire retenue par l'allocateur du système (voir ci-dessous) |
 
 **Ce que la mesure a montré** (`bench/disk_memory.py`, résultats dans [`mesures/`](mesures/)). L'allocateur du
