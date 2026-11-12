@@ -241,6 +241,22 @@ tirées au hasard — dont les résultats sont comparés, puis des mesures de ch
 d'écriture. Il demande `python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
 `bench/disk_memory.py` demande l'exécutable compilé (`cargo build --release`) et Linux.
 
+### Intégration continue
+
+Deux workflows GitHub Actions, sous Linux x86-64 ([`.github/workflows/`](.github/workflows)) :
+
+| Workflow | Quand | Ce qu'il vérifie |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | chaque pull request, chaque poussée sur `main` | compilation `release` sans avertissement ; `cargo test --workspace`, suites du W3C présentes ; les suites du W3C par le harnais, dans les deux modes de stockage ; compilation avec la version minimale de Rust que déclare `Cargo.toml` (`rust-version`) |
+| [`campagnes.yml`](.github/workflows/campagnes.yml) | chaque lundi, à la demande, et sur les pull requests qui touchent au banc ou au workflow | la campagne de reprise que `cargo test` ignore ; les essais du banc ; rusted-store, dans ses deux modes de stockage, face à Oxigraph sur 10 000 requêtes et 2 000 mises à jour tirées au hasard, avec une graine nouvelle à chaque exécution (passe rapide et graine fixe sur une pull request) |
+
+La version de Rust employée est celle qu'épingle `scripts/bootstrap-toolchain.sh` : la changer là la change
+aussi ici. Une comparaison en échec publie son rapport, le texte de chaque écart et sa graine, avec laquelle
+elle se rejoue (`scripts/benchmark.sh --only justesse --queries 10000 --updates 2000 --seed <graine>`).
+
+Ne sont pas vérifiés : la mise en forme (rustfmt) et les lints (clippy), par lesquels le code n'est jamais
+passé ; les performances, trop variables d'une machine partagée à l'autre ; d'autres systèmes que Linux x86-64.
+
 ## Limites connues
 
 - **En mode mémoire, le jeu de données doit tenir en mémoire vive** (85 à 87 octets par triplet sur le jeu de

@@ -1,0 +1,130 @@
+# Campagnes longues : ce qui n'est pas joué à chaque pull request.
+#
+#   reprise   la campagne aléatoire de reprise après incident du mode disque
+#             (transactions aléatoires, réouvertures, pannes d'écriture simulées) —
+#             le test que `cargo test` ignore par défaut ;
+#   justesse  rusted-store, dans ses deux modes de stockage, face à Oxigraph : mêmes
+#             données, mêmes requêtes et mêmes mises à jour — écrites ou tirées au
+#             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md).
+#
+# Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow ») ; sur les
+# pull requests qui touchent à ce fichier, à l'installation de Rust ou au banc.
+#
+# Taille et graine de la comparaison. Sur une pull request : passe rapide (500 requêtes et
+# 150 mises à jour aléatoires), graine fixe — un échec doit y tenir au changement proposé.
+# Ailleurs : 10 000 requêtes et 2 000 mises à jour aléatoires, et pour graine le numéro de
+# l'exécution, afin que chaque semaine tire d'autres requêtes. Le rapport donne la graine ;
+# avec elle, un écart se rejoue :
+#   scripts/benchmark.sh --only justesse --queries 10000 --updates 2000 --seed <graine>
+name: Campagnes longues
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # le lundi à 4 h 17 UTC
+  workflow_dispatch:
+    inputs:
+      graine:
+        description: "Graine des tirages de la comparaison (vide : le numéro de l'exécution)"
+        type: string
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/campagnes.yml
+      - .github/actions/rust/**
+      - bench/**
+      - scripts/benchmark.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  reprise:
+    name: Reprise après incident (campagne aléatoire, mode disque)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version du projet
+        uses: ./.github/actions/rust
+
+      - name: Campagne
+        run: cargo test -p rusted-storage --lib --locked -- --ignored
+
+  justesse:
+    name: Justesse face à Oxigraph
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version du projet
+        uses: ./.github/actions/rust
+
+      # Le banc n'a été essayé qu'avec Python 3.11 ; il installe Oxigraph depuis PyPI.
+      - name: Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      # La comparaison de résultats et le verdict rendu à cet automate ont leurs essais.
+      - name: Essais du banc
+        run: python3 -m unittest discover -s bench
+
+      # --reference oxigraph : si Oxigraph n'a pas pu être installé, le banc s'arrête au
+      # lieu de comparer les deux modes de rusted-store entre eux.
+      # --fail-on-differences : code de sortie 1 au premier écart, 2 si la comparaison
+      # n'a pas été menée à son terme.
+      - name: Comparaison
+        env:
+          GRAINE_DEMANDEE: ${{ inputs.graine }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            graine=1
+            taille=(--quick)
+          else
+            graine="${GRAINE_DEMANDEE:-$GITHUB_RUN_NUMBER}"
+            taille=(--queries 10000 --updates 2000)
+          fi
+          echo "Graine : $graine"
+          scripts/benchmark.sh "${taille[@]}" --only justesse --reference oxigraph --seed "$graine" \
+            --fail-on-differences --out target/banc/rapport
+
+      - name: Rapport
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -s target/banc/rapport/rapport.md ]; then
+            cat target/banc/rapport/rapport.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Pas de rapport : la comparaison n'a pas commencé." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Le texte de chaque écart, les mesures brutes et les journaux des serveurs.
+      - name: Écarts, mesures brutes et journaux des serveurs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: justesse
+          path: |
+            target/banc/rapport
+            target/banc/journaux
+          if-no-files-found: ignore
+          retention-days: 30
