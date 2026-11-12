@@ -72,7 +72,7 @@ Légende : ✅ réalisé et vérifié · 🟡 partiel (préciser) · ⬜ à fair
 | LD5 Transactions | ✅ | Lots appliqués d'office au-delà du seuil, vidage d'un graphe nommé par tranches, erreurs de lecture et d'écriture propagées (disque plein), point de contrôle, compactage. `COPY`, `MOVE` et `ADD` lisent leur source au fil de l'eau et écrivent par lots : prévus en LD13, réalisés ici parce que leur mémoire échappait à la borne annoncée. |
 | LD6 Façade, ligne de commande, serveur | ✅ | `StoreOptions::storage` et `storage_memory` ; `--storage`, `--storage-memory` ; reconnaissance et refus du mode ; `rusted optimize`, `rusted help storage` ; statistiques. |
 | LD7 Équivalence | ✅ | Les 16 scénarios d'intégration du magasin rejoués en mode disque ; suites du W3C : 2 683 réussis, 0 échec, 147 ignorés, comme en mode mémoire ; banc comparatif : moteur `rusted-store-disque`, aucun écart avec la référence. |
-| LD8 Mesures et publication | 🟡 | Mesures faites et publiées (D5.6) : onze objectifs sur douze atteints, dont CD-11 avec une réserve (parcours brut de l'index en mode mémoire). **CD-05 n'est atteint que lorsque les données tiennent dans le cache** : à 10 millions de triplets sous 256 Mio, la requête ponctuelle coûte 4,9 fois celle du mode mémoire, contre 3 visées. |
+| LD8 Mesures et publication | 🟡 | Mesures faites et publiées (D5.6) : onze objectifs sur douze atteints, dont CD-11 avec une réserve (parcours brut de l'index en mode mémoire, écart vu sur une machine et non sur une autre). **CD-05 n'est atteint que lorsque les données tiennent dans le cache** : à 10 millions de triplets sous 256 Mio, la requête ponctuelle coûte 4,9 fois celle du mode mémoire, contre 3 visées. |
 | LD9 à LD13 Évolutions | ⬜ | Non commencées : filtres de Bloom, chargement par tri externe, compression, fusions partielles et en arrière-plan, termes-triplets sur disque. |
 
 `cargo test --workspace` : 334 tests réussis, contre 240 avant le chantier, plus une campagne ignorée par
@@ -104,7 +104,7 @@ celui d'un support lent. Les mesures de mémoire, elles, ne dépendent pas du su
 | CD-08 | chargement de 10 millions de triplets sous 256 Mio ≥ 100 000 triplets/s | 343 000 triplets/s (29,2 s). Sous 64 Mio : 121 000 ; sous 2 Gio : 535 000. Mode mémoire : 1 690 000 | **atteint** |
 | CD-09 | ≤ 110 octets par triplet du graphe par défaut ; ≤ 2 × ce volume pendant une fusion | 84 octets par triplet ; au plus haut d'un chargement, 1,05 à 1,49 fois le volume final (relevé toutes les 50 ms). Hors de la cible : un quad d'un graphe nommé, tenu par six index de quatre identifiants au lieu de trois index de trois, occupe environ 200 octets (200 mesurés sur 3 millions de quads, 217 sur 333 000) | **atteint** |
 | CD-10 | transaction durable d'un triplet ≤ 1 ms | 0,36 à 0,48 ms (mode mémoire : 0,35 à 0,40 ms) | **atteint** |
-| CD-11 | mode mémoire : pas de dégradation au-delà de 10 % | Exécutable final contre celui d'avant le chantier : mesures porteuses d'un objectif à 3 % près ou meilleures, **sauf le parcours brut de l'index (CP-04)**, de 2 à 7 % plus lent sur 100 exécutions alternées (4 % en moyenne), et de 13 % sur une série de 15 | **atteint, avec une réserve sur CP-04** |
+| CD-11 | mode mémoire : pas de dégradation au-delà de 10 % | Exécutable final contre celui d'avant le chantier, sur deux machines. Première : mesures porteuses d'un objectif à 3 % près ou meilleures, **sauf le parcours brut de l'index (CP-04)**, de 2 à 7 % plus lent sur 100 exécutions alternées (4 % en moyenne), et de 13 % sur une série de 15. Seconde : l'écart de CP-04 ne se retrouve pas (1,01 sur 80 exécutions) ; la requête ponctuelle (CP-03) est plus lente de 3,5 % sur 60 exécutions | **atteint, avec une réserve sur CP-04** |
 | CD-12 | mémoire fixe par fichier d'index ≤ 1 Kio + 128 octets par million de clés | 132 à 276 octets par fichier | **atteint** |
 
 Détail des sources : `mesures/memoire-16M.md`, `memoire-16M-16-clients.md`, `memoire-64M.md` (CD-01 à CD-03) ;
@@ -137,25 +137,40 @@ de données dans le même cache), les filtres de Bloom (LD9 : une recherche ne l
 contiennent la clé), et les jointures par fusion ou par hachage du moteur de requêtes, déjà identifiées au
 document 4, § 4.11.
 
-### CD-11 : le parcours brut de l'index en mode mémoire
+### CD-11 : le mode mémoire avant et après le chantier
 
-La première publication donnait chaque mesure du mode mémoire « à 3 % près ». Refaite sur l'exécutable final,
-la comparaison ne le confirme pas pour une mesure : le parcours de tous les triplets par l'itérateur de l'index
-(CP-04), qui n'est relevé qu'une fois par exécution — un million de clés en 2,3 ms — et dont les valeurs se
-dispersent de ± 15 % pour l'exécutable d'avant comme pour celui d'après.
+La première publication donnait chaque mesure du mode mémoire « à 3 % près ». La comparaison a été refaite sur
+l'exécutable final, puis sur une seconde machine — une autre instance du bac à sable, où le parcours de l'index
+est mesuré presque deux fois plus lent. Elle ne confirme pas « à 3 % près » ; elle donne ceci.
+
+**Le parcours brut de l'index (CP-04).** Il n'est relevé qu'une fois par exécution — un million de clés en 2 à
+4 ms — et ses valeurs se dispersent de ± 15 % pour l'exécutable d'avant comme pour celui d'après.
 
 | Série, face à l'exécutable d'avant le chantier | CP-04, après / avant |
 |---|---:|
-| 15 exécutions alternées, exécutable de la première publication | 0,98 |
-| 15 exécutions alternées, exécutable final | 0,87 (verdict négatif de `compare_bench.py`) |
-| 100 exécutions alternées, exécutable final : médianes | 0,93 |
+| Première machine, 15 exécutions alternées, exécutable de la première publication | 0,98 |
+| Première machine, 15 exécutions alternées, exécutable final | 0,87 (verdict négatif de `compare_bench.py`) |
+| Première machine, 100 exécutions alternées, exécutable final : médianes | 0,93 |
 | — premiers quartiles ; troisièmes quartiles ; moyennes | 0,96 ; 0,98 ; 0,96 |
+| Seconde machine, 15 exécutions alternées, exécutable final | 0,98 (verdict positif) |
+| Seconde machine, 80 exécutions alternées, exécutable final : médianes | 1,01 (intervalle à 95 % : 0,97 à 1,04) |
 
-Le code du parcours n'a pas changé entre ces deux exécutables de la branche, et le désassemblage montre les
+Le code du parcours n'a pas changé entre les deux exécutables de la branche, et le désassemblage montre les
 mêmes instructions sur ce chemin avant et après le chantier, aux décalages de champs et à la forme de deux
-comparaisons près : il n'y a pas de travail ajouté par clé. L'écart, de 2 à 7 % sur la série longue, n'est pas expliqué. Il ne se voit dans aucune
-requête : `SELECT (COUNT(*)) { ?s ?p ?o }`, qui passe par le même itérateur, est à 1,00, comme les autres
-mesures de l'évaluateur. Tableau complet et répartition des cent valeurs : `mesures/non-regression-mode-memoire.md`.
+comparaisons près : il n'y a pas de travail ajouté par clé. **L'écart de la première machine, de 2 à 7 % sur la
+série longue, n'est pas expliqué, et il ne se retrouve pas sur la seconde.** Y recompiler les deux versions en
+alignant chaque fonction sur 64 octets, pour éprouver l'hypothèse d'un effet de la place du code, n'a rien pu
+montrer, faute d'écart à faire disparaître.
+
+**Les requêtes ponctuelles.** Sur la seconde machine, une série de 60 exécutions alternées de toutes les mesures
+en distingue deux de l'égalité, du côté « moins bon » : la requête en étoile (CP-03), plus lente de 3,5 %
+(intervalle à 95 % : de 1,4 à 5,6 %), et une jointure à partir d'une personne, de 2,6 % (de 0,3 à 5,7 %). Les
+dix-neuf autres ne se distinguent pas de leur valeur d'avant ; le comptage de tous les triplets par une requête
+(`SELECT (COUNT(*)) { ?s ?p ?o }`) est à 1,00 sur la première machine et à 1,03 sur la seconde (de 0,99 à 1,08).
+Ce coût de 3 % environ, inférieur au seuil, n'apparaît pas dans les séries de 15 exécutions ; sa cause n'a pas
+été recherchée.
+
+Tableaux complets, répartition des valeurs et intervalles : `mesures/non-regression-mode-memoire.md`.
 
 ### Autres valeurs
 
@@ -259,7 +274,7 @@ Critères du document D1, § D1.4.
 | 1. Équivalence | **satisfait** | Suites du W3C en mode disque : 2 683 réussis, 0 échec, 147 ignorés, le décompte du mode mémoire. Banc comparatif : aucun écart entre le mode disque et Oxigraph sur le corpus, 3 000 requêtes et 600 mises à jour aléatoires. |
 | 2. Mémoire bornée | **satisfait** | `bench/disk_memory.py` : toutes les bornes tenues sous 16 et 64 Mio, pour des fichiers de 14 fois le budget, jusqu'à 16 clients. Opérations sur un graphe de 36 fois le budget : 17 à 19 Mio. Un essai permanent charge, interroge, copie et vide 600 000 triplets dans un processus confiné à 32 Mio. |
 | 3. Reprise | **satisfait** | Essais de `disk::store` : arrêt à chaque étape d'une validation, journalisée ou non ; campagne aléatoire à graines multiples avec pannes d'écriture. |
-| 4. Non-régression | **satisfait, avec une réserve** | 334 tests réussis ; mode mémoire à 3 % près de l'exécutable d'avant le chantier, sauf le parcours brut de l'index, de 2 à 7 % plus lent sur la série longue et de 13 % sur une série courte (CD-11, ci-dessus). |
+| 4. Non-régression | **satisfait, avec une réserve** | 334 tests réussis ; mode mémoire sous le seuil de 10 % face à l'exécutable d'avant le chantier, sauf sur une série courte du parcours brut de l'index (13 % ; de 2 à 7 % sur la série longue de la même machine, aucun écart sur une seconde machine) ; requêtes ponctuelles plus lentes de 3 % environ (CD-11, ci-dessus). |
 | 5. Performances | **satisfait, avec un objectif non atteint** | Mesurées et publiées (D5.6). CD-05 n'est pas atteint quand le cache est plus petit que les données. |
 | 6. Documentation | **satisfait** | README, limites connues, documents D1 à D5, présent état. |
 

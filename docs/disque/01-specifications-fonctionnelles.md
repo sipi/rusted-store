@@ -153,8 +153,9 @@ EF-DSK-DUR-01 (sens de `--no-sync`, ci-dessus). Parmi les exigences **P2** et **
 sous le budget (EF-DSK-MEM-07), tri externe (EF-DSK-OPS-09), documents Turtle, TriG et RDF/XML en flux
 (EF-DSK-OPS-08), conversion en place (EF-DSK-MODE-07). Les six critères d'acceptation sont satisfaits, deux
 avec une réserve : un objectif chiffré sur douze n'est pas atteint (CD-05, quand le cache est plus petit que
-les données), et un autre ne l'est que de peu (CD-11 : le parcours brut de l'index en mode mémoire est mesuré
-de 2 à 7 % plus lent qu'avant le chantier, pour un seuil de 10 %).
+les données), et un autre l'est avec une réserve (CD-11, seuil de 10 % : le parcours brut de l'index en mode
+mémoire est mesuré de 2 à 7 % plus lent qu'avant le chantier sur une machine, et de 13 % sur une série courte,
+sans écart sur une seconde machine ; les requêtes ponctuelles y sont plus lentes de 3 % environ).
 
 ### Ce que le budget couvre (EF-DSK-MEM-04, EF-DSK-MEM-05)
 

@@ -492,12 +492,17 @@ ci-dessous). L'essentiel, sur la machine du § 1 et les données du § 1 :
   le quart puis le seizième des fichiers.
 - **Aucune de ces durées n'a attendu un disque** : les fichiers tenaient dans la mémoire de la machine. Elles
   mesurent le chemin de lecture, non un support lent.
-- **Le mode mémoire a gardé ses performances, à une mesure près.** Face à l'exécutable d'avant le mode disque,
-  les mesures de `rusted bench` sont à 3 % près ou meilleures, sauf le parcours brut de l'index (CP-04) : de 2 à
-  7 % plus lent sur cent exécutions alternées (4 % en moyenne), et 13 % sur une série de quinze, pour un seuil
-  de 10 %. Cette mesure, relevée une fois par exécution, se disperse de ± 15 % ; les instructions du chemin sont
-  les mêmes dans les deux exécutables, et le comptage par requête (`SELECT (COUNT(*))`) est inchangé
-  ([`disque/mesures/non-regression-mode-memoire.md`](disque/mesures/non-regression-mode-memoire.md)).
+- **Le mode mémoire a gardé ses performances à quelques pour cent près**, pour un seuil fixé à 10 %. La
+  comparaison à l'exécutable d'avant le mode disque a été faite sur deux machines
+  ([`disque/mesures/non-regression-mode-memoire.md`](disque/mesures/non-regression-mode-memoire.md)) :
+  - *parcours brut de l'index (CP-04)* : sur la première, de 2 à 7 % plus lent sur cent exécutions alternées
+    (4 % en moyenne), et 13 % sur une série de quinze — au-delà du seuil ; sur la seconde, aucun écart (1,01 sur
+    quatre-vingts exécutions). Cette mesure, relevée une fois par exécution, se disperse de ± 15 % ; les
+    instructions du chemin sont les mêmes dans les deux exécutables. La cause de l'écart de la première machine
+    n'est pas établie ;
+  - *requêtes ponctuelles* : plus lentes de 3 % environ sur soixante exécutions alternées (requête en étoile :
+    de 1,4 à 5,6 %), sur la seconde machine ; cause non recherchée ;
+  - *les autres mesures* ne se distinguent pas de leur valeur d'avant.
 
 ```sh
 cargo run --release -p rusted-cli -- bench --storage disk --storage-memory 256M --triples 10000000 --location /chemin/vide
