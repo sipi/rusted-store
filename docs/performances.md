@@ -355,7 +355,8 @@ propre taille ; et une suppression massive peut d'abord accroître la mémoire d
 les suppressions en attente dépassent le quart des clés ou que `Store::optimize` soit appelé.
 
 **La gestion de graphes.** `COPY`, `MOVE`, `ADD`, `CLEAR GRAPH` et `DROP GRAPH` ne sont pas soumis au plafond.
-Tas au plus haut pour un graphe d'un million de triplets :
+Tas au plus haut pour un graphe d'un million de triplets, en mode mémoire (en mode disque, ces opérations
+procèdent par tranches : 18 à 19 Mio résidents pour 3 millions de triplets sous un budget de 16 Mio, § 7) :
 
 | Opération | Tas au plus haut | Tas après |
 |---|---:|---:|
@@ -462,7 +463,8 @@ Le mode disque (`--storage disk`) garde les données dans des fichiers lus à la
 stockage par un budget (`--storage-memory`). Ses objectifs, numérotés à part, sont au document
 [`disque/03-contraintes-techniques.md`](disque/03-contraintes-techniques.md), § D3.3 ; ses mesures complètes,
 leurs sources et leurs réserves, au document [`disque/05-planification.md`](disque/05-planification.md), § D5.6.
-Onze objectifs sur douze sont atteints. L'essentiel, sur la machine du § 1 et les données du § 1 :
+Onze objectifs sur douze sont atteints, dont un avec une réserve (la non-régression du mode mémoire,
+ci-dessous). L'essentiel, sur la machine du § 1 et les données du § 1 :
 
 | 10 millions de triplets | Mode mémoire | Mode disque, budget de 2 Gio | Budget de 256 Mio | Budget de 64 Mio |
 |---|---:|---:|---:|---:|
@@ -482,13 +484,19 @@ Onze objectifs sur douze sont atteints. L'essentiel, sur la machine du § 1 et l
   25,7 Mio après le corpus du banc, 31,2 Mio au plus haut sous 16 clients ; la borne annoncée — 1,25 × budget
   + 32 Mio, plus le plafond par requête pour chaque requête simultanée — est tenue dans toutes les phases
   (`bench/disk_memory.py`).
+- **Graphe plus grand que le budget.** Sous 16 Mio, un graphe nommé de 3 millions de triplets — 573 Mio de
+  fichiers, 36 fois le budget — est chargé, copié (`COPY`), déplacé (`MOVE`), vidé (`CLEAR GRAPH`) ou supprimé
+  (`DROP GRAPH`) avec 17 à 19 Mio résidents, en 21 à 57 secondes.
 - **Objectif non atteint.** La requête ponctuelle devait coûter au plus 3 fois celle du mode mémoire : 1,5 fois
   quand les données tiennent dans le cache, 4,9 fois sous 256 Mio et 7,1 fois sous 64 Mio, où le cache contient
   le quart puis le seizième des fichiers.
 - **Aucune de ces durées n'a attendu un disque** : les fichiers tenaient dans la mémoire de la machine. Elles
   mesurent le chemin de lecture, non un support lent.
-- **Le mode mémoire n'a pas ralenti** : quinze exécutions alternées de `rusted bench` avant et après l'ajout du
-  mode disque donnent chaque objectif CP à 3 % près ou meilleur
+- **Le mode mémoire a gardé ses performances, à une mesure près.** Face à l'exécutable d'avant le mode disque,
+  les mesures de `rusted bench` sont à 3 % près ou meilleures, sauf le parcours brut de l'index (CP-04) : de 2 à
+  7 % plus lent sur cent exécutions alternées (4 % en moyenne), et 13 % sur une série de quinze, pour un seuil
+  de 10 %. Cette mesure, relevée une fois par exécution, se disperse de ± 15 % ; les instructions du chemin sont
+  les mêmes dans les deux exécutables, et le comptage par requête (`SELECT (COUNT(*))`) est inchangé
   ([`disque/mesures/non-regression-mode-memoire.md`](disque/mesures/non-regression-mode-memoire.md)).
 
 ```sh

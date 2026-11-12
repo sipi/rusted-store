@@ -95,6 +95,6 @@ Restent à faire, par ordre d'intérêt : réouverture plus rapide du mode mémo
 hachage sur les parcours non sélectifs — elles pèsent plus encore en mode disque ; évolutions du mode disque
 (compression des blocs, filtres de Bloom, chargement par tri externe, fusions en arrière-plan, termes-triplets
 sur disque : [`disque/05-planification.md`](disque/05-planification.md), lots LD9 à LD13) ; lecture en flux de
-Turtle, TriG et RDF/XML, et chargements du Graph Store Protocol soumis au plafond de mémoire ; `COPY`, `MOVE` et
-`ADD` par tranches, à mémoire bornée ; ramasse-miettes du dictionnaire ; écriture RDF/XML ; `EXPLAIN` ; graphe
+Turtle, TriG et RDF/XML, et chargements du Graph Store Protocol soumis au plafond de mémoire ;
+ramasse-miettes du dictionnaire ; écriture RDF/XML ; `EXPLAIN` ; graphe
 par défaut « union » ; passage de `rustfmt` et `clippy` sur un poste équipé ; choix d'une licence.

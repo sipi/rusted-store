@@ -545,6 +545,67 @@ fn benchmark_runs_in_disk_mode() {
     assert!(stats.contains("25200"), "{stats}");
 }
 
+/// Le mode disque dans un processus confiné à 32 Mio d'espace d'adressage, sous un
+/// budget de 16 Mio : 600 000 triplets — une cinquantaine de mébioctets de fichiers —
+/// sont chargés, comptés, copiés dans un graphe nommé, puis ce graphe est supprimé.
+/// Le mode mémoire ne peut pas même les charger dans cet espace ; et `COPY` n'y
+/// tiendrait pas davantage s'il gardait en mémoire le graphe qu'il copie (un million
+/// d'emplacements de 24 octets, une fois le vecteur agrandi).
+///
+/// `MALLOC_ARENA_MAX=1` : voir [`confined_query`].
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_mode_fits_a_confined_process() {
+    const SUBJECTS: usize = 60_000;
+    let work = Workspace::new();
+    let mut data = String::with_capacity(64 << 20);
+    for i in 0..SUBJECTS {
+        let subject = format!("<http://example.org/s/{i}>");
+        data.push_str(&format!("{subject} <http://example.org/nom> \"sujet numéro {i}\" .\n"));
+        data.push_str(&format!("{subject} <http://example.org/rang> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i % 1000));
+        for k in 0..8 {
+            let other = (i * 7919 + k * 104_729) % SUBJECTS;
+            data.push_str(&format!("{subject} <http://example.org/p{k}> <http://example.org/s/{other}> .\n"));
+        }
+    }
+    std::fs::write(work.path("grand.nt"), data).unwrap();
+    let confined = |arguments: &[&str]| -> Output {
+        Command::new("sh")
+            .args(["-c", "ulimit -c 0; ulimit -v 32768 && exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_rusted")])
+            .args(arguments)
+            .env("MALLOC_ARENA_MAX", "1")
+            .current_dir(&work.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |arguments: &[&str]| -> String {
+        let output = confined(arguments);
+        assert!(output.status.success(), "{arguments:?} : {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // Témoin : dans cet espace, le mode mémoire ne peut pas charger ces données.
+    let output = confined(&["load", "--location", "memoire", "grand.nt"]);
+    assert!(!output.status.success(), "le confinement est sans effet");
+
+    ok(&["load", "--location", "disque", "--storage", "disk", "--storage-memory", "16M", "grand.nt"]);
+    let count = |pattern: &str| -> String {
+        let query = format!("SELECT (COUNT(*) AS ?n) WHERE {{ {pattern} }}");
+        ok(&["query", "--location", "disque", "--storage-memory", "16M", &query])
+    };
+    let update = |update: &str| ok(&["update", "--location", "disque", "--storage-memory", "16M", update]);
+    assert!(count("?s ?p ?o").contains("\"600000\""));
+    update("COPY DEFAULT TO <http://example.org/copie>");
+    assert!(count("GRAPH <http://example.org/copie> { ?s ?p ?o }").contains("\"600000\""));
+    assert!(count("GRAPH ?g { <http://example.org/s/59999> ?p ?o }").contains("\"10\""));
+    assert!(count("?s ?p ?o").contains("\"600000\""));
+    update("DROP GRAPH <http://example.org/copie>");
+    let stats = ok(&["stats", "--location", "disque", "--storage-memory", "16M"]);
+    assert!(stats.contains("triplets du graphe par défaut : 600000"), "{stats}");
+    assert!(stats.contains("quads des graphes nommés      : 0"), "{stats}");
+    assert!(stats.contains("graphes nommés                : 0"), "{stats}");
+}
+
 /// Requête de quelques lignes dont le résultat double de taille à chaque `BIND`.
 #[cfg(target_os = "linux")]
 fn doubling(steps: usize, tail: &str) -> String {

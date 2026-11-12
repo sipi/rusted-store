@@ -431,6 +431,121 @@ fn updates_are_atomic() {
     ]]);
 }
 
+/// `COPY`, `MOVE` et `ADD` sur des graphes de plusieurs centaines de triplets, suivis
+/// sur un modèle. En mode disque, sous les réglages d'essai, chaque transfert traverse
+/// des centaines de lots et de fusions pendant que le graphe source est lu : la source
+/// n'est pas tenue en mémoire, elle est parcourue pendant que la destination s'écrit.
+#[test]
+fn graph_transfers_of_any_size() {
+    use std::collections::{BTreeMap, BTreeSet};
+    /// Contenu attendu : triplets (en N-Triples, sans le point) de chaque graphe ; la clé
+    /// vide est le graphe par défaut. Un graphe nommé vide existe tant qu'il a une clé.
+    type Model = BTreeMap<&'static str, BTreeSet<String>>;
+    fn triples(range: std::ops::Range<usize>, step: usize) -> BTreeSet<String> {
+        range
+            .step_by(step)
+            .map(|i| format!("<http://example.org/s{}> <http://example.org/p{}> \"v{i}\"", i % 61, i % 7))
+            .collect()
+    }
+    fn lines(model: &Model) -> Vec<String> {
+        let mut lines: Vec<String> = model
+            .iter()
+            .flat_map(|(graph, triples)| {
+                triples.iter().map(move |triple| match *graph {
+                    "" => format!("{triple} ."),
+                    name => format!("{triple} <http://example.org/{name}> ."),
+                })
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+    fn check(store: &Store, model: &Model, step: &str) {
+        let (found, expected) = (content(store), lines(model));
+        assert_eq!(found.len(), expected.len(), "{step}");
+        assert!(found == expected, "{step} : contenus différents");
+        assert_eq!(store.len(), expected.len(), "{step}");
+        let mut graphs: Vec<String> = store.named_graphs().iter().map(ToString::to_string).collect();
+        graphs.sort();
+        let named: Vec<String> =
+            model.keys().filter(|name| !name.is_empty()).map(|name| format!("<http://example.org/{name}>")).collect();
+        assert_eq!(graphs, named, "{step}");
+    }
+
+    let mut model = Model::new();
+    model.insert("", triples(0..700, 1));
+    model.insert("a", triples(300..1100, 1));
+    model.insert("b", triples(0..1500, 5));
+    let store = fresh();
+    store.load_str(&lines(&model).join("\n"), RdfFormat::NQuads, &LoadOptions::default()).unwrap();
+    store.update(&format!("{PREFIX} CREATE GRAPH :vide")).unwrap();
+    model.insert("vide", BTreeSet::new());
+    check(&store, &model, "chargement");
+    assert_eq!(store.len(), 700 + 800 + 300);
+    let run = |update: &str| store.update(&format!("{PREFIX} {update}"));
+
+    // ADD : la destination garde son contenu ; 400 triplets y sont déjà.
+    run("ADD DEFAULT TO :a").unwrap();
+    let default = model[""].clone();
+    model.get_mut("a").unwrap().extend(default);
+    check(&store, &model, "ADD DEFAULT TO :a");
+    assert_eq!(model["a"].len(), 1100);
+
+    // COPY vers un graphe neuf, puis vers un graphe déjà rempli, dont rien ne reste.
+    run("COPY :b TO :c").unwrap();
+    model.insert("c", model["b"].clone());
+    check(&store, &model, "COPY :b TO :c");
+    run("COPY :a TO :b").unwrap();
+    model.insert("b", model["a"].clone());
+    check(&store, &model, "COPY :a TO :b");
+
+    // MOVE : la source disparaît (un graphe nommé), ou se vide (le graphe par défaut).
+    run("MOVE :c TO DEFAULT").unwrap();
+    let moved = model.remove("c").unwrap();
+    model.insert("", moved);
+    check(&store, &model, "MOVE :c TO DEFAULT");
+    run("MOVE DEFAULT TO :e").unwrap();
+    let moved = std::mem::take(model.get_mut("").unwrap());
+    model.insert("e", moved);
+    check(&store, &model, "MOVE DEFAULT TO :e");
+    assert_eq!(model["e"].len(), 300);
+
+    // Source vide : ADD ne change rien ; COPY crée ou vide la destination.
+    run("ADD :vide TO :e ; COPY :vide TO :f ; COPY :vide TO :b").unwrap();
+    model.insert("f", BTreeSet::new());
+    model.insert("b", BTreeSet::new());
+    check(&store, &model, "source vide");
+
+    // Un graphe transféré sur lui-même est inchangé.
+    run("COPY :a TO :a ; MOVE :a TO :a ; ADD :a TO :a ; MOVE DEFAULT TO DEFAULT").unwrap();
+    check(&store, &model, "source et destination identiques");
+
+    // Une source absente est une erreur, qui ne change rien.
+    for update in ["COPY :absent TO :a", "MOVE :absent TO :a", "ADD :absent TO :a"] {
+        let result = run(update);
+        assert!(matches!(result, Err(Error::Evaluation(EvalError::Update(_)))), "{update} : {result:?}");
+        check(&store, &model, update);
+    }
+
+    // Plusieurs transferts dans une transaction : chacun voit l'effet des précédents.
+    run("COPY :a TO :g1 ; ADD :e TO :g1 ; MOVE :g1 TO :g2 ; ADD :g2 TO DEFAULT").unwrap();
+    let union: BTreeSet<String> = model["a"].union(&model["e"]).cloned().collect();
+    // Les 220 multiples de 5 inférieurs à 1100 sont dans les deux graphes.
+    assert_eq!(union.len(), 1100 + 300 - 220);
+    model.insert("g2", union.clone());
+    model.insert("", union);
+    check(&store, &model, "transferts enchaînés");
+
+    // Une transaction qui échoue après un transfert n'en laisse rien.
+    let result = run("MOVE :a TO :h ; COPY :g2 TO :e ; DROP GRAPH :absent");
+    assert!(matches!(result, Err(Error::Evaluation(EvalError::Update(_)))), "{result:?}");
+    check(&store, &model, "transaction abandonnée");
+    if on_disk() {
+        let disk = store.stats().disk.expect("mesures du mode disque");
+        assert!(disk.max_levels >= 3, "{disk:?}");
+    }
+}
+
 #[test]
 fn load_operation_needs_permission() {
     let dir = TempDir::new("load");

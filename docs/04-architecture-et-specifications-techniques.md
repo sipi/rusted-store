@@ -366,8 +366,10 @@ les quads en attente comptent dans la mémoire de travail, avec ce que demandera
 (§ 4.5.9). Nœuds anonymes des gabarits `INSERT` : neufs par solution. `LOAD` : `file://` et `http://` ; le
 document est lu, analysé et encodé sous le plafond de mémoire de la mise à jour, et rien n'est inséré si le
 document est invalide ou trop volumineux. Les opérations de gestion de graphes (`COPY`, `MOVE`, `ADD`,
-`CLEAR GRAPH`, `DROP GRAPH`) recopient ou retirent un graphe entier : leur mémoire de travail est
-proportionnelle au graphe traité, et le plafond ne s'y applique pas. Une requête de mise à jour est une
+`CLEAR GRAPH`, `DROP GRAPH`) recopient ou retirent un graphe entier : en mode mémoire, leur mémoire de travail
+est proportionnelle au graphe traité, et le plafond ne s'y applique pas (en mode disque, elles procèdent par
+tranches, sans mémoire proportionnelle au graphe : document
+[`disque/04-…`](disque/04-architecture-et-specifications-techniques.md), § D4.9). Une requête de mise à jour est une
 transaction : un échec, quel qu'il soit, n'en laisse rien dans les données.
 
 ### 4.5.7 Formats de résultats
@@ -451,8 +453,10 @@ la validation (§ 4.4.3) : jusqu'à une fois la taille des index, quelle que soi
   Turtle, TriG et RDF/XML, dont l'analyse a occupé de 14 à 41 fois le texte sur les documents mesurés). Le
   serveur ne les borne que par la taille du corps (`--max-body-size`, 1 Gio par défaut) ;
 - les opérations de gestion de graphes — `COPY`, `MOVE`, `ADD`, `CLEAR GRAPH`, `DROP GRAPH` —, dont la mémoire de
-  travail est proportionnelle au graphe traité : pour un graphe d'un million de triplets, de 150 à 580 Mio
-  selon l'opération et l'état de l'index. `CLEAR DEFAULT`, `CLEAR ALL` et `DROP ALL` ne coûtent rien.
+  travail est, en mode mémoire, proportionnelle au graphe traité : pour un graphe d'un million de triplets, de
+  150 à 580 Mio selon l'opération et l'état de l'index. `CLEAR DEFAULT`, `CLEAR ALL` et `DROP ALL` ne coûtent
+  rien. En mode disque, ces opérations procèdent par tranches : 18 à 19 Mio résidents pour un graphe de
+  3 millions de triplets sous un budget de 16 Mio.
 
 **Effets de bord d'un refus.** Les données ne sont jamais modifiées par une opération refusée. En revanche les
 termes qu'un `LOAD` ou un `INSERT` refusé a déjà inscrits au dictionnaire y restent, sans être référencés, jusqu'à
@@ -590,7 +594,7 @@ Résultats de conformité : [`conformite.md`](conformite.md).
 | *Characteristic sets* | Estimation des étoiles | Cache de statistiques |
 | Index des composantes de termes-triplets | Motifs imbriqués sélectifs | Table des termes-triplets |
 | Ramasse-miettes du dictionnaire | Mémoire après suppressions massives | Point de contrôle (réécriture) |
-| Gestion de graphes par tranches (`COPY`, `MOVE`, `ADD`, `CLEAR GRAPH`, `DROP GRAPH`) | Mémoire de travail bornée, quelle que soit la taille du graphe | `insert_batch`, `remove_batch` |
+| Gestion de graphes par tranches (`COPY`, `MOVE`, `ADD`, `CLEAR GRAPH`, `DROP GRAPH`) — **réalisé en mode disque** ; en mode mémoire, le lot en attente d'une transaction n'a pas de seuil | Mémoire de travail bornée, quelle que soit la taille du graphe | `insert_batch`, `remove_batch` |
 | Point de contrôle portant les trois permutations, ou à sections indexées | Réouverture sans tri, dictionnaire reconstruit en parallèle (objectif CP-08) | Format versionné |
 | Lecture en flux de Turtle, TriG et RDF/XML ; chargements du Graph Store Protocol sous plafond de mémoire | Mémoire d'un chargement indépendante de la taille du document | Récepteur de quads au fil de l'analyse ; lecteur XML à filtre d'éléments |
 | Index de jointure à lignes chaînées (une table, un vecteur) | Mémoire d'une table de jointure ÷ 2, sans allocation par clé | `Table` |

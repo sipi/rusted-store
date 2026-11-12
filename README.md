@@ -19,8 +19,8 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 |---|---|
 | Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP), dans chacun des deux modes de stockage ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
-| Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
-| Tests | 331 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage. |
+| Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Le mode mémoire a gardé ses performances à une mesure près : le parcours brut de l'index y est mesuré de 2 à 7 % plus lent. Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
+| Tests | 334 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. |
 | Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
@@ -221,7 +221,7 @@ Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
 ## Tests et conformité
 
 ```sh
-cargo test --workspace                                     # 331 tests
+cargo test --workspace                                     # 334 tests
 scripts/fetch-w3c-tests.sh                                 # télécharge w3c/rdf-tests à la révision épinglée
 cargo run -p rusted-testsuite -- all                       # 2683 réussis, 0 échec, 147 ignorés
 cargo run -p rusted-testsuite -- --storage disk all        # les mêmes suites, magasins en mode disque : même décompte
@@ -269,11 +269,13 @@ d'écriture. Il demande `python3` et, à la première exécution, un accès à `
     transaction, sans fil d'arrière-plan. Les lectures ne sont pas bloquées. Tant qu'une lecture en cours
     retient un instantané, les fichiers que les fusions ont remplacés restent sur le disque.
   - *Espace disque* : 84 octets par triplet, sans compression ; jusqu'à 1,5 fois ce volume pendant un
-    chargement. Les textes des termes supprimés ne sont jamais repris.
+    chargement, et davantage pendant une requête de mise à jour qui enchaîne de gros `COPY`, `MOVE` ou `ADD`
+    (647 Mio au plus haut pour deux copies successives d'un million de triplets, 447 Mio à la fin). Les textes
+    des termes supprimés ne sont jamais repris.
   - *Hors budget, sans borne* : les termes-triplets de RDF 1.2 restent en mémoire (144 octets par
     terme-triplet distinct) ; un chargement garde en mémoire une entrée par étiquette de nœud anonyme du
-    document ; `COPY`, `MOVE` et `ADD` lisent le graphe source en mémoire ; Turtle, TriG et RDF/XML sont lus
-    en entier avant analyse.
+    document ; Turtle, TriG et RDF/XML sont lus en entier avant analyse (N-Triples et N-Quads le sont ligne à
+    ligne).
   - *Un bloc altéré arrête le magasin* : la lecture qui le rencontre échoue avec une erreur qui nomme le
     fichier et le bloc, puis requêtes et écritures sont refusées jusqu'à la réouverture. Il n'y a pas d'outil
     de réparation : on restaure une sauvegarde ou on recharge les données.
@@ -297,8 +299,10 @@ d'écriture. Il demande `python3` et, à la première exécution, un accès à `
     l'allocateur, et les fusions de niveaux de l'index décrites ci-dessus.
   - *Ce qui n'y est pas soumis* : `rusted load`, `Store::load_*` et les corps du Graph Store Protocol
     (bornés par `--max-body-size`, 1 Gio par défaut), ainsi que `COPY`, `MOVE`, `ADD`, `CLEAR GRAPH` et
-    `DROP GRAPH`. Leur mémoire de travail est proportionnelle au document ou au graphe traité : 150 à
-    580 Mio pour un graphe d'un million de triplets, 14 à 41 fois le texte d'un document RDF/XML.
+    `DROP GRAPH`. En mode mémoire, leur mémoire de travail est proportionnelle au document ou au graphe
+    traité : 150 à 580 Mio pour un graphe d'un million de triplets, 14 à 41 fois le texte d'un document
+    RDF/XML. En mode disque, ces cinq opérations sur les graphes procèdent par tranches, sans mémoire
+    proportionnelle au graphe (18 Mio résidents pour copier 3 millions de triplets sous un budget de 16 Mio).
   - *Ce qu'il interdit en pratique*, sous les 512 Mio par défaut du serveur : un `INSERT DATA` de plus de
     370 000 à 440 000 triplets ; un `LOAD` de plus de 1,4 million de triplets environ en N-Triples ou en
     Turtle, 250 000 en RDF/XML ; un `INSERT … WHERE` qui écrit plus de 3 millions de triplets environ

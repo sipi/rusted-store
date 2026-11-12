@@ -247,4 +247,4 @@ couvertes par des tests ; les résultats de conformité et de performance sont p
 | EF-CLI | Réalisé | Commandes du § 1.3.8. |
 | EF-API Instantané explicite | Partiel | Chaque appel de l'API publique travaille sur son propre instantané ; l'instantané explicite n'est exposé que par l'API de bas niveau (`Store::storage`). |
 | § 1.5 TLS | Hors périmètre, confirmé | Ni HTTPS serveur, ni `SERVICE`/`LOAD` vers `https://`. |
-| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence). Non-régression : 240 tests au terme de ces lots, 331 depuis l'ajout du mode disque. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |
+| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence). Non-régression : 240 tests au terme de ces lots, 334 depuis l'ajout du mode disque. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |

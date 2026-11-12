@@ -372,6 +372,15 @@ données (EF-DSK-DUR-03).
   travail. Un chargement de taille arbitraire n'accumule donc rien ; son atomicité tient au fait que l'état de
   travail n'est publié qu'à la validation, et les fichiers qu'il a créés supprimés s'il est abandonné.
 - **Vidage d'un graphe nommé** par tranches de `P` clés.
+- **`COPY`, `MOVE`, `ADD`** : le graphe source est parcouru sur un instantané de l'état de travail pendant que
+  la transaction écrit la destination, dont les ajouts sont appliqués par lots de `P`. Source et destination
+  diffèrent toujours — transférer un graphe sur lui-même est sans effet —, si bien que ce qui reste à lire ne
+  change pas. La destination de `COPY` et de `MOVE` est d'abord vidée, la source de `MOVE` ensuite, toutes
+  deux par tranches. Rien n'est tenu en mémoire au-delà d'un lot : 18 Mio résidents pour 3 millions de triplets
+  sous un budget de 16 Mio, contre 85 Mio quand le graphe source était lu d'abord en entier. En contrepartie,
+  l'instantané retient jusqu'à la fin du transfert les fichiers que la transaction avait écrits avant lui, même
+  remplacés par une fusion : l'espace disque transitoire d'une requête qui enchaîne de gros transferts en est
+  accru (D5, § D5.6).
 - **Échec** : après une erreur d'écriture, la transaction ignore les opérations suivantes et sa validation
   rend l'erreur. L'échec ne touche que cette transaction : la suivante repart de l'état publié, et l'écrivain du
   dictionnaire oublie l'erreur en gardant ce qu'il avait à écrire.
@@ -430,7 +439,6 @@ propriété réduisent `m`, `K` et les capacités de niveau pour multiplier fusi
 | Niveaux partitionnés en fichiers d'intervalles disjoints, fusions partielles | Pauses d'écriture bornées, espace transitoire réduit |
 | Fusions en arrière-plan | Écritures non bloquées par les fusions |
 | Termes-triplets sur disque (fichier + index LSM) | EF-DSK-MEM-07 |
-| `COPY`, `MOVE`, `ADD` par tranches | EF-DSK-OPS-07 |
 | Lecture anticipée des parcours séquentiels | Débit des parcours complets |
 
 ## D4.13 Écarts entre la conception initiale et la réalisation

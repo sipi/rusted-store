@@ -147,12 +147,14 @@ Tenu à jour dans [`05-planification.md`](05-planification.md) : lots (§ D5.5),
 exigences une à une (§ D5.7), critères d'acceptation (§ D5.8).
 
 En bref, à la première livraison : toutes les exigences **P1** sont réalisées, avec une réserve sur
-EF-DSK-DUR-01 (sens de `--no-sync`, ci-dessus). Les exigences **P2** et **P3** ne le sont pas — termes-triplets
-sous le budget (EF-DSK-MEM-07), `COPY`, `MOVE` et `ADD` par tranches (EF-DSK-OPS-07), tri externe
-(EF-DSK-OPS-09), documents Turtle, TriG et RDF/XML en flux (EF-DSK-OPS-08), conversion en place
-(EF-DSK-MODE-07) — à l'exception des compteurs d'activité (EF-DSK-OBS-02), réalisés dans l'API et non exposés
-par le serveur. Les six critères d'acceptation sont satisfaits ; un objectif chiffré sur douze ne l'est pas
-(CD-05, quand le cache est plus petit que les données).
+EF-DSK-DUR-01 (sens de `--no-sync`, ci-dessus). Parmi les exigences **P2** et **P3**, une est réalisée —
+`COPY`, `MOVE` et `ADD` sous le budget (EF-DSK-OPS-07) —, une l'est en partie — les compteurs d'activité
+(EF-DSK-OBS-02), présents dans l'API et non exposés par le serveur — et quatre ne le sont pas : termes-triplets
+sous le budget (EF-DSK-MEM-07), tri externe (EF-DSK-OPS-09), documents Turtle, TriG et RDF/XML en flux
+(EF-DSK-OPS-08), conversion en place (EF-DSK-MODE-07). Les six critères d'acceptation sont satisfaits, deux
+avec une réserve : un objectif chiffré sur douze n'est pas atteint (CD-05, quand le cache est plus petit que
+les données), et un autre ne l'est que de peu (CD-11 : le parcours brut de l'index en mode mémoire est mesuré
+de 2 à 7 % plus lent qu'avant le chantier, pour un seuil de 10 %).
 
 ### Ce que le budget couvre (EF-DSK-MEM-04, EF-DSK-MEM-05)
 
@@ -168,10 +170,11 @@ Le détail et les règles de répartition sont au document D4, § D4.2. En résu
 | | types de données, langues | 2¹⁹ entrées chacun |
 | | termes-triplets (RDF 1.2) | **non bornés** : 144 octets par terme-triplet distinct |
 | | étiquettes de nœuds anonymes d'un document en cours de chargement | **non bornées** : une entrée par étiquette distincte du document |
+| | document Turtle, TriG ou RDF/XML en cours de chargement | **non borné** : lu en entier avant analyse (N-Triples et N-Quads sont lus ligne à ligne) ; le serveur le borne par `--max-body-size`, ou par le plafond de la mise à jour pour `LOAD` |
 | | part fixe du processus | mesurée : 3,5 à 3,9 Mio |
 | | marge de l'allocateur du système | couverte par la borne annoncée |
 
-Borne annoncée de la mémoire résidente d'un serveur, hors les deux postes non bornés :
+Borne annoncée de la mémoire résidente d'un serveur, hors les trois postes non bornés :
 
 > 1,25 × budget + 32 Mio + plafond par requête × requêtes simultanées
 

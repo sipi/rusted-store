@@ -264,16 +264,13 @@ fn evaluate_operation(
             }
             let from = graph_id(tx, source.as_ref());
             let to = graph_id(tx, destination.as_ref());
-            let state = tx.state();
-            if from != id::NONE && !state.contains_graph(from) {
+            if from != id::NONE && !tx.state().contains_graph(from) {
                 return if *silent {
                     Ok(())
                 } else {
                     failure(format!("le graphe source {} n'existe pas", describe_graph(source.as_ref())))
                 };
             }
-            let triples: Vec<[Id; 3]> =
-                state.scan(selector(from), id::NONE, id::NONE, id::NONE).map(|[s, p, o, _]| [s, p, o]).collect();
             if matches!(kind, TransferKind::Copy | TransferKind::Move) {
                 tx.clear(selector(to));
             }
@@ -281,9 +278,16 @@ fn evaluate_operation(
                 // Le graphe de destination existe, même si la source est vide.
                 tx.create_graph(to);
             }
-            for [s, p, o] in triples {
+            // La source est lue au fil de l'eau sur un instantané de l'état de travail,
+            // pendant que la transaction écrit la destination : son contenu n'est jamais
+            // tenu en entier en mémoire, et les ajouts sont appliqués par lots (mode
+            // disque). Source et destination diffèrent : les ajouts ne changent pas ce
+            // qui reste à lire.
+            let before = tx.state().clone();
+            for [s, p, o, _] in before.scan(selector(from), id::NONE, id::NONE, id::NONE) {
                 tx.insert([s, p, o, to]);
             }
+            drop(before);
             if *kind == TransferKind::Move {
                 if from == id::NONE {
                     tx.clear(GraphSelector::Default);
