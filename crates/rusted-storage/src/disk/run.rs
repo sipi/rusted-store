@@ -15,7 +15,7 @@
 //! en deux accès au cache ; il donne la présence d'une clé, le décompte exact d'un
 //! intervalle et le point de départ d'un parcours.
 
-use super::cache::Block;
+use super::cache::{Block, KeyBlock};
 use super::context::DiskContext;
 use super::io::{read_exact_at, write_all_at};
 use crate::lsm::Key;
@@ -98,11 +98,9 @@ impl Layout {
     }
 }
 
-fn decode_keys(bytes: &[u8]) -> Arc<[u64]> {
-    bytes
-        .chunks_exact(8)
-        .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("mot de 8 octets")))
-        .collect()
+/// Mots de 64 bits écrits dans `bytes`, petit-boutistes.
+fn decode_keys(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().expect("mot de 8 octets")))
 }
 
 /// Nombre d'entrées de `block` (clés de `width` composants) qui vérifient `before`,
@@ -189,7 +187,7 @@ impl RunFile {
             path,
             file,
             layout,
-            root: decode_keys(keys).to_vec().into(),
+            root: decode_keys(keys).collect(),
             state: AtomicU8::new(LIVE),
         }))
     }
@@ -258,25 +256,31 @@ impl RunFile {
     }
 
     /// Lit le bloc `number` dans le fichier et le vérifie.
-    fn read_block(&self, number: u64) -> Result<Arc<[u64]>, StorageError> {
+    fn read_block(&self, number: u64) -> Result<KeyBlock, StorageError> {
         let (offset, count) = self.layout.block(number);
-        let mut buffer = vec![0u8; count * self.layout.key_bytes() + 4];
+        let length = count * self.layout.key_bytes();
+        // Le tampon vient de la réserve du cache et y retournera (voir `cache`) ; le bloc
+        // garde les octets du fichier tels quels.
+        let buffers = self.context.cache().buffers();
+        let mut buffer = buffers.take_keys();
+        buffer.resize(length + 4, 0);
         read_exact_at(&self.file, &mut buffer, offset)?;
         self.context.count_read(1, buffer.len() as u64);
-        let (keys, crc) = buffer.split_at(buffer.len() - 4);
+        let (keys, crc) = buffer.split_at(length);
         if crc32(keys).to_le_bytes() != crc {
             return Err(self.corrupted(&format!("bloc {number} altéré (somme de contrôle)")));
         }
-        Ok(decode_keys(keys))
+        buffer.truncate(length);
+        Ok(KeyBlock::pooled(buffer, buffers))
     }
 
     /// Bloc `number`, pris dans le cache ou lu puis déposé dans le cache.
-    fn block(&self, number: u64) -> Result<Arc<[u64]>, StorageError> {
+    fn block(&self, number: u64) -> Result<KeyBlock, StorageError> {
         if let Some(Block::Keys(keys)) = self.context.cache().get(self.id, number) {
             return Ok(keys);
         }
         let keys = self.read_block(number)?;
-        self.context.cache().insert(self.id, number, Block::Keys(Arc::clone(&keys)));
+        self.context.cache().insert(self.id, number, Block::Keys(keys.clone()));
         Ok(keys)
     }
 
@@ -287,8 +291,8 @@ impl RunFile {
     fn locate<const N: usize>(
         &self,
         key: &Key<N>,
-        memo: &mut Option<(u64, Arc<[u64]>)>,
-    ) -> Result<Option<(u64, Arc<[u64]>)>, StorageError> {
+        memo: &mut Option<(u64, KeyBlock)>,
+    ) -> Result<Option<(u64, KeyBlock)>, StorageError> {
         debug_assert_eq!(N, self.layout.width);
         let above = partition(&self.root, N, |k| k <= &key[..]);
         if above == 0 {
@@ -296,16 +300,16 @@ impl RunFile {
         }
         let index_block = (above - 1) as u64;
         let index = match memo {
-            Some((number, index)) if *number == index_block => Arc::clone(index),
+            Some((number, index)) if *number == index_block => index.clone(),
             _ => {
                 let index = self.block(self.layout.data_blocks + index_block)?;
-                *memo = Some((index_block, Arc::clone(&index)));
+                *memo = Some((index_block, index.clone()));
                 index
             }
         };
         // La première entrée du bloc d'index est sa clé du sommet : au moins une
         // entrée est inférieure ou égale à `key`.
-        let within = partition(&index, N, |k| k <= &key[..]).max(1);
+        let within = index.partition::<N>(0, |k| k <= key).max(1);
         let block = index_block * self.layout.per_block as u64 + (within - 1) as u64;
         Ok(Some((block, self.block(block)?)))
     }
@@ -314,16 +318,15 @@ impl RunFile {
     /// égales si `inclusive`.
     pub fn rank<const N: usize>(&self, key: &Key<N>, inclusive: bool) -> Result<u64, StorageError> {
         let Some((block, keys)) = self.locate(key, &mut None)? else { return Ok(0) };
-        let position =
-            if inclusive { partition(&keys, N, |k| k <= &key[..]) } else { partition(&keys, N, |k| k < &key[..]) };
+        let position = if inclusive { keys.partition::<N>(0, |k| k <= key) } else { keys.partition::<N>(0, |k| k < key) };
         Ok(block * self.layout.per_block as u64 + position as u64)
     }
 
     /// Vrai si la tranche contient `key`.
     pub fn contains<const N: usize>(&self, key: &Key<N>) -> Result<bool, StorageError> {
         let Some((_, keys)) = self.locate(key, &mut None)? else { return Ok(false) };
-        let position = partition(&keys, N, |k| k < &key[..]);
-        Ok(position < keys.len() / N && keys[position * N..(position + 1) * N] == key[..])
+        let position = keys.partition::<N>(0, |k| k < key);
+        Ok(position < keys.count::<N>() && keys.key::<N>(position) == *key)
     }
 
     /// Rangs de début et de fin (exclue) des clés de l'intervalle fermé `[low, high]`,
@@ -334,24 +337,24 @@ impl RunFile {
         &self,
         low: &Key<N>,
         high: &Key<N>,
-    ) -> Result<(u64, u64, Option<(u64, Arc<[u64]>)>), StorageError> {
+    ) -> Result<(u64, u64, Option<(u64, KeyBlock)>), StorageError> {
         let per_block = self.layout.per_block as u64;
         let mut memo = None;
         let Some((block, keys)) = self.locate(low, &mut memo)? else {
             // Toutes les clés sont au-delà de `low`.
             let end = match self.locate(high, &mut memo)? {
-                Some((block, keys)) => block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64,
+                Some((block, keys)) => block * per_block + keys.partition::<N>(0, |k| k <= high) as u64,
                 None => 0,
             };
             return Ok((0, end, None));
         };
-        let start = block * per_block + partition(&keys, N, |k| k < &low[..]) as u64;
-        let count = keys.len() / N;
-        let end = if keys[(count - 1) * N..] >= high[..] {
-            block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64
+        let start = block * per_block + keys.partition::<N>(0, |k| k < low) as u64;
+        let count = keys.count::<N>();
+        let end = if keys.key::<N>(count - 1) >= *high {
+            block * per_block + keys.partition::<N>(0, |k| k <= high) as u64
         } else {
             match self.locate(high, &mut memo)? {
-                Some((block, keys)) => block * per_block + partition(&keys, N, |k| k <= &high[..]) as u64,
+                Some((block, keys)) => block * per_block + keys.partition::<N>(0, |k| k <= high) as u64,
                 None => 0,
             }
         };
@@ -424,11 +427,11 @@ pub struct RunCursor<'a, const N: usize> {
     run: &'a RunFile,
     position: u64,
     end: u64,
-    block: Option<Arc<[u64]>>,
+    block: Option<KeyBlock>,
     /// Rang de la première clé de `block`.
     block_start: u64,
     /// Dernier bloc d'index consulté par [`RunCursor::seek`].
-    index: Option<(u64, Arc<[u64]>)>,
+    index: Option<(u64, KeyBlock)>,
 }
 
 impl<const N: usize> Clone for RunCursor<'_, N> {
@@ -461,7 +464,7 @@ impl<const N: usize> RunCursor<'_, N> {
     fn holds_position(&self) -> bool {
         match &self.block {
             Some(block) => {
-                self.position >= self.block_start && self.position < self.block_start + (block.len() / N) as u64
+                self.position >= self.block_start && self.position < self.block_start + block.count::<N>() as u64
             }
             None => false,
         }
@@ -503,7 +506,7 @@ impl<const N: usize> RunCursor<'_, N> {
             return None;
         }
         let block = self.block.as_ref().expect("bloc chargé");
-        Some(key_at(block, (self.position - self.block_start) as usize))
+        Some(block.key((self.position - self.block_start) as usize))
     }
 
     /// Passe à la clé suivante.
@@ -520,11 +523,11 @@ impl<const N: usize> RunCursor<'_, N> {
         }
         if self.holds_position() {
             let block = self.block.as_ref().expect("bloc retenu");
-            let count = block.len() / N;
+            let count = block.count::<N>();
             // La clé cherchée est-elle dans le bloc retenu ?
-            if block[(count - 1) * N..] >= key[..] {
+            if block.key::<N>(count - 1) >= *key {
                 let from = (self.position - self.block_start) as usize;
-                let within = partition(&block[from * N..], N, |k| k < &key[..]);
+                let within = block.partition::<N>(from, |k| k < key);
                 self.position = (self.position + within as u64).min(self.end);
                 return;
             }
@@ -534,7 +537,7 @@ impl<const N: usize> RunCursor<'_, N> {
             Ok(None) => {}
             Ok(Some((number, block))) => {
                 let start = number * self.run.layout.per_block as u64;
-                let rank = start + partition(&block, N, |k| k < &key[..]) as u64;
+                let rank = start + block.partition::<N>(0, |k| k < key) as u64;
                 if rank > self.position {
                     self.position = rank.min(self.end);
                     self.block_start = start;
@@ -1004,6 +1007,45 @@ pub(crate) mod tests {
         run.contains(&keys[7]).unwrap();
         run.contains(&keys[7]).unwrap();
         assert_eq!(uncached.io_stats().blocks_read, 4);
+    }
+
+    /// Des fils qui lisent à travers un cache bien plus petit que le fichier se passent
+    /// les mêmes tampons : le nombre de tampons alloués est celui des places du cache,
+    /// non celui des blocs lus. (Sans cela, la mémoire d'un bloc lu par un fil et chassé
+    /// par un autre s'accumule dans l'allocateur, fil par fil.)
+    #[test]
+    fn readers_share_a_fixed_set_of_buffers() {
+        let directory = TempDir::new("tampons");
+        // Blocs de 10 clés (240 octets) ; le cache en tient moins de 200.
+        let context = test_context(&directory, 256, 64 * 1024);
+        let keys = sample(40_000);
+        let run = write(&context, &keys).unwrap();
+        let threads = 8;
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let (run, keys) = (&run, &keys);
+                scope.spawn(move || {
+                    let mut rng = crate::lsm::tests::Rng(0x9E37_79B9 + thread as u64);
+                    for _ in 0..5_000 {
+                        let index = rng.below(keys.len() as u64) as usize;
+                        assert!(run.contains(&keys[index]).unwrap());
+                        // De temps à autre, un parcours qui retient ses blocs un moment.
+                        if rng.below(50) == 0 {
+                            let found: Vec<Key<3>> = run.range(&keys[index], &keys[(index + 30).min(keys.len() - 1)]).collect();
+                            assert_eq!(found[0], keys[index]);
+                        }
+                    }
+                });
+            }
+        });
+        let stats = context.cache().stats();
+        assert!(stats.misses > 20_000 && stats.evictions > 20_000, "{stats:?}");
+        // Places du cache, réserve, et un tampon par niveau d'index et par fil en cours
+        // de lecture.
+        let places = stats.entries + 16 + 4 * threads as u64;
+        assert!(stats.allocations <= places, "{} tampons alloués pour {places} places : {stats:?}", stats.allocations);
+        assert!(stats.allocations >= stats.entries, "chaque bloc du cache tient un tampon de la réserve : {stats:?}");
+        assert!(stats.bytes + stats.spare <= 64 * 1024 + 16 * 256, "{stats:?}");
     }
 
     #[test]

@@ -170,15 +170,18 @@ pub struct DiskContext {
 impl DiskContext {
     pub fn new(directory: &Path, options: &DiskOptions) -> Self {
         let tuning = options.tuning.unwrap_or_else(|| Tuning::from_budget(options.memory));
+        let block_bytes = options.block_bytes.max(64);
         Self {
             directory: directory.to_owned(),
-            cache: BlockCache::new(tuning.cache_bytes),
+            // Un bloc de clés tient au plus `block_bytes` octets, quelle que soit la
+            // largeur des clés, suivis de sa somme de contrôle.
+            cache: BlockCache::with_buffers(tuning.cache_bytes, block_bytes + 4, super::strings::PAGE),
             tuning,
             memory: options.memory.max(MIN_MEMORY),
             sync: options.sync,
             sync_files: options.sync_files,
             checkpoint_wal_bytes: options.checkpoint_wal_bytes,
-            block_bytes: options.block_bytes.max(64),
+            block_bytes,
             next_file: AtomicU64::new(1),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),

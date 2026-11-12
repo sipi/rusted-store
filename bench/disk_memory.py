@@ -9,6 +9,12 @@ annoncée, au repos, en chargement et sous requêtes.
     borne au repos et en chargement :  1,25 × budget + 32 Mio
     borne sous requêtes :              la même + plafond par requête × requêtes simultanées
 
+« Au repos » s'entend après l'ouverture et après des requêtes traitées une à la fois. Après
+des requêtes simultanées, l'allocateur du système peut garder, dans une réserve par fil,
+une part de la mémoire de travail qu'elles ont employée : la mémoire résidente est alors
+comparée à la borne sous requêtes, et sa position par rapport à la borne au repos est
+donnée en remarque.
+
 Déroulement, chaque étape dans un processus neuf :
 
  1. un jeu de données synthétique est engendré (générateur du banc comparatif : graphe
@@ -23,7 +29,7 @@ Déroulement, chaque étape dans un processus neuf :
  7. le même serveur sur un magasin vide donne la part fixe du processus.
 
     python3 bench/disk_memory.py [--budget 16M] [--triples N] [--memory-limit 32M]
-                                 [--clients 4] [--seconds 20] [--out rapport.md]
+                                 [--clients 4] [--threads N] [--seconds 20] [--out rapport.md]
 
 Code de retour : 0 si toutes les bornes sont tenues, 1 sinon, 2 si la condition
 « fichiers ≥ 10 × budget » n'est pas remplie (la mesure ne prouve alors rien).
@@ -99,6 +105,8 @@ def main():
                         help="taille du jeu de données (défaut : de quoi dépasser 12 fois le budget en fichiers)")
     parser.add_argument("--memory-limit", default="32M", help="plafond de mémoire par requête du serveur (défaut : 32M)")
     parser.add_argument("--clients", type=int, default=4, help="clients simultanés de la phase de charge (défaut : 4)")
+    parser.add_argument("--threads", type=int, default=0,
+                        help="fils d'exécution du serveur (défaut : autant que de clients, 2 au moins)")
     parser.add_argument("--seconds", type=int, default=20, help="durée de la phase de charge, en secondes (défaut : 20)")
     parser.add_argument("--points", type=int, default=3000, help="nombre de requêtes ponctuelles (défaut : 3000)")
     parser.add_argument("--updates", type=int, default=300, help="nombre de mises à jour (défaut : 300)")
@@ -115,16 +123,26 @@ def main():
     if not os.path.exists(options.rusted):
         sys.exit("exécutable absent : %s (cargo build --release)" % options.rusted)
     budget, memory_limit = size(options.budget), size(options.memory_limit)
-    # Le jeu du banc occupe de l'ordre de 150 octets par quad dans les fichiers (trois index
-    # pour le graphe par défaut, six pour les graphes nommés, le dictionnaire).
-    triples = options.triples or max(200000, int(12 * budget / 150 / 100000 + 1) * 100000)
+    # Le jeu du banc occupe de l'ordre de 110 octets par quad dans les fichiers (trois index
+    # pour le graphe par défaut, six pour les graphes nommés, le dictionnaire) : de quoi
+    # dépasser douze fois le budget.
+    triples = options.triples or max(200000, int(12 * budget / 100 / 100000 + 1) * 100000)
     bound = budget + budget // 4 + 32 * MIB
     work = os.path.abspath(options.work)
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     location = os.path.join(work, "magasin")
-    spec = spec_for(options.rusted, budget, memory_limit, max(2, options.clients))
+    threads = options.threads or max(2, options.clients)
+    simultaneous = max(1, min(threads, options.clients))
+    busy = bound + memory_limit * simultaneous
+    spec = spec_for(options.rusted, budget, memory_limit, threads)
     rows, failures = [], []
+
+    def against_rest(value):
+        """Remarque : position d'une mesure par rapport à la borne au repos."""
+        if value is None:
+            return ""
+        return "borne au repos (%s) %s" % (mib(bound), "tenue aussi" if value <= bound else "dépassée de %s" % mib(value - bound))
 
     def row(phase, what, value, limit=None, note=""):
         verdict = ""
@@ -184,18 +202,17 @@ def main():
             load = perf.throughput(server, mix, options.clients, options.seconds)
             resident, highest = server.memory()
             row("Charge : %d clients simultanés" % options.clients,
-                "plus haut de la mémoire résidente pendant %d s" % options.seconds, highest,
-                bound + memory_limit * options.clients,
+                "plus haut de la mémoire résidente pendant %d s" % options.seconds, highest, busy,
                 "%d requêtes, %.0f par seconde%s" % (load["requests"], load["per_second"],
                                                      " ; %d en échec" % load["failed"] if load["failed"] else ""))
-            row("Charge : %d clients simultanés" % options.clients, "mémoire résidente ensuite", resident, bound)
+            row("Charge : %d clients simultanés" % options.clients, "mémoire résidente ensuite", resident, busy,
+                against_rest(resident))
 
         begin = time.perf_counter()
         dump = server.dump()
         elapsed = time.perf_counter() - begin
         resident, highest = server.memory()
-        row("Export complet (`GET /store`)", "plus haut de la mémoire résidente", highest,
-            bound + memory_limit * max(1, options.clients),
+        row("Export complet (`GET /store`)", "plus haut de la mémoire résidente", highest, busy,
             "%.0f Mio de N-Quads en %.1f s" % (len(dump.body) / MIB, elapsed) if dump.ok else "échec : " + dump.failure())
 
         if options.updates:
@@ -206,11 +223,11 @@ def main():
                            data["vocabulary"], index))
                 failed += 0 if server.update(text).ok else 1
             resident, highest = server.memory()
-            row("Écritures", "mémoire résidente après %d mises à jour" % options.updates, resident, bound,
-                "%d en échec" % failed if failed else "")
+            row("Écritures", "mémoire résidente après %d mises à jour" % options.updates, resident, busy,
+                ("%d en échec ; " % failed if failed else "") + against_rest(resident))
         resident, highest = server.memory()
-        row("Fin des mesures", "plus haut de la mémoire résidente du serveur, toutes phases", highest,
-            bound + memory_limit * max(1, options.clients))
+        row("Fin des mesures", "plus haut de la mémoire résidente du serveur, toutes phases", highest, busy,
+            against_rest(highest))
     finally:
         server.stop()
 
@@ -239,11 +256,12 @@ def main():
         data["quads"], mib(data["bytes"])))
     out.append("- Fichiers du magasin après chargement : %s, soit **%.1f fois le budget**%s." % (
         mib(files), ratio, "" if ratio >= 10 else " — **moins de dix fois : la mesure ne vérifie pas le critère**"))
-    out.append("- Réglages : `--storage-memory %d` (%s), `--memory-limit %d` (%s), `--threads %d`." % (
-        budget, mib(budget), memory_limit, mib(memory_limit), max(2, options.clients)))
-    out.append("- Borne au repos et en chargement : 1,25 × budget + 32 Mio = **%s**. Sous requêtes s'y ajoute le plafond par "
-               "requête (%s) pour chaque requête simultanée.\n" % (mib(bound), mib(memory_limit)))
-    out.append("| Phase | Mesure | Valeur | Borne | Borne | Remarque |")
+    out.append("- Réglages : `--storage-memory %d` (%s), `--memory-limit %d` (%s), `--threads %d` ; %d clients simultanés." % (
+        budget, mib(budget), memory_limit, mib(memory_limit), threads, options.clients))
+    out.append("- Borne au repos et en chargement : 1,25 × budget + 32 Mio = **%s**. Sous requêtes simultanées, et après "
+               "elles, s'y ajoute le plafond par requête (%s) pour chacune des %d requêtes simultanées : **%s**.\n" % (
+                   mib(bound), mib(memory_limit), simultaneous, mib(busy)))
+    out.append("| Phase | Mesure | Valeur | Borne | Verdict | Remarque |")
     out.append("|---|---|---|---|---|---|")
     for phase, what, value, limit, verdict, note in rows:
         out.append("| %s | %s | %s | %s | %s | %s |" % (phase, what, value, limit, verdict, note))

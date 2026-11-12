@@ -16,7 +16,7 @@
 //! ([`StringWriter`]) et la *publie* par remplacement d'une référence partagée ; une
 //! page pleine est écrite dans le fichier avant que la suivante ne soit publiée.
 
-use super::cache::Block;
+use super::cache::{Block, TextPage};
 use super::context::DiskContext;
 use super::io::{read_exact_at, write_all_at};
 use crate::persist::crc32;
@@ -42,14 +42,14 @@ pub const FILE_NAME: &str = "strings.dat";
 /// Vue sur un texte du dictionnaire, partagée avec la page qui le contient.
 #[derive(Clone)]
 pub struct SharedStr {
-    page: Arc<str>,
+    page: TextPage,
     start: u32,
     end: u32,
 }
 
 impl SharedStr {
     fn empty() -> Self {
-        Self { page: Arc::from(""), start: 0, end: 0 }
+        Self { page: TextPage::detached(String::new()), start: 0, end: 0 }
     }
 }
 
@@ -163,7 +163,7 @@ pub fn for_each_record(position: u64, bytes: &[u8], mut visit: impl FnMut(u64, &
 /// publiée.
 struct Tail {
     page: u64,
-    text: Arc<str>,
+    text: TextPage,
 }
 
 /// Fichier des textes ouvert.
@@ -230,7 +230,7 @@ impl StringFile {
     }
 
     fn assemble(context: &Arc<DiskContext>, file: File, page: u64, buffer: Vec<u8>) -> (Self, StringWriter) {
-        let text: Arc<str> = Arc::from(std::str::from_utf8(&buffer).expect("page de fin vérifiée"));
+        let text = Self::tail_text(context, &buffer).expect("page de fin vérifiée");
         let strings = Self {
             context: Arc::clone(context),
             file,
@@ -270,7 +270,7 @@ impl StringFile {
         writer.page = page;
         writer.unpublished = false;
         let mut tail = self.tail.write().unwrap_or_else(|e| e.into_inner());
-        *tail = Tail { page, text: Arc::from("") };
+        *tail = Tail { page, text: TextPage::detached(String::new()) };
         self.tail_page.store(page, Ordering::Release);
     }
 
@@ -318,7 +318,7 @@ impl StringFile {
         if !writer.unpublished {
             return;
         }
-        let text: Arc<str> = Arc::from(std::str::from_utf8(&writer.buffer).expect("la page en cours est du texte"));
+        let text = Self::tail_text(&self.context, &writer.buffer).expect("la page en cours est du texte");
         let mut tail = self.tail.write().unwrap_or_else(|e| e.into_inner());
         debug_assert_eq!(tail.page, writer.page);
         tail.text = text;
@@ -379,10 +379,9 @@ impl StringFile {
                 writer.page += 1;
             }
         }
-        if std::str::from_utf8(&writer.buffer).is_err() {
+        let Some(text) = Self::tail_text(&self.context, &writer.buffer) else {
             return Err(Self::corrupted("journal : page de fin invalide"));
-        }
-        let text: Arc<str> = Arc::from(std::str::from_utf8(&writer.buffer).expect("texte vérifié"));
+        };
         let mut tail = self.tail.write().unwrap_or_else(|e| e.into_inner());
         *tail = Tail { page: writer.page, text };
         self.tail_page.store(writer.page, Ordering::Release);
@@ -393,9 +392,13 @@ impl StringFile {
     // ----- lecture ---------------------------------------------------------------------
 
     /// Lit dans le fichier la page — ou le bloc long — qui commence à la page `page`.
-    fn load(&self, page: u64) -> Result<Arc<str>, StorageError> {
+    fn load(&self, page: u64) -> Result<TextPage, StorageError> {
         let start = page * PAGE as u64;
-        let mut bytes = vec![0u8; PAGE];
+        // Le tampon vient de la réserve du cache et y retournera (voir `cache`) ; celui
+        // d'un bloc long, agrandi, n'y retourne pas.
+        let buffers = self.context.cache().buffers();
+        let mut bytes = buffers.take_text();
+        bytes.resize(PAGE, 0);
         read_exact_at(&self.file, &mut bytes, start).map_err(|e| match e.kind() {
             std::io::ErrorKind::UnexpectedEof => Self::corrupted(format!("page {page} absente")),
             _ => StorageError::Io(e),
@@ -431,22 +434,30 @@ impl StringFile {
             return Err(Self::corrupted(format!("page {page} altérée (somme de contrôle)")));
         }
         match String::from_utf8(bytes) {
-            Ok(text) => Ok(Arc::from(text)),
+            Ok(text) => Ok(TextPage::pooled(text, buffers)),
             Err(_) => Err(Self::corrupted(format!("page {page} invalide"))),
         }
     }
 
+    /// Copie publiable du contenu de la page de fin ; `None` si ce n'est pas du texte.
+    fn tail_text(context: &DiskContext, content: &[u8]) -> Option<TextPage> {
+        let buffers = context.cache().buffers();
+        let mut bytes = buffers.take_text();
+        bytes.extend_from_slice(content);
+        String::from_utf8(bytes).ok().map(|text| TextPage::pooled(text, buffers))
+    }
+
     /// Page complète `page`, prise dans le cache ou lue puis déposée dans le cache.
-    fn page(&self, page: u64) -> Result<Arc<str>, StorageError> {
+    fn page(&self, page: u64) -> Result<TextPage, StorageError> {
         if let Some(Block::Text(text)) = self.context.cache().get(CACHE_FILE, page) {
             return Ok(text);
         }
         let text = self.load(page)?;
-        self.context.cache().insert(CACHE_FILE, page, Block::Text(Arc::clone(&text)));
+        self.context.cache().insert(CACHE_FILE, page, Block::Text(text.clone()));
         Ok(text)
     }
 
-    fn record(text: Arc<str>, offset: usize, id: u64) -> Result<SharedStr, StorageError> {
+    fn record(text: TextPage, offset: usize, id: u64) -> Result<SharedStr, StorageError> {
         match record_bounds(text.as_bytes(), offset) {
             Some((start, end)) if text.is_char_boundary(start) && text.is_char_boundary(end) => {
                 Ok(SharedStr { page: text, start: start as u32, end: end as u32 })
@@ -462,7 +473,7 @@ impl StringFile {
         if page >= self.tail_page.load(Ordering::Acquire) {
             let tail = self.tail.read().unwrap_or_else(|e| e.into_inner());
             if page == tail.page {
-                return Self::record(Arc::clone(&tail.text), offset, id);
+                return Self::record(tail.text.clone(), offset, id);
             }
             if page > tail.page {
                 return Err(Self::corrupted(format!("identifiant de chaîne {id} non publié")));
