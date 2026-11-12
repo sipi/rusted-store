@@ -4,6 +4,9 @@
 > disque, à un niveau suffisant pour les réaliser et les vérifier. Il prolonge le document
 > [`04-architecture-et-specifications-techniques.md`](../04-architecture-et-specifications-techniques.md), dont le
 > § 4.4 décrit le stockage en mémoire : identifiants, dictionnaire, index LSM, état, transactions, persistance.
+>
+> **État.** Ce document décrit ce qui est réalisé (lots LD1 à LD8). Les points où la réalisation s'est écartée
+> de la conception initiale sont récapitulés au § D4.13.
 
 ## D4.1 Vue d'ensemble
 
@@ -28,7 +31,7 @@ données** et borne ce qui reste en mémoire.
 | Composant | Module (`rusted-storage`) | Rôle |
 |---|---|---|
 | Contexte disque | `disk::context` | Répertoire, cache, numérotation des fichiers, réglages dérivés du budget, verrou de défaillance, compteurs |
-| Cache de blocs | `disk::cache` | Blocs décodés, capacité en octets, remplacement à horloge, fragmenté |
+| Cache de blocs | `disk::cache` | Blocs de clés et pages de texte, capacité en octets, remplacement à horloge, fragmenté ; réserve de tampons réemployés |
 | Tranche triée | `disk::run` | Format de fichier, écriture en flux, recherche de rang, curseurs |
 | Index à niveaux | `lsm` | Niveaux en mémoire ou sur disque ; fusions en flux ; parcours mixtes |
 | Fichier de textes | `disk::strings` | Pages de texte, page de fin, lecture par identifiant |
@@ -55,7 +58,25 @@ De `E` découlent :
   les applique à son état de travail sans attendre la validation. `P = (E − réserve) / 256`, borné entre 4 096
   et 2²², la réserve valant 20 Mio pour `m = 2` et 2 Mio pour `m = 1`. Le diviseur est le coût transitoire d'un
   quad de graphe nommé pendant son application (la clé et ses copies permutées et triées) ;
-- la taille des **tampons de fusion** : `E / 64`, entre 32 Kio et 512 Kio par fichier lu ou écrit.
+- la taille des **tampons de fusion** : `E / 64`, entre 32 Kio et 512 Kio par fichier lu ou écrit ;
+- les **seuils de journalisation** : une transaction passe par le journal si elle modifie au plus
+  `min(P, 2²⁰)` quads, crée au plus `min(E / 4, 16 Mio)` de textes et au plus `min(P, 2²⁰)` termes-triplets ;
+  au-delà, elle est validée par le manifeste seul (D4.8).
+
+| Budget `B` | Écriture `E` | Cache `C` | Niveaux volatils `m` | Seuil `P` | Tampon de fusion | Textes journalisés |
+|---|---|---|---|---|---|---|
+| 16 Mio (minimum) | 4 Mio | 12 Mio | 1 | 8 192 quads | 64 Kio | 1 Mio |
+| 64 Mio | 16 Mio | 48 Mio | 1 | 57 344 | 256 Kio | 4 Mio |
+| 256 Mio (défaut) | 64 Mio | 192 Mio | 2 | 180 224 | 512 Kio | 16 Mio |
+| 2 Gio | 256 Mio | 1 792 Mio | 2 | 966 656 | 512 Kio | 16 Mio |
+
+Le budget n'est pas enregistré. Un index rouvert sous un budget qui lui donnerait plus de niveaux volatils
+qu'il n'en avait garde en mémoire les seuls niveaux qui précèdent son premier niveau sur disque : un niveau
+écrit dans un fichier n'en revient pas.
+
+Dans le code, la répartition est la structure `Tuning` (`disk::context`), dérivée du budget par
+`Tuning::from_budget`. Les essais l'imposent directement — avec deux réglages qui ne servent qu'à eux, la
+capacité du niveau 0 et le rapport entre niveaux — pour faire passer quelques clés par tous les chemins.
 
 **Hors budget**, avec leur borne :
 
@@ -67,7 +88,24 @@ De `E` découlent :
 | Types de données, langues | en mémoire, bornés à 2¹⁹ entrées chacun |
 | Termes-triplets | en mémoire dans la première livraison (144 octets par terme-triplet distinct) — exigence EF-DSK-MEM-07 différée |
 | Table des nœuds anonymes d'un document en cours de chargement | une entrée par étiquette distincte du document |
-| Allocateur | fragmentation et mémoire retenue par l'allocateur du système |
+| Allocateur | fragmentation et mémoire retenue par l'allocateur du système (voir ci-dessous) |
+
+**Ce que la mesure a montré** (`bench/disk_memory.py`, résultats dans [`mesures/`](mesures/)). L'allocateur du
+système tient une réserve de mémoire par fil ; la mémoire qu'un fil libère n'est réemployée que par lui.
+
+1. Dans la première réalisation, chaque bloc lu recevait sa propre allocation. Un bloc lu par un fil et chassé
+   du cache par un autre faisait passer sa mémoire d'une réserve à l'autre, et la mémoire résidente du serveur
+   croissait avec le nombre de fils, jusqu'à une capacité de cache par fil : 79,5 Mio sous un budget de 16 Mio
+   et 8 fils, pour 26 Mio avec une seule réserve (`MALLOC_ARENA_MAX=1`).
+2. Réemployer les tampons, avec une réserve par nature de bloc, n'a pas suffi : un cache dont le contenu bascule
+   des blocs d'index vers les pages de texte libérait les uns pour allouer les autres. 149,5 Mio sous un budget
+   de 64 Mio et 4 fils.
+3. Blocs de clés et pages de texte tiennent désormais dans les mêmes tampons (D4.4), et la mémoire résidente ne
+   dépend plus du nombre de fils : 31,2 Mio en fin de mesures sous 16 Mio et 16 fils, 70,0 Mio sous 64 Mio et
+   4 fils, pour des fichiers de 14 fois le budget.
+
+Reste, hors budget, la mémoire de travail des requêtes, que l'allocateur peut garder un temps après elles ; elle
+est bornée par le plafond par requête et le nombre de requêtes simultanées.
 
 ## D4.3 Tranche triée (`run-<numéro>.dat`)
 
@@ -108,8 +146,9 @@ Deux lecteurs :
   pour ne pas en chasser les blocs utiles aux requêtes.
 
 L'**écrivain** (`RunWriter`) reçoit les clés en ordre croissant, les écrit par blocs à travers un tampon,
-accumule les premières clés, écrit les blocs d'index et le sommet, synchronise le fichier (sauf `--no-sync`).
-Une tranche vide n'a pas de fichier.
+accumule les premières clés, écrit les blocs d'index et le sommet. Une tranche vide n'a pas de fichier. Une
+tranche n'est **synchronisée qu'au moment où un manifeste va la citer** : celles qu'une transaction crée puis
+remplace avant de valider ne le sont jamais.
 
 **Cycle de vie d'un fichier.** Une tranche naît *non validée* : si sa dernière référence disparaît (transaction
 abandonnée), le fichier est supprimé. Quand un manifeste qui la cite est écrit, elle devient *vivante*. Quand
@@ -120,15 +159,26 @@ sa dernière référence — c'est-à-dire quand plus aucun instantané ne la li
 
 - Clé : (numéro de fichier, numéro de bloc). Les numéros de fichier ne sont jamais réutilisés : une entrée ne
   peut pas désigner un autre contenu.
-- Valeur : un bloc de clés décodé (`Arc<[u64]>`) ou une page de texte validée (`Arc<str>`).
+- Valeur : un bloc de clés (`KeyBlock` : les octets du fichier, lus comme des mots de 64 bits petit-boutistes,
+  sans décodage) ou une page de texte validée (`TextPage`). L'un et l'autre sont des références partagées vers
+  un tampon d'octets.
 - Capacité en octets, répartie sur 16 **fragments** choisis par hachage de la clé ; chaque fragment a son verrou.
 - Remplacement **à horloge** : chaque entrée porte un bit de référence, mis à chaque lecture ; l'aiguille libère
   la première entrée dont le bit est nul et efface les bits qu'elle croise. Une entrée neuve entre avec un bit
   nul : un long parcours séquentiel ne chasse pas les blocs souvent lus.
 - Deux fils qui manquent le même bloc le lisent chacun ; le second dépôt remplace le premier.
 - Un bloc sorti du cache reste vivant tant qu'un curseur le référence (hors budget, voir D4.2).
+- **Réserve de tampons.** Le tampon d'un bloc abandonné par son dernier détenteur n'est pas rendu à
+  l'allocateur : il rejoint une réserve où la lecture suivante le reprend, quel que soit le fil. Blocs de clés
+  et pages de texte ont le même gabarit (16 Kio et 4 octets de somme de contrôle) et se passent les mêmes
+  tampons : un cache dont le contenu bascule des index vers les textes — un export après des recherches —
+  n'alloue rien. La réserve garde toujours jusqu'à 32 tampons (0,5 Mio, pris sur la capacité du cache), et
+  au-delà tant que cache et réserve tiennent ensemble dans la capacité, ce qui retient les tampons d'un fichier
+  retiré d'un seul coup après une fusion. Un tampon hors gabarit (bloc long de texte, fichier écrit sous une
+  autre taille de bloc) est rendu à l'allocateur.
 
-Compteurs : succès, échecs, octets lus, évictions.
+Compteurs : succès, échecs, évictions, octets en réserve, tampons demandés à l'allocateur ; blocs et octets lus
+dans les fichiers, octets écrits.
 
 ## D4.5 Index à niveaux (`LsmIndex<N>`)
 
@@ -170,19 +220,25 @@ par une forme mixte, où chaque niveau est une tranche de tableau ou un curseur.
 niveaux à la lecture ne change pas.
 
 **Erreurs.** Une écriture qui échoue remonte comme `StorageError` jusqu'à la transaction, qui est abandonnée
-(CD-R3). Une lecture qui échoue pendant un parcours ne peut pas remonter par l'itérateur : elle arme le
-**verrou de défaillance** du contexte et le parcours s'arrête. La façade consulte ce verrou à la fin de chaque
-opération et la transaction avant de valider : le résultat partiel est remplacé par l'erreur (CD-R2).
+(CD-R3) : elle seule échoue, l'index reste dans l'état précédent, les lectures continuent et la transaction
+suivante peut réussir sans réouverture. Une lecture qui échoue pendant un parcours ne peut pas remonter par
+l'itérateur : elle arme le **verrou de défaillance** du contexte et le parcours s'arrête. La façade consulte ce
+verrou à la fin de chaque requête et de chaque export, et la transaction avant de valider : le résultat partiel
+est remplacé par l'erreur, qui nomme le fichier, et le magasin reste en défaillance jusqu'à sa réouverture
+(CD-R2). Les accès qui ne rendent pas d'erreur (`Store::contains`, `quads_matching`, `named_graphs`) ne font
+pas ce contrôle : l'appelant dispose de `Store::health`.
 
 ## D4.6 Dictionnaire
 
 ### Textes : `strings.dat`
 
 Le fichier est une suite de **pages** de 16 Kio. Une page contient des enregistrements `longueur · texte` ; la
-longueur est écrite en chiffres de 5 bits dans des octets ASCII imprimables (0x20 à 0x7F), si bien qu'une page
-est du texte UTF-8 valide et se partage telle quelle (`Arc<str>`). Un texte ne chevauche jamais deux pages : s'il
-ne tient pas dans la page courante, celle-ci est complétée par des octets nuls. Les 8 derniers octets d'une
-page portent son CRC-32 en hexadécimal. Un texte plus long qu'une page occupe seul une suite de pages entières.
+longueur est écrite en chiffres de 5 bits, poids faibles d'abord, dans des octets ASCII de 0x40 à 0x7F (le bit
+0x20 annonce un chiffre de plus), si bien qu'une page est du texte UTF-8 valide, qu'elle se partage telle
+quelle et qu'un octet nul ne peut être que du remplissage. Un texte ne chevauche jamais deux pages : s'il ne
+tient pas dans la page courante, celle-ci est complétée par des octets nuls. Les 8 derniers octets d'une page
+portent le CRC-32 du reste, en hexadécimal. Un texte plus long qu'une page occupe seul un *bloc long* : une
+suite de pages entières, close par la même somme de contrôle.
 
 **L'identifiant d'une chaîne est la position de son enregistrement dans le fichier** (39 bits : 512 Gio). Le
 décodage est un accès au cache : page `id / 16 384`, position `id mod 16 384`.
@@ -204,14 +260,20 @@ termes répétés (prédicats, classes, sujet courant).
 
 ### Ce qui reste en mémoire
 
-Types de données et langues (bornés), termes-triplets (première livraison), compteur de nœuds anonymes.
-Les termes-triplets sont en outre écrits à la suite dans `triples.dat` (24 octets par terme) et relus à
-l'ouverture.
+Types de données et langues (bornés) : ils sont tenus en mémoire **avec leurs textes**, qui ne passent pas par
+`strings.dat` ; le manifeste en porte la liste et le journal les ajouts. Termes-triplets (première livraison),
+compteur de nœuds anonymes. Les termes-triplets sont en outre écrits à la suite dans `triples.dat` — 28 octets
+par terme : ses trois composants et un CRC-32 — et relus à l'ouverture.
+
+Conséquence visible : en mode disque, le décompte des chaînes du dictionnaire (`rusted stats`) ne comprend pas
+les IRI des types de données.
 
 ### Interface
 
 `Dictionary::text(id)` rend un texte emprunté (mode mémoire) ou une vue sur une page partagée (mode disque) ;
-`TermDict`, seul intermédiaire du moteur SPARQL, la transmet par une nouvelle variante de `StrRef`.
+`TermDict`, seul intermédiaire du moteur SPARQL, la transmet par une nouvelle variante de `StrRef`. En mode
+disque, `Dictionary::str` n'a pas de sens (elle rend une référence empruntée au dictionnaire) : le code qui lit
+un texte passe par `text`.
 
 ## D4.7 Fichiers et manifeste
 
@@ -227,8 +289,10 @@ triples.dat       termes-triplets
 Le **manifeste** (binaire, CRC-32 global) contient : version de format ; prochain numéro de fichier ; numéro du
 segment de journal courant ; graine de hachage ; fin durable de `strings.dat`, nombre de chaînes, CRC de la
 page de fin ; nombre de termes-triplets ; compteur de nœuds anonymes ; listes des types de données et des
-langues ; pour chacun des douze index, son nombre de clés et ses niveaux sur disque (indice, numéro et taille
-des tranches d'ajouts et de suppressions) ; pour chaque **famille**, son repère de rejeu.
+langues ; pour chacun des onze index (neuf permutations, ensemble des graphes, index du dictionnaire), le
+nombre de clés que tiennent ses fichiers et ses niveaux sur disque (indice, numéro et taille des tranches
+d'ajouts et de suppressions) ; pour chaque **famille**, son repère de rejeu. Les clés des niveaux volatils ne
+sont pas comptées : le rejeu du journal les rétablit.
 
 Un répertoire qui contient `MANIFEST` est en mode disque ; un répertoire qui contient `checkpoint.bin` ou des
 journaux sans manifeste est en mode mémoire (EF-DSK-MODE-03).
@@ -246,12 +310,16 @@ contenus dans ses fichiers. Le journal est conservé à partir du plus petit rep
 
 `longueur u32 | CRC-32 u32 | charge`, comme en mode mémoire. La charge porte :
 
-- pour le dictionnaire : les octets ajoutés à `strings.dat` (position, contenu), les couples (hachage,
-  identifiant) créés, les types, langues et termes-triplets nouveaux avec leur indice de départ, les compteurs ;
+- pour le dictionnaire : les octets ajoutés à `strings.dat` (position, contenu), les types, langues et
+  termes-triplets nouveaux avec leur indice de départ, les compteurs. Les couples (hachage, identifiant) ne sont
+  pas écrits : le rejeu les recalcule en relisant les textes ajoutés ;
 - les modifications normalisées de la transaction (format existant).
 
-Une transaction qui modifie plus de 2²⁰ quads, ou crée plus de 16 Mio de textes ou plus de 2²⁰ chaînes, n'est
-pas journalisée : elle est validée par le manifeste seul.
+Une transaction qui dépasse l'un des seuils de journalisation (D4.2 : quads modifiés, octets de texte créés,
+termes-triplets créés) n'est pas journalisée : elle est validée par le manifeste seul.
+
+Seul le dernier segment peut finir par un enregistrement incomplet. Un enregistrement de longueur nulle met
+fin au rejeu : c'est la trace d'un fichier allongé sans ses données lors d'une panne, non un enregistrement.
 
 ### Validation
 
@@ -259,11 +327,17 @@ pas journalisée : elle est validée par le manifeste seul.
    sur disque. Pour toutes les familles si la transaction n'est pas journalisable ou si le journal conservé
    dépasse 64 Mio.
 2. Si la transaction est journalisable, écrire son enregistrement dans le segment courant et le synchroniser.
-3. Si des fichiers ont changé : compléter et synchroniser `strings.dat` et `triples.dat` ; écrire le manifeste
-   (fichier temporaire, synchronisation, renommage, synchronisation du répertoire) avec, pour chaque famille
-   vidée, un repère égal au numéro du **nouveau** segment ; ouvrir ce segment ; supprimer les segments
-   antérieurs au plus petit repère ; marquer vivantes les tranches nouvelles, périmées les tranches remplacées.
+3. Si des fichiers ont changé : compléter et synchroniser `strings.dat` et `triples.dat` ; synchroniser les
+   tranches nouvelles ; écrire le manifeste (fichier temporaire, synchronisation, renommage, synchronisation du
+   répertoire) avec, pour chaque famille **sans entrée volatile**, un repère égal au numéro du **nouveau**
+   segment ; ouvrir ce segment ; supprimer les segments antérieurs au plus petit repère ; marquer vivantes les
+   tranches nouvelles, périmées les tranches remplacées.
 4. Publier l'état.
+
+Si le manifeste d'une transaction **journalisée** ne peut pas être écrit, la transaction est tout de même
+acquise — son enregistrement de journal est durable — et le manifeste est refait à la validation suivante ; le
+segment préparé et le fichier temporaire sont retirés. Si l'écriture échoue **après** le renommage, l'état en
+mémoire et l'état sur disque ne s'accordent plus : le magasin se met en défaillance jusqu'à sa réouverture.
 
 La règle du point 1 garantit l'exactitude du rejeu : les fichiers d'une famille ne changent qu'en absorbant
 tous ses niveaux volatils, donc ou bien une famille n'a pas changé de fichiers depuis que son repère a été
@@ -290,6 +364,7 @@ données (EF-DSK-DUR-03).
 | Après l'enregistrement de journal, avant le renommage du manifeste | Ancien manifeste + journal complet : la transaction est rejouée sur les anciens fichiers |
 | Après le renommage, avant la suppression des anciens fichiers | Nouveau manifeste ; anciens fichiers orphelins, supprimés |
 | Enregistrement de journal tronqué | Transaction non acquittée, ignorée |
+| Disque plein pendant une fusion, un enregistrement de journal ou un manifeste | La transaction échoue seule ; ses fichiers sont supprimés ; les lectures continuent ; les écritures reprennent quand la place revient |
 
 ## D4.9 Transactions
 
@@ -298,25 +373,52 @@ données (EF-DSK-DUR-03).
   travail n'est publié qu'à la validation, et les fichiers qu'il a créés supprimés s'il est abandonné.
 - **Vidage d'un graphe nommé** par tranches de `P` clés.
 - **Échec** : après une erreur d'écriture, la transaction ignore les opérations suivantes et sa validation
-  rend l'erreur.
-- **Point de contrôle** (`Store::checkpoint`, `rusted checkpoint`) : vide toutes les familles, écrit le
-  manifeste, supprime tous les segments antérieurs.
-- **Compactage** (`Store::optimize`) : fusionne tous les niveaux de chaque index en une tranche.
+  rend l'erreur. L'échec ne touche que cette transaction : la suivante repart de l'état publié, et l'écrivain du
+  dictionnaire oublie l'erreur en gardant ce qu'il avait à écrire.
+- **Point de contrôle** (`Store::checkpoint`, `rusted checkpoint`) : une transaction vide, tenue pour non
+  journalisable — elle vide toutes les familles, écrit le manifeste, supprime tous les segments antérieurs.
+- **Compactage** (`Store::optimize`, `rusted optimize`) : fusionne tous les niveaux de chaque index en une
+  tranche. L'opération lit et écrit toutes les données et demande, le temps de la réécriture, un espace libre
+  égal à celui qu'elles occupent.
 
 ## D4.10 Façade, ligne de commande, serveur
 
 - `StoreOptions` gagne `storage` (`StorageMode::Memory` ou `Disk`, `None` : d'après le répertoire, sinon
-  mémoire) et `storage_memory` (octets).
-- `rusted load | query | update | dump | serve | stats | checkpoint` acceptent `--storage` et
-  `--storage-memory`.
-- `Store::stats` et `rusted stats` rapportent le mode, la taille des fichiers, le nombre de tranches et de
-  niveaux, le budget et l'occupation du cache.
-- Après chaque opération de lecture, la façade consulte le verrou de défaillance.
+  mémoire) et `storage_memory` (octets ; 256 Mio par défaut ; moins de 16 Mio est refusé par
+  `StorageError::Options`, sans rien créer). Un répertoire ouvert dans un autre mode que le sien est refusé par
+  `StorageError::Mode`, dont le message donne la procédure de conversion.
+- `Store::storage_mode_of(répertoire)`, `Store::storage_mode()`, `Store::health()` ;
+  `Store::from_storage(moteur, options)` pose la façade sur un moteur ouvert sous des réglages plus fins
+  (essais).
+- `rusted load | query | update | dump | serve | stats | checkpoint | optimize | bench` acceptent `--storage`
+  et `--storage-memory` ; `rusted help storage` décrit les deux modes ; `rusted optimize` est nouveau (sans
+  effet, et signalé, sur un magasin en mode mémoire).
+- `Store::stats` rapporte le mode et, en mode disque (`Stats::disk`), le budget, la taille des fichiers, le
+  nombre de tranches et de niveaux, les entrées tenues par le journal, l'état du cache (capacité, occupation,
+  réserve, succès, échecs, évictions, allocations) et l'activité des fichiers. `rusted stats` en affiche
+  l'essentiel.
+- `--no-sync` (`StoreOptions::sync`) ne dispense de synchroniser que le journal : fichiers de données et
+  manifeste restent synchronisés, pour qu'un arrêt du système ne laisse pas un répertoire illisible.
+- Après chaque requête et chaque export, la façade consulte le verrou de défaillance. Le serveur répond 500 à
+  une requête interrompue par une lecture défaillante.
 
 ## D4.11 Vérification
 
 Voir D3.8. Les essais de reprise emploient des points d'arrêt injectés dans la validation ; les essais de
 propriété réduisent `m`, `K` et les capacités de niveau pour multiplier fusions et blocs sur de petits jeux.
+
+| Objet | Où | Ce qui est vérifié |
+|---|---|---|
+| Cache, réserve de tampons | `disk::cache` | capacité tenue, horloge, accès simultanés ; réemploi des tampons, gabarits, bascule clés/texte |
+| Tranches | `disk::run` | toutes tailles, curseurs, rangs, fichiers altérés ou tronqués, cycle de vie des fichiers, lecteurs simultanés sur un jeu fixe de tampons |
+| Fusions, index à niveaux | `disk::merge`, `lsm` | confrontation à un modèle sous opérations aléatoires, niveaux en mémoire et sur disque mêlés |
+| Textes, dictionnaire | `disk::strings`, `dict` | pages, blocs longs, page de fin, collisions de hachage, erreurs d'écriture sans perte |
+| Manifeste, journal, reprise | `disk::manifest`, `disk::store` | arrêt à chaque étape d'une validation, journalisée ou non ; journal tronqué ; fichiers orphelins ; instantanés qui retiennent les fichiers remplacés ; disque plein (écritures refusées après *n*) ; campagne aléatoire à graines multiples, avec pannes d'écriture (essai ignoré par défaut, 2 minutes) |
+| Façade | `rusted-store/tests/disk.rs` | 46 requêtes et 14 mises à jour comparées à un magasin en mémoire ; modes refusés ; budget ; blocs altérés |
+| Façade, scénarios communs | `rusted-store/tests/scenarios` | les scénarios d'intégration du mode mémoire, rejoués en mode disque sous des réglages qui font passer quelques triplets par les fichiers |
+| Exécutable | `rusted-cli/tests/cli.rs` | options de stockage, refus, `optimize`, `stats`, `bench --storage disk` |
+| Suites du W3C | `rusted-testsuite --storage disk` | 2 683 tests, magasins créés dans des fichiers, fermés et rouverts avant lecture |
+| Mémoire | `bench/disk_memory.py` | mémoire résidente du chargement et du serveur contre la borne annoncée |
 
 ## D4.12 Évolutions identifiées
 
@@ -330,3 +432,27 @@ propriété réduisent `m`, `K` et les capacités de niveau pour multiplier fusi
 | Termes-triplets sur disque (fichier + index LSM) | EF-DSK-MEM-07 |
 | `COPY`, `MOVE`, `ADD` par tranches | EF-DSK-OPS-07 |
 | Lecture anticipée des parcours séquentiels | Débit des parcours complets |
+
+## D4.13 Écarts entre la conception initiale et la réalisation
+
+Les sections qui précèdent décrivent la réalisation. Cette liste en retient ce qui diffère de la première
+version du document, pour qui l'aurait lue.
+
+| Sujet | Conception initiale | Réalisation | Raison |
+|---|---|---|---|
+| Seuils de journalisation | 2²⁰ quads, 16 Mio de textes, 2²⁰ chaînes | `min(P, 2²⁰)` quads, `min(E/4, 16 Mio)` de textes, `min(P, 2²⁰)` termes-triplets | L'enregistrement de journal est construit en mémoire : il doit tenir dans la part d'écriture du budget |
+| Valeur du cache | bloc de clés décodé, page de texte, chacun dans son allocation | références vers des tampons d'octets réemployés, communs aux deux natures | La mémoire résidente croissait avec le nombre de fils (D4.2) |
+| Synchronisation des tranches | à la fin de l'écriture de chaque tranche | quand un manifeste va la citer | Une transaction crée puis remplace des tranches qu'il est inutile de rendre durables |
+| `--no-sync` | aucun `fsync` | le journal seul n'est plus synchronisé | Sans synchronisation des fichiers de données, un arrêt du système pouvait rendre le répertoire illisible |
+| Chiffres de longueur dans `strings.dat` | octets 0x20 à 0x7F | octets 0x40 à 0x7F, bit de suite 0x20 | Un octet de longueur ne se confond ni avec le remplissage ni avec un début de texte |
+| Types de données et langues | dans `strings.dat`, comme les autres chaînes | en mémoire avec leurs textes, listés par le manifeste | Ils sont peu nombreux, bornés, et lus par chaque littéral décodé |
+| Couples (hachage, identifiant) du journal | écrits dans l'enregistrement | recalculés au rejeu | Ils se déduisent des textes ajoutés |
+| `triples.dat` | 24 octets par terme | 28 octets : somme de contrôle par terme | CD-D2 |
+| Manifeste | douze index ; nombre de clés de l'index | onze index ; nombre de clés tenues par les fichiers | L'ensemble des graphes est un seul index ; les niveaux volatils sont rétablis par le journal |
+| Repères de rejeu | avancés pour les familles vidées | avancés pour toute famille sans entrée volatile | Une famille que la transaction n'a pas touchée n'a rien à rejouer non plus |
+| Erreur d'écriture | la transaction échoue | la transaction échoue seule et les écritures reprennent sans réouverture ; un manifeste impossible à écrire après un enregistrement de journal est refait plus tard | CD-R3, précisé par les essais de disque plein |
+| Point de contrôle | opération propre | transaction vide non journalisable | Même chemin de code que toute validation |
+| Compactage | `Store::optimize` | aussi la commande `rusted optimize` | Exploitation sans programme |
+| Budget refusé | — | `StorageError::Options` sous 16 Mio | EF-DSK-MEM-01 |
+| Index rouvert sous un autre budget | non traité | garde en mémoire les seuls niveaux qui précèdent son premier niveau sur disque | Un niveau écrit dans un fichier n'en revient pas |
+| Mode mémoire | inchangé | deux retouches : le rejeu du journal s'arrête à un enregistrement de longueur nulle ; l'ouverture refuse un répertoire du mode disque | Robustesse à un fichier allongé sans ses données ; protection contre l'effacement des journaux de l'autre mode |

@@ -30,9 +30,9 @@ le budget mémoire du stockage (`--storage-memory`).
 
 | Id | Objectif | Cible | Mesure |
 |---|---|---|---|
-| CD-01 | Mémoire résidente au repos, magasin ouvert, aucune requête | ≤ 1,25 × budget + 32 Mio, pour des fichiers pesant ≥ 10 × le budget | `VmRSS` du serveur après ouverture puis après une série de requêtes |
-| CD-02 | Mémoire résidente au plus haut pendant un chargement de N-Quads | même borne | `VmHWM` de `rusted load` |
-| CD-03 | Mémoire résidente au plus haut sous requêtes | ≤ borne de CD-01 + plafond par requête × requêtes simultanées | `VmHWM` du serveur pendant le banc de requêtes |
+| CD-01 | Mémoire résidente au repos : magasin ouvert, puis après des requêtes traitées une à la fois | ≤ 1,25 × budget + 32 Mio, pour des fichiers pesant ≥ 10 × le budget | `VmRSS` du serveur après ouverture puis après une série de requêtes (`bench/disk_memory.py`) |
+| CD-02 | Mémoire résidente au plus haut pendant un chargement de N-Quads | même borne | `VmHWM` de `rusted load` (même script) |
+| CD-03 | Mémoire résidente sous requêtes simultanées, au plus haut puis après elles (l'allocateur du système peut garder une part de leur mémoire de travail) | ≤ borne de CD-01 + plafond par requête × requêtes simultanées | `VmHWM` et `VmRSS` du serveur pendant et après une charge à plusieurs clients (même script) |
 | CD-04 | Durée d'ouverture, journal vide | ≤ 200 ms, indépendante du nombre de quads (vérifiée de 1 à 10 millions) | `rusted bench`, mode disque |
 | CD-05 | Requête ponctuelle (étoile de 4 motifs), cache chaud | ≤ 3 × la durée du mode mémoire | `rusted bench` |
 | CD-06 | Lectures de blocs par recherche ponctuelle, cache froid | ≤ 2 par niveau sur disque et par motif | compteurs du cache |
@@ -43,8 +43,9 @@ le budget mémoire du stockage (`--storage-memory`).
 | CD-11 | Mode mémoire, objectifs CP-01 à CP-07 | pas de dégradation au-delà de 10 %, bruit de mesure compris | `rusted bench`, avant et après |
 | CD-12 | Mémoire fixe par fichier de tranche ouvert | ≤ 1 Kio + 128 octets par million de clés | par construction |
 
-Ces cibles sont des engagements de mesure : l'état d'avancement (document D5) rapporte les valeurs obtenues,
-atteintes ou non, comme le document 3 du projet l'a fait pour CP-08.
+Ces cibles sont des engagements de mesure : l'état d'avancement (document D5, § D5.6) rapporte les valeurs
+obtenues, atteintes ou non, comme le document 3 du projet l'a fait pour CP-08. Les sorties des outils de mesure
+sont conservées dans [`mesures/`](mesures/).
 
 ## D3.4 Capacités et limites dimensionnelles
 
@@ -55,7 +56,7 @@ atteintes ou non, comme le document 3 du projet l'a fait pour CP-08.
 | Clés par tranche | 2⁴⁰ | Rangs sur 64 bits ; borne pratique très en deçà. |
 | Niveaux par index | 8 (inchangé) | Le dernier niveau n'a pas de limite de taille. |
 | Descripteurs de fichier ouverts | deux par niveau sur disque et par index, soit moins de 200 | Un descripteur par tranche (ajouts, suppressions). |
-| Taille d'une transaction journalisée | 2²⁰ quads modifiés et 16 Mio de textes nouveaux ; au-delà, la transaction est validée par le manifeste, sans passer par le journal | Mémoire de l'enregistrement de journal. |
+| Taille d'une transaction journalisée | au plus 2²⁰ quads modifiés et 16 Mio de textes nouveaux, moins sous un petit budget (8 192 quads et 1 Mio de textes sous 16 Mio : document D4, § D4.2) ; au-delà, la transaction est validée par le manifeste, sans passer par le journal | L'enregistrement de journal est construit en mémoire, dans la part d'écriture du budget. |
 | Types de données et étiquettes de langue distincts | 2¹⁹ chacun (inchangé), tenus en mémoire | Document 4, § 4.4.1. |
 
 ## D3.5 Concurrence
@@ -71,9 +72,9 @@ atteintes ou non, comme le document 3 du projet l'a fait pour CP-08.
 
 | Id | Contrainte |
 |---|---|
-| CD-D1 | Ordre d'écriture d'une validation : fichiers de tranches complets et synchronisés → enregistrement de journal synchronisé → manifeste écrit dans un fichier temporaire, synchronisé, renommé, répertoire synchronisé → nouveau segment de journal. Une panne entre deux étapes laisse un état que l'ouverture sait restituer. |
+| CD-D1 | Ordre d'écriture d'une validation : fichiers de tranches complets → enregistrement de journal synchronisé → tranches nouvelles synchronisées → manifeste écrit dans un fichier temporaire, synchronisé, renommé, répertoire synchronisé → nouveau segment de journal. Une panne entre deux étapes laisse un état que l'ouverture sait restituer. |
 | CD-D2 | Toute donnée lue sur disque est couverte par une **somme de contrôle** (CRC-32) : bloc de tranche, page de texte, enregistrement de journal, manifeste. |
-| CD-D3 | Sans synchronisation (`--no-sync`), l'ordre des écritures est conservé et aucun `fsync` n'est émis : l'arrêt du processus ne perd rien, l'arrêt du système peut perdre les dernières transactions mais ne doit pas rendre le répertoire illisible au-delà du dernier manifeste synchronisé par le système. |
+| CD-D3 | Sans synchronisation du journal (`--no-sync`), l'ordre des écritures est conservé et le journal n'est plus synchronisé ; fichiers de données et manifeste le restent. L'arrêt du processus ne perd rien ; l'arrêt du système peut perdre les dernières transactions journalisées, mais ne rend pas le répertoire illisible. (Le moteur sait aussi ne rien synchroniser — réglage `sync_files` de `DiskOptions`, réservé aux essais.) |
 | CD-D4 | À l'ouverture, tout fichier du répertoire que le manifeste ne cite pas et qui porte un nom du mode disque est supprimé. |
 
 ## D3.7 Robustesse
@@ -82,7 +83,7 @@ atteintes ou non, comme le document 3 du projet l'a fait pour CP-08.
 |---|---|
 | CD-R1 | Un fichier tronqué, altéré ou d'une version inconnue produit une `StorageError` explicite, jamais une panique ni une réponse fausse. |
 | CD-R2 | Une erreur de lecture pendant une requête fait échouer la requête ; le magasin refuse ensuite de répondre tant qu'il n'a pas été rouvert (arrêt sur défaillance), plutôt que de risquer une réponse partielle. |
-| CD-R3 | Une erreur d'écriture (disque plein) fait échouer la transaction en cours et elle seule ; les fichiers qu'elle avait créés sont supprimés. |
+| CD-R3 | Une erreur d'écriture (disque plein) fait échouer la transaction en cours et elle seule ; les fichiers qu'elle avait créés sont supprimés ; les lectures continuent et les écritures reprennent sans réouverture. Exception : une erreur après le remplacement du manifeste met le magasin en défaillance jusqu'à sa réouverture. |
 | CD-R4 | Les limites de mémoire du mode disque ne reposent sur aucune hypothèse sur les données : ni la longueur des textes, ni le nombre de graphes, ni la répartition des clés. |
 
 ## D3.8 Vérification
@@ -93,8 +94,10 @@ atteintes ou non, comme le document 3 du projet l'a fait pour CP-08.
 | Propriété | L'index LSM à niveaux sur disque est confronté à un modèle (`BTreeSet`) sous des suites aléatoires d'opérations, avec des seuils réduits pour multiplier les fusions. |
 | Reprise | Interruption simulée à chaque étape d'une validation ; l'état rouvert est comparé à l'état attendu. |
 | Équivalence | Les tests d'intégration du magasin, les suites du W3C et le banc comparatif sont exécutés aussi en mode disque. |
-| Mémoire | Script reproductible : chargement et requêtes sous un petit budget, relevé de `VmRSS` et `VmHWM`. |
-| Non-régression | `cargo test --workspace` ; `rusted bench` en mode mémoire avant et après. |
+| Mémoire | Script reproductible (`bench/disk_memory.py`) : chargement et requêtes sous un petit budget, relevé de `VmRSS` et `VmHWM`. |
+| Non-régression | `cargo test --workspace` ; `rusted bench` en mode mémoire avant et après, comparés par `bench/compare_bench.py`. |
+
+Le détail de ce qui est vérifié, objet par objet, est au document D4, § D4.11.
 
 ## D3.9 Plates-formes
 

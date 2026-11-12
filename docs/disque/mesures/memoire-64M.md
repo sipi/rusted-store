@@ -1,6 +1,6 @@
 # Mémoire résidente en mode disque : budget de 64.0 Mio
 
-> Produit par `bench/disk_memory.py` le 2026-11-12 00:17.
+> Produit par `bench/disk_memory.py` le 2026-11-12 00:45.
 
 - Machine : Intel(R) Xeon(R) Processor @ 2.60GHz, 2 cœur(s), 3.8 Gio de mémoire, Linux x86_64.
 - Exécutable : `rusted 0.1.0`.
@@ -11,18 +11,18 @@
 
 | Phase | Mesure | Valeur | Borne | Verdict | Remarque |
 |---|---|---|---|---|---|
-| Chargement (`rusted load`) | plus haut de la mémoire résidente | 68.2 Mio | 112.0 Mio | tenue | 7972567 quads en 26.7 s (298702 quads/s) |
+| Chargement (`rusted load`) | plus haut de la mémoire résidente | 68.2 Mio | 112.0 Mio | tenue | 7972567 quads en 25.8 s (309547 quads/s) |
 | Serveur au repos | mémoire résidente après l'ouverture | 4.1 Mio | 112.0 Mio | tenue | ouverture en 22 ms |
-| Requêtes ponctuelles | mémoire résidente après 3000 requêtes, une à la fois | 52.7 Mio | 112.0 Mio | tenue | 0.23 ms par requête |
-| Requêtes ponctuelles | plus haut de la mémoire résidente | 52.7 Mio | 144.0 Mio | tenue |  |
-| Corpus du banc | mémoire résidente après 140 requêtes de 64 formes, une à la fois | 76.2 Mio | 112.0 Mio | tenue | 3 refusée(s) par le plafond par requête ou le délai |
-| Corpus du banc | plus haut de la mémoire résidente | 81.4 Mio | 144.0 Mio | tenue |  |
-| Charge : 4 clients simultanés | plus haut de la mémoire résidente pendant 20 s | 81.4 Mio | 240.0 Mio | tenue | 88789 requêtes, 4435 par seconde |
-| Charge : 4 clients simultanés | mémoire résidente ensuite | 77.0 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
-| Export complet (`GET /store`) | plus haut de la mémoire résidente | 81.4 Mio | 240.0 Mio | tenue | 909 Mio de N-Quads en 6.5 s |
-| Écritures | mémoire résidente après 300 mises à jour | 77.0 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
-| Fin des mesures | plus haut de la mémoire résidente du serveur, toutes phases | 81.4 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
-| Part fixe | serveur sur un magasin vide, au repos | 4.0 Mio |  |  |  |
-| Part fixe | le même après 200 requêtes vides | 4.0 Mio |  |  |  |
+| Requêtes ponctuelles | mémoire résidente après 3000 requêtes, une à la fois | 52.4 Mio | 112.0 Mio | tenue | 0.26 ms par requête |
+| Requêtes ponctuelles | plus haut de la mémoire résidente | 52.4 Mio | 144.0 Mio | tenue |  |
+| Corpus du banc | mémoire résidente après 140 requêtes de 64 formes, une à la fois | 78.2 Mio | 112.0 Mio | tenue | 3 refusée(s) par le plafond par requête ou le délai |
+| Corpus du banc | plus haut de la mémoire résidente | 85.8 Mio | 144.0 Mio | tenue |  |
+| Charge : 4 clients simultanés | plus haut de la mémoire résidente pendant 20 s | 85.8 Mio | 240.0 Mio | tenue | 89937 requêtes, 4495 par seconde |
+| Charge : 4 clients simultanés | mémoire résidente ensuite | 69.8 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
+| Export complet (`GET /store`) | plus haut de la mémoire résidente | 85.8 Mio | 240.0 Mio | tenue | 909 Mio de N-Quads en 6.2 s |
+| Écritures | mémoire résidente après 300 mises à jour | 70.0 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
+| Fin des mesures | plus haut de la mémoire résidente du serveur, toutes phases | 85.8 Mio | 240.0 Mio | tenue | borne au repos (112.0 Mio) tenue aussi |
+| Part fixe | serveur sur un magasin vide, au repos | 3.9 Mio |  |  |  |
+| Part fixe | le même après 200 requêtes vides | 3.9 Mio |  |  |  |
 
 **Toutes les bornes sont tenues**, pour des fichiers pesant 13.6 fois le budget.
