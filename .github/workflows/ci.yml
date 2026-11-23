@@ -1,0 +1,135 @@
+# Intégration continue : ce qui est vérifié à chaque pull request et à chaque poussée
+# sur main.
+#
+#   tests             compilation sans avertissement, tests, suites du W3C dans les deux
+#                     modes de stockage — avec la version de Rust du projet, celle
+#                     qu'épingle scripts/bootstrap-toolchain.sh ;
+#   version-minimale  le projet se compile avec la version de Rust que Cargo.toml
+#                     déclare comme minimale (rust-version).
+#
+# Les deux versions sont lues dans le dépôt (.github/actions/rust) : les changer là où
+# elles sont déclarées suffit.
+#
+# Hors de ce fichier : les campagnes longues (campagnes.yml). Non vérifiés : la mise en
+# forme (rustfmt), les lints (clippy), les performances, d'autres systèmes que Linux x86-64.
+name: Intégration continue
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Une nouvelle poussée sur une pull request annule l'exécution précédente ; les poussées
+# sur main sont toutes vérifiées.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Tests et suites du W3C
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version du projet
+        uses: ./.github/actions/rust
+
+      - name: Compilation (profil release, avertissements refusés)
+        run: cargo build --release --workspace --locked
+
+      # Avant les tests : sans les suites, `cargo test` passe en signalant que les tests
+      # de conformité sont sans objet.
+      - name: Suites de tests du W3C (téléchargement à la révision épinglée)
+        run: scripts/fetch-w3c-tests.sh
+
+      # Les bilans sont publiés en annotations : ils se lisent sur la page de l'exécution
+      # sans ouvrir les journaux.
+      - name: Tests
+        run: |
+          code=0
+          cargo test --workspace --no-fail-fast --locked 2>&1 | tee "$RUNNER_TEMP/tests.txt" || code=$?
+          bilan="$(awk '/^test result:/ { n += 1; ok += $4; ko += $6; ign += $8 }
+            END { if (n) printf "réussis : %d ; en échec : %d ; ignorés : %d", ok, ko, ign; else printf "aucun test exécuté" }' "$RUNNER_TEMP/tests.txt")"
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Tests::$bilan — $(rustc --version)"
+          else
+            echo "::error title=Tests::$bilan"
+          fi
+          exit "$code"
+
+      - name: Suites du W3C par le harnais, dans les deux modes de stockage
+        run: |
+          echec=0
+          for mode in memory disk; do
+            case "$mode" in
+              memory) titre="Suites du W3C — mode mémoire" ;;
+              disk) titre="Suites du W3C — mode disque" ;;
+            esac
+            code=0
+            target/release/rusted-testsuite --storage "$mode" --report "$RUNNER_TEMP/w3c-$mode.md" all \
+              | tee "$RUNNER_TEMP/w3c-$mode.txt" || code=$?
+            bilan="$(awk '/^TOTAL/ { printf "%d réussis, %d en échec, %d ignorés", $2, $3, $4 }' "$RUNNER_TEMP/w3c-$mode.txt")"
+            if [ -z "$bilan" ]; then
+              bilan="suites non exécutées"
+            fi
+            magasins="$(sed -n 's/^mode de stockage : disk — \([0-9]* magasins créés dans des fichiers\).*/\1/p' "$RUNNER_TEMP/w3c-$mode.txt")"
+            if [ -n "$magasins" ]; then
+              bilan="$bilan ; $magasins"
+            fi
+            if [ "$code" -eq 0 ]; then
+              echo "::notice title=$titre::$bilan"
+            else
+              echo "::error title=$titre::$bilan"
+              echec=1
+            fi
+            {
+              echo "### $titre"
+              echo
+              if [ "$mode" = disk ] && cmp -s "$RUNNER_TEMP/w3c-memory.md" "$RUNNER_TEMP/w3c-disk.md"; then
+                echo "Mêmes décomptes qu'en mode mémoire, suite par suite : $bilan."
+              elif [ -s "$RUNNER_TEMP/w3c-$mode.md" ]; then
+                cat "$RUNNER_TEMP/w3c-$mode.md"
+              else
+                echo "$bilan."
+              fi
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$echec"
+
+  version-minimale:
+    name: Version minimale de Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version minimale déclarée
+        uses: ./.github/actions/rust
+        with:
+          version: minimale
+
+      - name: Vérification de toutes les crates et de toutes les cibles
+        run: |
+          cargo check --workspace --all-targets --locked
+          echo "::notice title=Version minimale de Rust::toutes les crates et toutes les cibles se compilent avec $(rustc --version)"

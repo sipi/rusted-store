@@ -1,0 +1,45 @@
+# Installe Rust avec rustup, à une version lue dans le dépôt :
+#   projet    la version avec laquelle le projet est développé et mesuré, épinglée par
+#             scripts/bootstrap-toolchain.sh (RUST_VERSION) ;
+#   minimale  la version minimale déclarée par Cargo.toml (rust-version).
+# Les sources doivent avoir été extraites avant (actions/checkout).
+name: Chaîne d'outils Rust
+description: Installe avec rustup la version de Rust du projet, ou sa version minimale déclarée.
+
+inputs:
+  version:
+    description: "« projet » (RUST_VERSION de scripts/bootstrap-toolchain.sh) ou « minimale » (rust-version de Cargo.toml)"
+    required: false
+    default: projet
+
+runs:
+  using: composite
+  steps:
+    - name: Installation
+      shell: bash
+      env:
+        CHOIX: ${{ inputs.version }}
+      run: |
+        case "$CHOIX" in
+          projet)
+            source="RUST_VERSION de scripts/bootstrap-toolchain.sh"
+            version="$(sed -n 's/^RUST_VERSION="\(.*\)"$/\1/p' scripts/bootstrap-toolchain.sh)"
+            ;;
+          minimale)
+            source="rust-version de Cargo.toml"
+            version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+            ;;
+          *)
+            echo "::error::version inconnue : « $CHOIX » (projet ou minimale)"
+            exit 1
+            ;;
+        esac
+        if [ -z "$version" ]; then
+          echo "::error::$source : introuvable"
+          exit 1
+        fi
+        echo "Rust $version ($source)"
+        rustup toolchain install "$version" --profile minimal --no-self-update
+        rustup default "$version"
+        rustc --version
+        cargo --version

@@ -20,7 +20,7 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 | Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP), dans chacun des deux modes de stockage ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
 | Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Le mode mémoire a gardé ses performances à quelques pour cent près : requêtes ponctuelles plus lentes de 3 % environ ; parcours brut de l'index mesuré de 2 à 7 % plus lent sur une machine, sans écart sur une autre. Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
-| Tests | 334 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. |
+| Tests | 334 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. Tests et suites du W3C sont rejoués à chaque pull request par l'[intégration continue](#intégration-continue). |
 | Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
@@ -240,6 +240,22 @@ Oxigraph aux mêmes épreuves : 285 sondes de fonctionnalités, les mêmes requ�
 tirées au hasard — dont les résultats sont comparés, puis des mesures de chargement, de latence, de débit et
 d'écriture. Il demande `python3` et, à la première exécution, un accès à `pypi.org` pour installer Oxigraph.
 `bench/disk_memory.py` demande l'exécutable compilé (`cargo build --release`) et Linux.
+
+### Intégration continue
+
+Deux workflows GitHub Actions, sous Linux x86-64 ([`.github/workflows/`](.github/workflows)) :
+
+| Workflow | Quand | Ce qu'il vérifie |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | chaque pull request, chaque poussée sur `main` | compilation `release` sans avertissement ; `cargo test --workspace`, suites du W3C présentes ; les suites du W3C par le harnais, dans les deux modes de stockage ; compilation avec la version minimale de Rust que déclare `Cargo.toml` (`rust-version`) |
+| [`campagnes.yml`](.github/workflows/campagnes.yml) | chaque lundi, à la demande, et sur les pull requests qui touchent au banc ou au workflow | la campagne de reprise que `cargo test` ignore ; les essais du banc ; rusted-store, dans ses deux modes de stockage, face à Oxigraph sur 10 000 requêtes et 2 000 mises à jour tirées au hasard, avec une graine nouvelle à chaque exécution (passe rapide et graine fixe sur une pull request) |
+
+La version de Rust employée est celle qu'épingle `scripts/bootstrap-toolchain.sh` : la changer là la change
+aussi ici. Une comparaison en échec publie son rapport, le texte de chaque écart et sa graine, avec laquelle
+elle se rejoue (`scripts/benchmark.sh --only justesse --queries 10000 --updates 2000 --seed <graine>`).
+
+Ne sont pas vérifiés : la mise en forme (rustfmt) et les lints (clippy), par lesquels le code n'est jamais
+passé ; les performances, trop variables d'une machine partagée à l'autre ; d'autres systèmes que Linux x86-64.
 
 ## Limites connues
 

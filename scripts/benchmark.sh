@@ -19,8 +19,8 @@
 # Prérequis : cargo, python3 avec venv et pip (essayé avec Python 3.11 seulement, sous
 # Linux), et un accès à pypi.org à la première exécution pour installer Oxigraph.
 # Variables d'environnement :
-#   OXIGRAPH_VERSION   version d'Oxigraph à installer (défaut : 0.5.13) ; « aucune » pour
-#                      s'en passer : la justesse n'est alors pas comparée
+#   OXIGRAPH_VERSION   version d'Oxigraph à installer (défaut : 0.5.13) ; « aucune » pour s'en
+#                      passer : la justesse ne compare alors que les deux modes de rusted-store
 #   BENCH_WORK         dossier de travail (défaut : target/banc)
 #   RUSTED_BENCH_DISK_MEMORY
 #                      budget mémoire du stockage de rusted-store en mode disque

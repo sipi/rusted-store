@@ -26,6 +26,7 @@ exécutables sur les mesures de `rusted bench`.
 scripts/benchmark.sh              # passe complète : 1 million de triplets, 10 à 20 minutes
 scripts/benchmark.sh --quick      # passe rapide : 100 000 triplets, 1 à 3 minutes
 scripts/benchmark.sh --only justesse --queries 20000    # un seul volet, davantage de requêtes aléatoires
+scripts/benchmark.sh --only justesse --reference oxigraph --fail-on-differences   # pour un automate : voir « Code de sortie »
 scripts/benchmark.sh --help       # toutes les options
 ```
 
@@ -34,7 +35,8 @@ installe Oxigraph dans `target/banc/outils` (paquet `oxigraph` de PyPI, version 
 le pilote `bench/run.py`. Il faut `cargo`, `python3` avec `venv` et `pip` (le banc n'a été essayé
 qu'avec Python 3.11, sous Linux) et, à la première exécution, un accès à `pypi.org`. Sans Oxigraph
 (`OXIGRAPH_VERSION=aucune`, ou installation impossible), la complétude et les performances de
-rusted-store sont mesurées seules.
+rusted-store sont mesurées seules, et la justesse ne compare plus que ses deux modes de stockage entre
+eux.
 
 Sorties, dans `target/banc/resultats/<date>/` (ou `--out`) :
 
@@ -61,8 +63,26 @@ Options principales :
 | `--strict` | comparer les formes lexicales des littéraux, et non leurs valeurs | non |
 | `--engines`, `--reference`, `--engines-file` | choix des moteurs (voir « Ajouter un moteur ») | rusted-store, rusted-store-disque, oxigraph, oxigraph-memoire |
 | `--render resultats.json` | ne rien mesurer : réécrire le rapport à partir de mesures enregistrées | — |
+| `--fail-on-differences` | faire dire au code de sortie ce que montre le volet de justesse (voir ci-dessous) | non |
 
 Même graine, mêmes données, mêmes paramètres, mêmes requêtes aléatoires : un écart se rejoue.
+
+**Code de sortie.** Sans `--fail-on-differences`, le banc se termine par 0 dès qu'il a écrit son rapport,
+quoi que le rapport contienne : c'est lui qui se lit. Avec l'option, le code juge le volet de justesse :
+
+| Code | Sens |
+|---:|---|
+| 0 | le volet a été mené à son terme et n'a montré aucun écart |
+| 1 | au moins un écart |
+| 2 | rien n'est établi : pas de moteur de référence, volet interrompu, export d'un moteur impossible, moteur relancé en cours de route (ce qu'il a manqué n'a pas été comparé), aucune comparaison faite |
+
+Le code 2 est aussi celui d'un banc qui n'a pas pu démarrer : option invalide, moteur inconnu, aucun moteur
+disponible. Les sondes, les suites du W3C et les performances ne sont pas jugées.
+
+Le moteur de référence est Oxigraph s'il est installé ; sinon, rusted-store en mode disque, et la comparaison
+ne confronte plus que les deux modes de rusted-store. Pour exiger Oxigraph, ajouter `--reference oxigraph` : le
+banc s'arrête, code 2, si ce moteur manque. C'est ce que fait l'intégration continue du dépôt
+(`.github/workflows/campagnes.yml`).
 
 Le jeu de la comparaison de justesse est petit à dessein : les requêtes aléatoires comprennent des produits de
 motifs, dont le résultat croît bien plus vite que les données, et le client du banc garde chaque résultat en
@@ -302,12 +322,14 @@ brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise 
 ## Vérifier le banc lui-même
 
 ```sh
-python3 -m unittest discover -s bench     # 16 essais : lecture, forme canonique, isomorphisme, générateurs
+python3 -m unittest discover -s bench     # 24 essais : lecture, forme canonique, isomorphisme, générateurs, verdict
 ```
 
 La comparaison de résultats est le cœur de la confiance dans le banc : ces essais vérifient qu'elle
 reconnaît deux graphes isomorphes, distingue deux graphes qui ne le sont pas, compare les nombres par
-valeur et les autres littéraux tels qu'ils sont écrits, et que les générateurs sont déterministes.
+valeur et les autres littéraux tels qu'ils sont écrits, et que les générateurs sont déterministes. Huit
+d'entre eux portent sur le verdict de `--fail-on-differences` : un écart donne le code 1, et une
+comparaison incomplète ou vide ne passe pas pour un accord.
 
 ## Limites
 
