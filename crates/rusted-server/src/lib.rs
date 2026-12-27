@@ -192,7 +192,14 @@ impl ServerHandle {
         if self.threads.is_empty() {
             return;
         }
-        self.shared.stopping.store(true, Ordering::Relaxed);
+        // Le drapeau change sous le verrou de la file. Un fil de traitement le lit sous ce
+        // même verrou, qu'il ne rend qu'en se mettant en attente : sans cela, l'arrêt
+        // pouvait s'intercaler entre sa lecture et son attente, le réveil était perdu et
+        // `join`, plus bas, ne revenait jamais.
+        {
+            let _queue = self.shared.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.shared.stopping.store(true, Ordering::Relaxed);
+        }
         self.shared.ready.notify_all();
         // Débloque l'attente d'une connexion.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));

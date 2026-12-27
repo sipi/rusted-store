@@ -1102,3 +1102,57 @@ fn entailment_regimes() {
     // Sans inférence, le même graphe reste interrogeable.
     assert_eq!(count(&rdfs.get(&format!("/sparql?query={}&entailment=simple", encode(&query)), csv)), 1);
 }
+
+/// Arrêter le serveur au moment où un fil de traitement finit de répondre ne doit pas
+/// bloquer : l'ordre d'arrêt pouvait tomber entre l'instant où ce fil lisait « pas
+/// d'arrêt » et celui où il se mettait en attente, et [`ServerHandle::stop`] attendait
+/// alors sans fin un fil que plus rien ne réveillerait.
+///
+/// Essai statistique : l'entrelacement fautif se produisait environ une fois sur
+/// cinquante mille arrêts. Le nombre de tours par défaut tient en une seconde et ne
+/// l'atteint que rarement ; `RUSTED_STOP_ROUNDS` l'allonge (250 000 pour une preuve).
+/// Un blocage est rendu en échec, non en attente sans fin.
+#[test]
+fn stopping_right_after_a_reply_does_not_hang() {
+    const CLIENTS: usize = 2;
+    let rounds: usize = std::env::var("RUSTED_STOP_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500).max(1);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for client in 0..CLIENTS {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for round in 0..rounds {
+                let options = ServerOptions { threads: 2, ..Default::default() };
+                let server = Server::bind(Store::new(), "127.0.0.1:0", options).unwrap().spawn().unwrap();
+                let mut stream = TcpStream::connect(server.address()).unwrap();
+                stream.write_all(b"GET /sparql?query=ASK%20%7B%7D HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+                let mut response = Vec::new();
+                let _ = stream.read_to_end(&mut response);
+                assert!(response.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&response));
+                drop(stream);
+                sender.send((client, round, false)).unwrap();
+                server.stop();
+                sender.send((client, round, true)).unwrap();
+            }
+        });
+    }
+    drop(sender);
+    // Dernier arrêt entrepris par chaque client, et s'il est revenu.
+    let mut last = [(0, true); CLIENTS];
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(20)) {
+            Ok((client, round, stopped)) => last[client] = (round, stopped),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let blocked: Vec<String> = last
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, stopped))| !stopped)
+                    .map(|(client, (round, _))| format!("client {client}, tour {round}"))
+                    .collect();
+                panic!("arrêt du serveur bloqué depuis 20 s : {}", blocked.join(" ; "));
+            }
+        }
+    }
+    // Tous les clients sont allés au bout : aucun n'a échoué en route.
+    assert!(last.iter().all(|&(round, stopped)| stopped && round + 1 == rounds), "{last:?}");
+}
