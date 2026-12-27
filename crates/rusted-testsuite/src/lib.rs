@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod entailment_tests;
 pub mod isomorphism;
 pub mod manifest;
 pub mod protocol_tests;

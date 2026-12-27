@@ -13,6 +13,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusted-inference"
+version = "0.1.0"
+dependencies = [
+ "rusted-io",
+ "rusted-model",
+]
+
+[[package]]
 name = "rusted-io"
 version = "0.1.0"
 dependencies = [
@@ -60,6 +68,7 @@ dependencies = [
 name = "rusted-testsuite"
 version = "0.1.0"
 dependencies = [
+ "rusted-inference",
  "rusted-io",
  "rusted-model",
  "rusted-server",
