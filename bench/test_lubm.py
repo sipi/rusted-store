@@ -41,7 +41,7 @@ class LubmTest(unittest.TestCase):
         )
         self.assertEqual(len(schema), expected)
         self.assertTrue(all(any(word in line for word in ("subClassOf", "subPropertyOf", "domain", "range")) for line in schema))
-        self.assertFalse(any("owl#" in line.split()[1] for line in lines if "/onto/univ-bench.owl#" not in line.split()[1] and "22-rdf-syntax-ns#type" not in line.split()[1] and "rdf-schema#" not in line.split()[1]))
+        self.assertFalse(any("http://www.w3.org/2002/07/owl#" in line for line in lines), "aucune construction OWL")
 
     def test_data_states_only_the_most_specific_classes(self):
         _, lines = generate(1)

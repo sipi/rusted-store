@@ -208,6 +208,8 @@ impl TermTable {
             Entry::Triple([s, p, o]) => {
                 format!("<<( {} {} {} )>>", self.describe(*s), self.describe(*p), self.describe(*o))
             }
+            // Un témoin : il tient lieu des valeurs d'un type que le graphe ne nomme pas.
+            Entry::Witness(_) => "toute valeur que le graphe ne nomme pas".to_owned(),
             _ => self.decode(term).map(|term| term.to_string()).unwrap_or_default(),
         }
     }

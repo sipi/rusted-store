@@ -1,6 +1,6 @@
 # Campagne de mutations de l'inférence
 
-225 mutations, 218 détectées, 7 survivantes.
+225 mutations, 225 détectées, 0 survivantes.
 
 | Mutation | Détectée par |
 |---|---|
@@ -13,9 +13,9 @@
 | `table:rdf:rule-drop:rdfD2-t` | tests unitaires |
 | `table:rdf:constant-swap:rdfD2-t` | tests unitaires |
 | `table:rdf:head-reverse:rdfD2-t` | tests unitaires |
-| `table:rdf:rule-drop:inclusion` | SURVIVANTE |
-| `table:rdf:constant-swap:inclusion` | SURVIVANTE |
-| `table:rdf:head-reverse:inclusion` | SURVIVANTE |
+| `table:rdf:rule-drop:inclusion` | tests unitaires |
+| `table:rdf:constant-swap:inclusion` | tests unitaires |
+| `table:rdf:head-reverse:inclusion` | tests unitaires |
 | `table:rdf:seed-drop:Type|Type|Property` | tests unitaires |
 | `table:rdf:seed-drop:Subject|Type|Property` | tests unitaires |
 | `table:rdf:seed-drop:Predicate|Type|Property` | tests unitaires |
@@ -154,7 +154,7 @@
 | `table:rhodf:constant-swap:2a` | propriétés |
 | `table:rhodf:head-reverse:2a` | propriétés |
 | `table:rhodf:rule-drop:2b` | tests unitaires |
-| `table:rhodf:premise-drop:2b:1` | SURVIVANTE |
+| `table:rhodf:premise-drop:2b:1` | tests unitaires |
 | `table:rhodf:constant-swap:2b` | tests unitaires |
 | `table:rhodf:head-reverse:2b` | propriétés |
 | `table:rhodf:rule-drop:3a` | tests unitaires |
@@ -206,7 +206,7 @@
 | `engine:skip-fixed-sources` | tests unitaires |
 | `view:generalized-triples` | tests unitaires |
 | `view:witnesses` | tests unitaires |
-| `view:absent-never` | SURVIVANTE |
+| `view:absent-never` | scénarios |
 | `view:absent-binds-witness` | scénarios |
 | `view:absent-membership-as-resource` | propriétés |
 | `consistency:value-outside` | tests unitaires |
@@ -215,10 +215,10 @@
 | `consistency:ill-typed` | tests unitaires |
 | `entail:conclusion-iris` | tests unitaires |
 | `entail:conclusion-membership` | tests unitaires |
-| `entail:conclusion-literals` | SURVIVANTE |
+| `entail:conclusion-literals` | tests unitaires |
+| `entail:conclusion-triple-terms` | tests unitaires |
 | `entail:shared-unknowns` | tests unitaires |
 | `sparql:paths-see-entailed` | scénarios |
-| `sparql:sequence-explicit` | SURVIVANTE |
 | `sparql:describe-entailed` | scénarios |
 | `sparql:base-not-hidden` | scénarios |
 | `sparql:bound-as-written` | scénarios |

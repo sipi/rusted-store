@@ -22,6 +22,25 @@
 //! # Ok::<(), rusted_store::Error>(())
 //! ```
 //!
+//! ## Inférence
+//!
+//! Sur option, une requête trouve aussi les triplets qui découlent du graphe selon RDFS
+//! (voir [`Entailment`] et `docs/inference/`) ; ils ne sont jamais stockés.
+//!
+//! ```
+//! use rusted_store::{Entailment, QueryOptions, QueryResults, RdfFormat, Store};
+//!
+//! let store = Store::new();
+//! let data = "@prefix : <http://example.org/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+//!     :Article rdfs:subClassOf :Publication . :livre a :Article .";
+//! store.load_str(data, RdfFormat::Turtle, &Default::default())?;
+//! let query = "ASK { <http://example.org/livre> a <http://example.org/Publication> }";
+//! assert_eq!(store.query(query)?, QueryResults::Boolean(false));
+//! let rdfs = QueryOptions { entailment: Some(Entailment::Rdfs), ..Default::default() };
+//! assert_eq!(store.query_with(query, &rdfs)?, QueryResults::Boolean(true));
+//! # Ok::<(), rusted_store::Error>(())
+//! ```
+//!
 //! Un [`Store`] se clone à coût constant et se partage entre fils d'exécution. Les
 //! lectures (requêtes, exports) travaillent sur un instantané et ne bloquent jamais ;
 //! les écritures (chargements, mises à jour) sont atomiques et se succèdent une à une.

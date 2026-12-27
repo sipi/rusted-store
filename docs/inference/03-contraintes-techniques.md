@@ -68,7 +68,7 @@
 |---|---|
 | CI-R1 | Aucune donnée ne peut faire boucler le calcul : les règles ne créent pas de termes, la fermeture est finie. |
 | CI-R2 | Aucune donnée ne peut épuiser la mémoire du processus : le plafond CI-L1 s'applique pendant le calcul. |
-| CI-R3 | Une lecture en échec du mode disque pendant le calcul fait échouer la requête, comme sans inférence ; une fermeture calculée dans ces conditions n'est pas gardée. |
+| CI-R3 | Une lecture en échec du mode disque pendant le calcul fait échouer la requête, comme sans inférence. Le magasin refuse ensuite toute requête jusqu'à sa réouverture, qui abandonne les fermetures gardées : une fermeture calculée dans ces conditions ne sert jamais. |
 | CI-R4 | Un graphe incohérent n'est jamais interrogé silencieusement (EF-INF-COH-02). |
 
 ## I3.7 Vérification

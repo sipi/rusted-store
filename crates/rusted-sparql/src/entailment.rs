@@ -501,7 +501,8 @@ fn describe(dict: &TermDict<'_>, private: &PrivateTerms, term: Id) -> String {
             return format!("<{text}>");
         }
         if id::is_bnode(term) {
-            return "une valeur du type".to_owned();
+            // Un témoin : il tient lieu des valeurs d'un type que le graphe ne nomme pas.
+            return "toute valeur que le graphe ne nomme pas".to_owned();
         }
     }
     dict.decode(term).map(|term| term.to_string()).unwrap_or_else(|| "?".to_owned())

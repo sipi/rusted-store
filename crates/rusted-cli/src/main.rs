@@ -97,7 +97,9 @@ Options des commandes query, update, dump et serve :
                              « entailment ».
   --entailment-memory <octets>
                              Plafond de la mémoire des triplets déduits (suffixes K, M,
-                             G ; défaut : 1G). Au-delà, la requête échoue.
+                             G ; défaut : 1G). Au-delà, la requête échoue. Avec 0, aucune
+                             requête sous inférence n'aboutit : c'est la façon d'interdire
+                             l'inférence aux clients d'un serveur.
   --entailment-inconsistent <conduite>
                              Un graphe peut être incohérent (un littéral mal formé, une
                              ressource rangée dans deux types de données disjoints).

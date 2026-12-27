@@ -40,12 +40,12 @@ impl Contradiction {
                 format!("le littéral {} n'est pas une forme valide de son type de données", describe(literal))
             }
             Contradiction::ValueOutside { term, datatype } => format!(
-                "{} est rangé dans le type <{}>, dont l'espace de valeurs ne le contient pas",
+                "{} se trouve rangé dans le type <{}>, dont l'espace de valeurs ne le contient pas",
                 describe(term),
                 datatype.iri()
             ),
             Contradiction::DisjointTypes { term, first, second } => format!(
-                "{} est rangé à la fois dans <{}> et dans <{}>, qui n'ont aucune valeur commune",
+                "{} se trouve à la fois dans le type <{}> et dans le type <{}>, qui n'ont aucune valeur commune",
                 describe(term),
                 first.iri(),
                 second.iri()
