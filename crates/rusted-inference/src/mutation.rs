@@ -58,10 +58,10 @@ mod enabled {
         "entail:conclusion-iris",
         "entail:conclusion-membership",
         "entail:conclusion-literals",
+        "entail:conclusion-triple-terms",
         "entail:shared-unknowns",
         // Jonction SPARQL.
         "sparql:paths-see-entailed",
-        "sparql:sequence-explicit",
         "sparql:describe-entailed",
         "sparql:base-not-hidden",
         "sparql:bound-as-written",

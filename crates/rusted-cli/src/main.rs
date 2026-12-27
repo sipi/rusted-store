@@ -202,6 +202,8 @@ Exécute une requête SPARQL et écrit ses résultats sur la sortie standard.
   --memory-limit <octets>   plafond de la mémoire de travail de la requête, analyse
                             comprise (suffixes K, M, G ; par défaut : aucun)
   --allow-network           autorise SERVICE vers des points d'accès http://
+  --entailment-stats        affiche, sur la sortie d'erreur, le coût de l'inférence :
+                            triplets déduits, tours, durée, mémoire
 ", entailment_options_help!(), storage_options_help!()),
         "update" => concat!("\
 Usage : rusted update [options] [<mise à jour>]
@@ -705,7 +707,7 @@ fn mebibytes(bytes: u64) -> String {
 fn query(raw: &[String]) -> Result<(), Failure> {
     let valued =
         with_query_options(&["location", "data", "file", "results-format", "output", "base", "timeout", "memory-limit"]);
-    let arguments = Arguments::parse(raw, &valued, &["allow-network"])?;
+    let arguments = Arguments::parse(raw, &valued, &["allow-network", "entailment-stats"])?;
     let text = operation_text(&arguments, "requête")?;
     let base = arguments.value("base")?.map(str::to_owned);
     let options = QueryOptions {
@@ -744,6 +746,21 @@ fn query(raw: &[String]) -> Result<(), Failure> {
                 Some(name) => writable(rdf_format(name)?)?,
             };
             store.write_query_graph(&query, &options, format, out)?;
+        }
+    }
+    if arguments.flag("entailment-stats") {
+        for stats in store.entailment_stats() {
+            let graphs: Vec<String> = stats.graphs.iter().map(ToString::to_string).collect();
+            eprintln!(
+                "inférence {} sur {} : {} triplets déduits, plus {} de la base du régime ; {} tours, {:.3} s, {}",
+                stats.regime,
+                if graphs.is_empty() { "un graphe vide".to_owned() } else { graphs.join(" + ").replace("DEFAULT", "le graphe par défaut") },
+                stats.derived,
+                stats.base,
+                stats.rounds,
+                stats.duration.as_secs_f64(),
+                mebibytes(stats.bytes)
+            );
         }
     }
     Ok(())

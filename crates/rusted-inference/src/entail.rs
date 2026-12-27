@@ -98,6 +98,7 @@ impl GraphClosure {
         let mut goal = Goal { triples: Vec::new(), unknowns: 0, satisfiable: true };
         let mut unknowns: HashMap<String, usize> = HashMap::new();
         let mut named: Vec<Term> = Vec::new();
+        let mut quoted: Vec<Term> = Vec::new();
         let known_ill_typed = table.ill_typed().len();
         for triple in conclusion {
             let subject = match &triple.subject {
@@ -106,7 +107,7 @@ impl GraphClosure {
             };
             let predicate = model::Term::NamedNode(triple.predicate.clone());
             let slots = [&subject, &predicate, &triple.object]
-                .map(|term| slot(&mut table, term, &mut unknowns, &mut named));
+                .map(|term| slot(&mut table, term, &mut unknowns, &mut named, &mut quoted));
             goal.triples.push(slots);
         }
         goal.unknowns = unknowns.len();
@@ -144,8 +145,37 @@ impl GraphClosure {
         }
         seed.retain(|triple| !explicit.contains(triple));
         let mut derived = TripleSet::from_triples(seed);
-        let stats =
-            Saturation { rules: &theory.rules, terms: &table, fixed: &[&explicit], ordinary: false }.run_to_completion(&mut derived);
+        let saturation = Saturation { rules: &theory.rules, terms: &table, fixed: &[&explicit], ordinary: false };
+        let mut stats = saturation.run_to_completion(&mut derived);
+        // Grdfs14 pour les termes-triplets que la conclusion nomme et que les prémisses
+        // ignorent : un tel terme dénote — et c'est alors une proposition — dès que son
+        // prédicat est une propriété et que son sujet et son objet sont des ressources.
+        // (La norme range d'office dans rdfs:Resource tout terme de la conclusion ; pour
+        // un terme-triplet dont le prédicat n'est pas connu comme propriété, ce serait
+        // affirmer qu'il dénote, ce que rien n'établit.)
+        if regime == Regime::Rdfs && !crate::mutation::is("entail:conclusion-triple-terms") {
+            let word = |word: crate::vocab::V| theory.vocabulary.get(word);
+            let (ty, proposition) = (word(crate::vocab::V::Type), word(crate::vocab::V::Proposition));
+            loop {
+                let present = |triple: Triple| explicit.contains(&triple) || derived.contains(&triple);
+                let propositions: Vec<Triple> = quoted
+                    .iter()
+                    .filter_map(|&term| {
+                        let [s, p, o] = table.triple(term)?;
+                        let denotes = present([p, ty, word(crate::vocab::V::Property)])
+                            && present([s, ty, word(crate::vocab::V::Resource)])
+                            && present([o, ty, word(crate::vocab::V::Resource)]);
+                        (denotes && !present([term, ty, proposition])).then_some([term, ty, proposition])
+                    })
+                    .collect();
+                if derived.insert_all(propositions) == 0 {
+                    break;
+                }
+                let more = saturation.run_to_completion(&mut derived);
+                stats.rounds += more.rounds;
+                stats.added += more.added;
+            }
+        }
         let contradiction = ill_typed
             .map(|literal| Contradiction::IllTyped { literal })
             .or_else(|| consistency::check(&theory, &[&explicit, &derived], &table));
@@ -259,12 +289,14 @@ impl GraphClosure {
     }
 }
 
-/// Convertit un terme du graphe conclu ; relève dans `named` ses IRI et ses littéraux.
+/// Convertit un terme du graphe conclu ; relève dans `named` ses IRI et ses littéraux,
+/// dans `quoted` ses termes-triplets sans inconnue.
 fn slot(
     table: &mut TermTable,
     term: &model::Term,
     unknowns: &mut HashMap<String, usize>,
     named: &mut Vec<Term>,
+    quoted: &mut Vec<Term>,
 ) -> Slot {
     match term {
         model::Term::BlankNode(blank) => {
@@ -289,9 +321,12 @@ fn slot(
                 model::Subject::BlankNode(blank) => model::Term::BlankNode(blank.clone()),
             };
             let predicate = model::Term::NamedNode(triple.predicate.clone());
-            let parts = [&subject, &predicate, &triple.object].map(|part| slot(table, part, unknowns, named));
+            let parts = [&subject, &predicate, &triple.object].map(|part| slot(table, part, unknowns, named, quoted));
             if let [Slot::Term(s), Slot::Term(p), Slot::Term(o)] = parts {
-                Slot::Term(table.triple_term([s, p, o]))
+                // Les termes-triplets intérieurs ont été relevés avant celui-ci.
+                let term = table.triple_term([s, p, o]);
+                quoted.push(term);
+                Slot::Term(term)
             } else {
                 Slot::Triple(Box::new(parts))
             }

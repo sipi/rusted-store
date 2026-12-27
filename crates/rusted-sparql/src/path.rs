@@ -5,11 +5,13 @@
 //! couple une seule fois), obtenue par un parcours du graphe avec marquage des nœuds
 //! atteints.
 //!
-//! Sous un régime d'inférence, seules les formes que la spécification ramène à des
-//! motifs de triplets — une propriété, son inverse, une séquence — voient les triplets
-//! déduits. Les autres opérateurs (`?`, `*`, `+`, alternative, ensemble nié), et tout
-//! ce qu'ils contiennent, parcourent les triplets explicites, comme le prévoit
-//! *SPARQL 1.1 Entailment Regimes* (§ 10).
+//! Sous un régime d'inférence, ces chemins parcourent les triplets **explicites**, comme
+//! le prévoit *SPARQL 1.1 Entailment Regimes* (§ 10). Les formes que la spécification
+//! ramène à des motifs de triplets — une propriété, son inverse, une séquence — ne
+//! parviennent pas jusqu'ici : l'analyseur les a déjà traduites en motifs de triplets,
+//! qui, eux, voient les triplets déduits. Ne restent que les chemins dont l'opérateur de
+//! tête est `?`, `*`, `+`, une alternative ou un ensemble nié, avec tout ce qu'ils
+//! contiennent.
 
 use crate::error::EvalError;
 use crate::eval::cost::{self, NODE_LIST_ENTRY};
@@ -30,10 +32,6 @@ impl Evaluator<'_> {
     /// longueur nulle part d'un tel terme même s'il est absent du graphe, alors qu'une
     /// variable, même déjà liée par le reste de la requête, ne parcourt que les nœuds
     /// du graphe (§ 18.5 : `ZeroOrOnePath`, `ZeroOrMorePath`).
-    ///
-    /// `inferred` : le chemin est, à cet endroit, un motif de triplets au sens de la
-    /// spécification ; ses propriétés voient les triplets déduits. Il ne l'est plus
-    /// sous un opérateur `?`, `*`, `+`, une alternative ou un ensemble nié.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn eval_path(
         &self,
@@ -43,34 +41,30 @@ impl Evaluator<'_> {
         s_term: bool,
         o_term: bool,
         graph: ActiveGraph,
-        inferred: bool,
         f: EmitPair<'_>,
     ) -> Result<bool, EvalError> {
         match path {
-            PPath::Link(p) if inferred || mutation::is("sparql:paths-see-entailed") => {
+            PPath::Link(p) if mutation::is("sparql:paths-see-entailed") => {
                 self.scan(graph, s, *p, o, s_term, o_term, &mut |[qs, _, qo]| f(qs, qo))
             }
             PPath::Link(p) => self.scan_explicit(graph, s, *p, o, &mut |[qs, _, qo]| f(qs, qo)),
-            PPath::Inverse(inner) => {
-                self.eval_path(inner, o, s, o_term, s_term, graph, inferred, &mut |x, y| f(y, x))
-            }
+            PPath::Inverse(inner) => self.eval_path(inner, o, s, o_term, s_term, graph, &mut |x, y| f(y, x)),
             PPath::Sequence(first, second) => {
-                let inferred = inferred && !mutation::is("sparql:sequence-explicit");
                 // Le nœud intermédiaire est une variable.
                 if s != id::NONE || o == id::NONE {
-                    self.eval_path(first, s, id::NONE, s_term, false, graph, inferred, &mut |x, middle| {
-                        self.eval_path(second, middle, o, false, o_term, graph, inferred, &mut |_, y| f(x, y))
+                    self.eval_path(first, s, id::NONE, s_term, false, graph, &mut |x, middle| {
+                        self.eval_path(second, middle, o, false, o_term, graph, &mut |_, y| f(x, y))
                     })
                 } else {
                     // Seul l'objet est connu : on remonte depuis la fin.
-                    self.eval_path(second, id::NONE, o, false, o_term, graph, inferred, &mut |middle, y| {
-                        self.eval_path(first, id::NONE, middle, s_term, false, graph, inferred, &mut |x, _| f(x, y))
+                    self.eval_path(second, id::NONE, o, false, o_term, graph, &mut |middle, y| {
+                        self.eval_path(first, id::NONE, middle, s_term, false, graph, &mut |x, _| f(x, y))
                     })
                 }
             }
             PPath::Alternative(left, right) => {
-                Ok(self.eval_path(left, s, o, s_term, o_term, graph, false, &mut *f)?
-                    && self.eval_path(right, s, o, s_term, o_term, graph, false, f)?)
+                Ok(self.eval_path(left, s, o, s_term, o_term, graph, &mut *f)?
+                    && self.eval_path(right, s, o, s_term, o_term, graph, f)?)
             }
             PPath::Negated { forward, backward } => {
                 if !forward.is_empty() || backward.is_empty() {
@@ -94,7 +88,7 @@ impl Evaluator<'_> {
                         return f(s, o);
                     }
                     let mut found = false;
-                    self.eval_path(inner, s, o, s_term, o_term, graph, false, &mut |_, _| {
+                    self.eval_path(inner, s, o, s_term, o_term, graph, &mut |_, _| {
                         found = true;
                         Ok(false)
                     })?;
@@ -109,7 +103,7 @@ impl Evaluator<'_> {
                             return Ok(false);
                         }
                     }
-                    self.eval_path(inner, s, id::NONE, s_term, false, graph, false, &mut |_, y| {
+                    self.eval_path(inner, s, id::NONE, s_term, false, graph, &mut |_, y| {
                         if seen.insert(y) {
                             memory.grow(cost::ID_SET_ENTRY)?;
                             f(s, y)
@@ -127,7 +121,7 @@ impl Evaluator<'_> {
                             return Ok(false);
                         }
                     }
-                    self.eval_path(inner, id::NONE, o, false, o_term, graph, false, &mut |x, _| {
+                    self.eval_path(inner, id::NONE, o, false, o_term, graph, &mut |x, _| {
                         if seen.insert(x) {
                             memory.grow(cost::ID_SET_ENTRY)?;
                             f(x, o)
@@ -144,7 +138,7 @@ impl Evaluator<'_> {
                     }
                     let mut seen: FastSet<(Id, Id)> = FastSet::default();
                     let mut memory = self.reservation();
-                    self.eval_path(inner, id::NONE, id::NONE, false, false, graph, false, &mut |x, y| {
+                    self.eval_path(inner, id::NONE, id::NONE, false, false, graph, &mut |x, y| {
                         if x != y && seen.insert((x, y)) {
                             memory.grow(cost::PAIR_SET_ENTRY)?;
                             f(x, y)
@@ -173,7 +167,7 @@ impl Evaluator<'_> {
                             let mut seen = FastSet::default();
                             let mut starts = Vec::new();
                             let mut memory = self.reservation();
-                            self.eval_path(inner, id::NONE, id::NONE, false, false, graph, false, &mut |x, _| {
+                            self.eval_path(inner, id::NONE, id::NONE, false, false, graph, &mut |x, _| {
                                 if seen.insert(x) {
                                     starts.push(x);
                                     memory.grow(cost::ID_SET_ENTRY + NODE_LIST_ENTRY)?;
@@ -246,7 +240,7 @@ impl Evaluator<'_> {
             next.clear();
             let (from, to) = if reverse { (id::NONE, node) } else { (node, id::NONE) };
             // À chaque pas, le nœud de départ est un terme connu.
-            self.eval_path(step, from, to, !reverse, reverse, graph, false, &mut |x, y| {
+            self.eval_path(step, from, to, !reverse, reverse, graph, &mut |x, y| {
                 next.push(if reverse { x } else { y });
                 memory.track_capacity(&mut next_charged, next.capacity(), std::mem::size_of::<Id>())?;
                 Ok(true)

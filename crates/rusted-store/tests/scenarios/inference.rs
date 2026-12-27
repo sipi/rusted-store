@@ -259,6 +259,30 @@ fn each_graph_is_closed_separately() {
     let mut distinct = found.clone();
     distinct.dedup();
     assert_eq!(found, distinct);
+    // Une IRI que le magasin connaît — elle sert dans un autre graphe — mais absente du
+    // graphe actif y est une ressource comme toute IRI, sans plus : rien de ce que
+    // l'autre graphe en dit ne vaut ici, et aucune variable ne la prend pour valeur.
+    load(&store, "ex:ailleurs ex:p ex:y ; rdf:type ex:Chose . rdf:_5 rdfs:label \"cinq\" .", Some("http://example.org/b.rdf"));
+    let in_a = |pattern: &str| format!("GRAPH <http://example.org/a.rdf> {{ {pattern} }}");
+    let in_b = |pattern: &str| format!("GRAPH <http://example.org/b.rdf> {{ {pattern} }}");
+    assert!(ask(&store, Entailment::Rdfs, &format!("ASK {{ {} }}", in_a("ex:ailleurs rdf:type rdfs:Resource"))));
+    assert_eq!(rows(&store, Entailment::Rdfs, &format!("SELECT ?p ?o WHERE {{ {} }}", in_a("ex:ailleurs ?p ?o"))), ["rdf:type rdfs:Resource"]);
+    assert_eq!(count(&store, Entailment::Rdfs, &in_a("?x rdf:type rdfs:Resource . FILTER(?x = ex:ailleurs)")), 0);
+    assert_eq!(count(&store, Entailment::Rdfs, &in_b("?x rdf:type rdfs:Resource . FILTER(?x = ex:ailleurs)")), 1);
+    assert!(!ask(&store, Entailment::Rdfs, &format!("ASK {{ {} }}", in_a("ex:ailleurs rdf:type ex:Chose"))));
+    // De même pour un rdf:_n : présent dans b, il y est rendu ; absent de a, il n'y est
+    // que la propriété d'appartenance que tout rdf:_n est.
+    let membership = "?x rdf:type rdfs:ContainerMembershipProperty";
+    assert_eq!(rows(&store, Entailment::Rdfs, &format!("SELECT ?x WHERE {{ {} }}", in_b(membership))), ["rdf:_5"]);
+    assert_eq!(count(&store, Entailment::Rdfs, &in_a(membership)), 0);
+    assert!(ask(&store, Entailment::Rdfs, &format!("ASK {{ {} }}", in_a("rdf:_5 rdfs:subPropertyOf rdfs:member"))));
+    assert!(!ask(&store, Entailment::Rdfs, &format!("ASK {{ {} }}", in_a("rdf:_5 rdfs:label ?l"))));
+    assert!(ask(&store, Entailment::Rdf, &format!("ASK {{ {} }}", in_a("rdf:_5 rdf:type rdf:Property"))));
+    assert!(!ask(&store, Entailment::Rdf, &format!("ASK {{ {} }}", in_a("ex:ailleurs rdf:type rdf:Property"))));
+    // Une IRI dont le dernier triplet a été supprimé reste au dictionnaire, non au graphe.
+    store.update(&format!("{PREFIXES}DELETE WHERE {{ GRAPH <http://example.org/b.rdf> {{ ex:ailleurs ?p ?o }} }}")).unwrap();
+    assert_eq!(count(&store, Entailment::Rdfs, &in_b("?x rdf:type rdfs:Resource . FILTER(?x = ex:ailleurs)")), 0);
+    assert_eq!(rows(&store, Entailment::Rdfs, &format!("SELECT ?p ?o WHERE {{ {} }}", in_b("ex:ailleurs ?p ?o"))), ["rdf:type rdfs:Resource"]);
 }
 
 /// § 10 : les chemins qui se ramènent à des motifs de triplets voient les triplets

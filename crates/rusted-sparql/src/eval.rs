@@ -918,7 +918,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(true);
                 };
                 let (s_term, o_term) = (matches!(s, PTerm::Const(_)), matches!(o, PTerm::Const(_)));
-                self.eval_path(path, sv, ov, s_term, o_term, cx.graph, true, &mut |ps, po| {
+                self.eval_path(path, sv, ov, s_term, o_term, cx.graph, &mut |ps, po| {
                     let mut trail = Trail::new();
                     let matched = (sv != id::NONE || self.bind(s, ps, row, &mut trail))
                         && (ov != id::NONE || self.bind(o, po, row, &mut trail));

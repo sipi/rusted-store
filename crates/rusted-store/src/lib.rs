@@ -373,6 +373,24 @@ pub struct Stats {
     pub disk: Option<DiskStats>,
 }
 
+/// Mesures d'une fermeture : les triplets déduits d'un graphe sous un régime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntailmentStats {
+    /// Graphes dont la fusion a été complétée (le plus souvent un seul).
+    pub graphs: Vec<GraphName>,
+    pub regime: Entailment,
+    /// Triplets déduits propres au graphe.
+    pub derived: usize,
+    /// Triplets de la base du régime (la fermeture du graphe vide), partagée.
+    pub base: usize,
+    /// Tours du point fixe.
+    pub rounds: usize,
+    /// Durée du calcul.
+    pub duration: Duration,
+    /// Mémoire occupée, en octets (hors base).
+    pub bytes: u64,
+}
+
 /// Préfixes proposés par défaut aux sorties Turtle et TriG.
 pub const DEFAULT_PREFIXES: [(&str, &str); 3] = [
     ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
@@ -1118,6 +1136,31 @@ impl Store {
     /// plafond ([`StoreOptions::entailment_memory`]).
     pub fn entailment_memory(&self) -> (u64, u64) {
         (self.inference.budget.used(), self.inference.budget.limit())
+    }
+
+    /// Mesures des fermetures gardées en mémoire : une par graphe (ou fusion de graphes)
+    /// interrogé sous inférence depuis la dernière modification du magasin.
+    pub fn entailment_stats(&self) -> Vec<EntailmentStats> {
+        let snapshot = self.storage.snapshot();
+        let cache = self.inference.lock();
+        let mut stats: Vec<EntailmentStats> = cache
+            .closures
+            .iter()
+            .map(|(key, closure)| {
+                let measures = closure.stats();
+                EntailmentStats {
+                    graphs: key.graphs.iter().filter_map(|&graph| snapshot.dictionary().decode_graph(graph)).collect(),
+                    regime: key.regime,
+                    derived: measures.derived,
+                    base: measures.base,
+                    rounds: measures.rounds,
+                    duration: Duration::from_micros(measures.micros),
+                    bytes: closure.bytes(),
+                }
+            })
+            .collect();
+        stats.sort_by(|a, b| (a.regime, &a.graphs).cmp(&(b.regime, &b.graphs)));
+        stats
     }
 
     // ----- administration --------------------------------------------------------

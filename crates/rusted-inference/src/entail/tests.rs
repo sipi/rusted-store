@@ -160,6 +160,21 @@ fn rdfs_axioms_hold_for_terms_the_graph_does_not_mention() {
     entailed(Regime::Rdfs, everything, "rdfs:Proposition rdf:type ex:R . rdfs:Resource rdf:type ex:R . rdf:List rdf:type ex:R .");
     not_entailed(Regime::Rdfs, everything, "rdf:Statement rdf:type ex:R .");
     not_entailed(Regime::Rdfs, everything, "rdfs:Container rdf:type ex:R .");
+    // Un littéral ou un terme-triplet que seule la conclusion nomme désigne lui aussi une
+    // ressource : si toute ressource est une classe, il est sous-classe de lui-même.
+    let classes = "rdfs:Resource rdfs:subClassOf rdfs:Class . ex:u ex:b ex:v .";
+    entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf \"zzz\" .");
+    entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf \"zzz\"@fr .");
+    not_entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf \"zzz\"^^ex:dt .");
+    not_entailed(Regime::Rdfs, classes, "ex:autre rdfs:subClassOf \"zzz\" .");
+    not_entailed(Regime::Rdfs, "ex:u ex:b ex:v .", "_:x rdfs:subClassOf \"zzz\" .");
+    entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf <<( ex:a ex:b ex:c )>> .");
+    entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf <<( ex:a ex:b <<( ex:d ex:b \"e\" )>> )>> .");
+    // … à condition de dénoter : son prédicat doit être une propriété.
+    not_entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf <<( ex:a ex:inconnue ex:c )>> .");
+    not_entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf <<( ex:a ex:b <<( ex:d ex:inconnue ex:e )>> )>> .");
+    not_entailed(Regime::Rdfs, classes, "_:x rdfs:subClassOf <<( ex:a ex:b \"e\"^^ex:dt )>> .");
+    not_entailed(Regime::Rdfs, "rdfs:Resource rdfs:subClassOf rdfs:Class .", "_:x rdfs:subClassOf <<( ex:a ex:b ex:c )>> .");
     // Une IRI jamais vue hérite de ce que le graphe dit de toute ressource.
     let all = "rdfs:Resource rdfs:subClassOf ex:Tout . rdf:type rdfs:subPropertyOf ex:q .";
     entailed(Regime::Rdfs, all, "ex:jamaisVu rdf:type ex:Tout . ex:jamaisVu ex:q rdfs:Resource .");
@@ -244,6 +259,10 @@ fn recognized_datatypes_identify_values() {
     // Un terme rangé dans un type l'est dans les types qui le contiennent.
     check(Regime::Rdfs, "ex:p rdfs:range xsd:int . ex:a ex:p ex:b .", "ex:b rdf:type xsd:integer . ex:b rdf:type xsd:decimal .", true);
     check(Regime::Rdfs, "ex:p rdfs:range xsd:integer . ex:a ex:p ex:b .", "ex:b rdf:type xsd:int .", false);
+    // … sous RDF aussi, où seul un typage explicite range un terme dans un type.
+    check(Regime::Rdf, "ex:b rdf:type xsd:int .", "ex:b rdf:type xsd:integer . ex:b rdf:type xsd:decimal .", true);
+    check(Regime::Rdf, "ex:b rdf:type xsd:integer .", "ex:b rdf:type xsd:int .", false);
+    check(Regime::Rdf, "ex:b rdfs:subClassOf xsd:int .", "ex:b rdf:type xsd:integer .", false);
     // L'inclusion des espaces de valeurs n'est pas une relation de sous-classe.
     check(Regime::Rdfs, "", "xsd:int rdfs:subClassOf xsd:integer .", false);
 }
@@ -271,6 +290,12 @@ fn rho_df_follows_its_own_table() {
     let lifted = "rdf:type rdfs:subPropertyOf ex:q . ex:q rdfs:domain ex:X . ex:a ex:p ex:b .";
     not_entailed(Regime::RhoDf, lifted, "ex:a rdf:type ex:X .");
     entailed(Regime::Rdfs, lifted, "ex:a rdf:type ex:X .");
+    // Un triplet de ρdf a une IRI pour prédicat : une sur-propriété anonyme ou littérale
+    // ne devient jamais prédicat.
+    for graph in ["ex:a rdfs:subPropertyOf _:b . ex:d ex:a ex:e .", "ex:a rdfs:subPropertyOf \"x\" . ex:d ex:a ex:e ."] {
+        let closure = GraphClosure::new(&turtle(graph), Regime::RhoDf, &Recognized::none());
+        assert!(closure.triples().all(|[_, p, _]| closure.table.kind(p) == crate::Kind::Iri), "{graph}");
+    }
     // ρdf n'a pas de contradiction.
     not_entailed(Regime::RhoDf, "ex:p rdfs:range rdf:langString . ex:a ex:p \"a\" .", "ex:n ex:n ex:n .");
 }
