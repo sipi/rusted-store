@@ -1,6 +1,6 @@
 # Campagne de mutations de l'inférence
 
-225 mutations, 225 détectées, 0 survivantes.
+226 mutations, 226 détectées, 0 survivantes.
 
 | Mutation | Détectée par |
 |---|---|
@@ -224,6 +224,7 @@
 | `sparql:bound-as-written` | scénarios |
 | `sparql:merge-not-closed` | scénarios |
 | `sparql:private-not-translated` | scénarios |
+| `sparql:store-names-not-translated` | scénarios |
 | `sparql:inconsistent-accepted` | scénarios |
 | `sparql:update-explicit` | scénarios |
 | `sparql:literals-not-canonical` | scénarios |

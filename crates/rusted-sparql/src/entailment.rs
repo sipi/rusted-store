@@ -717,6 +717,16 @@ impl Closure {
 /// partagé, s'il existe, les lui rendra).
 const RETAINED_VIEWS: usize = 64;
 
+/// Échec du calcul d'une fermeture, retenu pour ne pas le tenter deux fois dans la même
+/// évaluation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ViewFailure {
+    /// Échéance de la requête dépassée.
+    Timeout,
+    /// Plafond de mémoire des triplets déduits dépassé.
+    Memory,
+}
+
 /// Vues des graphes actifs d'une évaluation, sous son régime d'inférence. Elles servent
 /// à la planification (pour compter les triplets déduits) puis à l'évaluation.
 pub struct Views<'a> {
@@ -726,8 +736,9 @@ pub struct Views<'a> {
     /// Graphes dont la fusion forme le graphe par défaut, triés.
     default_graphs: Vec<Id>,
     deadline: Option<Instant>,
-    /// Vues par graphe actif ([`id::NONE`] : le graphe par défaut du jeu de données).
-    views: RefCell<FastMap<Id, Rc<GraphView>>>,
+    /// Vues par graphe actif ([`id::NONE`] : le graphe par défaut du jeu de données), ou
+    /// la raison pour laquelle leur calcul a échoué.
+    views: RefCell<FastMap<Id, Result<Rc<GraphView>, ViewFailure>>>,
     /// Dernière vue employée : les motifs d'une requête lisent le plus souvent le même graphe.
     last: RefCell<Option<(Id, Rc<GraphView>)>>,
 }
@@ -765,65 +776,83 @@ impl<'a> Views<'a> {
 
     /// Vue du graphe actif `key` ; sa fermeture est prise au dépôt partagé ou calculée à
     /// la première demande. Échoue si le graphe est incohérent et que la requête doit
-    /// alors être refusée.
+    /// alors être refusée, ou si le calcul a échoué — il n'est pas tenté deux fois.
     pub(crate) fn view(&self, key: Id) -> Result<Rc<GraphView>, EvalError> {
         if let Some((known, view)) = &*self.last.borrow() {
             if *known == key {
-                return Ok(Rc::clone(view));
+                return self.accept(key, Rc::clone(view));
             }
         }
         let known = self.views.borrow().get(&key).cloned();
-        let view = match known {
-            Some(view) => view,
+        let outcome = match known {
+            Some(outcome) => outcome,
             None => {
-                let options = &self.options;
-                let graphs = self.graphs(&key);
-                // Sous le régime D, la fermeture emploie des littéraux propres à la
-                // requête : elle n'est pas partagée.
-                let cache = options.cache.filter(|_| options.regime != Entailment::D);
-                let key_regime =
-                    if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
-                let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
-                let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
-                    Some(closure) => closure,
-                    None => {
-                        let deadline = self.deadline;
-                        let mut control = || match deadline {
-                            Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
-                            _ => Ok(()),
-                        };
-                        let built = Arc::new(Closure::build(self.dict, self.state, graphs, options, &mut control)?);
-                        match cache {
-                            Some(cache) => cache.insert(closure_key, built),
-                            None => built,
-                        }
-                    }
-                };
-                let refuse = !rusted_inference::mutation::is("sparql:inconsistent-accepted");
-                if let (Some(contradiction), OnInconsistent::Refuse, true) =
-                    (closure.contradiction(), options.on_inconsistent, refuse)
-                {
-                    let name = if key == id::NONE {
-                        "le graphe par défaut".to_owned()
-                    } else {
-                        format!("le graphe {}", self.dict.decode(key).map(|term| term.to_string()).unwrap_or_default())
-                    };
-                    return Err(EvalError::Inconsistent(format!(
-                        "dans {name}, sous le régime {}, {contradiction}",
-                        options.regime
-                    )));
-                }
-                let view = Rc::new(GraphView::bind(closure, self.dict));
+                let outcome = self.build(key);
                 let mut views = self.views.borrow_mut();
                 if views.len() >= RETAINED_VIEWS {
                     views.clear();
                 }
-                views.insert(key, Rc::clone(&view));
-                view
+                views.insert(key, outcome.clone());
+                outcome
             }
         };
-        *self.last.borrow_mut() = Some((key, Rc::clone(&view)));
-        Ok(view)
+        match outcome {
+            Ok(view) => {
+                *self.last.borrow_mut() = Some((key, Rc::clone(&view)));
+                self.accept(key, view)
+            }
+            Err(ViewFailure::Timeout) => Err(EvalError::Timeout),
+            Err(ViewFailure::Memory) => Err(EvalError::EntailmentMemory),
+        }
+    }
+
+    /// Calcule, ou prend au dépôt, la fermeture du graphe actif `key`, et la lie à la requête.
+    fn build(&self, key: Id) -> Result<Rc<GraphView>, ViewFailure> {
+        let options = &self.options;
+        let graphs = self.graphs(&key);
+        // Sous le régime D, la fermeture emploie des littéraux propres à la requête : elle
+        // n'est pas partagée.
+        let cache = options.cache.filter(|_| options.regime != Entailment::D);
+        let key_regime =
+            if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
+        let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
+        let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
+            Some(closure) => closure,
+            None => {
+                let deadline = self.deadline;
+                let mut control = || match deadline {
+                    Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
+                    _ => Ok(()),
+                };
+                let built = match Closure::build(self.dict, self.state, graphs, options, &mut control) {
+                    Ok(built) => Arc::new(built),
+                    Err(EvalError::Timeout) => return Err(ViewFailure::Timeout),
+                    // Le calcul n'échoue autrement que par manque de mémoire.
+                    Err(_) => return Err(ViewFailure::Memory),
+                };
+                match cache {
+                    Some(cache) => cache.insert(closure_key, built),
+                    None => built,
+                }
+            }
+        };
+        Ok(Rc::new(GraphView::bind(closure, self.dict)))
+    }
+
+    /// Rend la vue, sauf si son graphe est incohérent et que la requête doit alors être refusée.
+    fn accept(&self, key: Id, view: Rc<GraphView>) -> Result<Rc<GraphView>, EvalError> {
+        let refuse = !rusted_inference::mutation::is("sparql:inconsistent-accepted");
+        match (view.closure.contradiction(), self.options.on_inconsistent, refuse) {
+            (Some(contradiction), OnInconsistent::Refuse, true) => {
+                let name = if key == id::NONE {
+                    "le graphe par défaut".to_owned()
+                } else {
+                    format!("le graphe {}", self.dict.decode(key).map(|term| term.to_string()).unwrap_or_default())
+                };
+                Err(EvalError::Inconsistent(format!("dans {name}, sous le régime {}, {contradiction}", self.options.regime)))
+            }
+            _ => Ok(view),
+        }
     }
 
     /// Triplets correspondant au motif dans le graphe actif `key`, sous inférence : voir
@@ -883,18 +912,28 @@ impl GraphView {
 
     fn position(&self, term: Id) -> Position {
         if term == id::NONE {
-            Position::Free
-        } else if !id::is_local(term) {
-            Position::Known(term)
-        } else {
-            match id::kind(term) {
-                // Un terme local à la requête n'est dans la fermeture que s'il traduit
-                // l'un de ses termes privés.
-                id::KIND_IRI | id::KIND_BNODE => self.inbound.get(&term).map_or(Position::Unknown, |&private| Position::Known(private)),
-                // Littéraux et termes-triplets locaux : sous le régime D, ce sont les
-                // formes canoniques ; ailleurs, la fermeture n'en contient aucun.
-                _ => Position::Known(term),
+            return Position::Free;
+        }
+        // Un terme privé de la fermeture, sous le nom que lui donne la requête. Ce nom
+        // peut être un identifiant du magasin : une IRI du vocabulaire entrée au
+        // dictionnaire depuis le calcul de la fermeture — par une mise à jour refusée,
+        // qui nomme des termes sans changer l'état — garde, dans la fermeture, son
+        // identifiant privé.
+        let translated = id::is_local(term) || !rusted_inference::mutation::is("sparql:store-names-not-translated");
+        if translated && !self.inbound.is_empty() {
+            if let Some(&private) = self.inbound.get(&term) {
+                return Position::Known(private);
             }
+        }
+        if !id::is_local(term) {
+            return Position::Known(term);
+        }
+        match id::kind(term) {
+            // Une IRI ou un nœud anonyme propre à la requête n'est pas dans la fermeture.
+            id::KIND_IRI | id::KIND_BNODE => Position::Unknown,
+            // Littéraux et termes-triplets locaux : sous le régime D, ce sont les formes
+            // canoniques ; ailleurs, la fermeture n'en contient aucun.
+            _ => Position::Known(term),
         }
     }
 

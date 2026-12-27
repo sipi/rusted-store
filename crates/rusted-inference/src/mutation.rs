@@ -67,6 +67,7 @@ mod enabled {
         "sparql:bound-as-written",
         "sparql:merge-not-closed",
         "sparql:private-not-translated",
+        "sparql:store-names-not-translated",
         "sparql:inconsistent-accepted",
         "sparql:update-explicit",
         "sparql:literals-not-canonical",

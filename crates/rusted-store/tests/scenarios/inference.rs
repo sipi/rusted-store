@@ -576,9 +576,22 @@ fn the_vocabulary_need_not_be_stored() {
     // Le dictionnaire n'a pas grandi : l'inférence n'écrit rien.
     assert_eq!(store.stats().strings, strings_before);
     assert_eq!(store.len(), 1);
-    // Quand le vocabulaire entre ensuite au dictionnaire, les réponses restent justes.
+    // Une mise à jour refusée laisse au dictionnaire les termes qu'elle a nommés, sans
+    // rien changer au magasin : les triplets déduits, calculés quand ce vocabulaire était
+    // inconnu, restent valables — et doivent toujours répondre sous ces noms.
+    let refused = store.update(&format!(
+        "{PREFIXES}INSERT DATA {{ ex:C rdfs:subClassOf rdfs:Container . ex:x rdf:type rdfs:Class }} ;
+             INSERT {{ ?s ex:vu true }} WHERE {{ ?s rdf:type rdfs:Class }} ; LOAD <file:///absent.ttl>"
+    ));
+    assert!(refused.is_err());
+    assert_eq!(store.len(), 1);
+    assert!(store.stats().strings > strings_before, "la mise à jour refusée a nommé des termes");
+    assert_eq!(count(&store, Entailment::Rdfs, "?s rdfs:subClassOf rdfs:Container"), 4);
+    assert_eq!(rows(&store, Entailment::Rdfs, "SELECT ?c WHERE { rdfs:Datatype rdfs:subClassOf ?c }"), ["rdfs:Class", "rdfs:Datatype", "rdfs:Resource"]);
+    assert_eq!(rows(&store, Entailment::Rdfs, "SELECT ?t WHERE { ex:p rdf:type ?t }"), ["rdf:Property", "rdfs:Resource"]);
+    assert!(ask(&store, Entailment::Rdfs, "ASK { rdfs:Class rdf:type rdfs:Class }"));
+    // Quand ce vocabulaire entre pour de bon dans les données, les réponses restent justes.
     store.update(&format!("{PREFIXES}INSERT DATA {{ ex:C rdfs:subClassOf rdfs:Container . ex:x rdf:type ex:C }}")).unwrap();
-    assert!(store.stats().strings > strings_before);
     assert_eq!(count(&store, Entailment::Rdfs, "?s rdfs:subClassOf rdfs:Container"), 5);
     assert_eq!(rows(&store, Entailment::Rdfs, "SELECT ?t WHERE { ex:x rdf:type ?t }"), ["ex:C", "rdfs:Container", "rdfs:Resource"]);
     assert_eq!(rows(&store, Entailment::Rdfs, "SELECT ?t WHERE { ex:p rdf:type ?t }"), ["rdf:Property", "rdfs:Resource"]);

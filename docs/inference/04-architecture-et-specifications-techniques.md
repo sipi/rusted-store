@@ -359,7 +359,10 @@ Une `Closure` contient les triplets déduits propres au graphe (`TripleSet`), un
 régime, la liste des triplets de la base déjà explicites dans le graphe (pour ne pas les rendre deux fois) et
 le verdict de cohérence. Les vues d'une requête (`Views`) sont créées avant sa planification : l'optimiseur y
 lit le nombre de triplets déduits, sans quoi un motif dont toutes les réponses sont déduites passerait pour
-vide et fausserait l'ordre des jointures.
+vide et fausserait l'ordre des jointures. Une évaluation calcule chaque fermeture **au plus une fois** : un
+calcul qui échoue — échéance, plafond de mémoire — n'est pas retenté, l'optimiseur compte alors zéro triplet
+déduit et l'évaluation rend l'erreur ; la vue d'un graphe incohérent est gardée, et c'est à chaque accès que
+la requête est refusée.
 
 **Termes privés.** Le calcul a besoin de termes que le dictionnaire du magasin peut ne pas contenir : le
 vocabulaire RDFS, les témoins. Les y écrire violerait CI-C3. Ils reçoivent donc des identifiants **privés à
@@ -368,7 +371,10 @@ magasin ne s'y trouve). À sa première utilisation par une requête, la fermetu
 privé non témoin est traduit dans le dictionnaire de la requête, dans les deux sens. À l'entrée d'une
 recherche, une IRI locale à la requête qui n'a pas de correspondant est, par construction, absente de la
 fermeture. La base d'un régime est recalculée si une IRI du vocabulaire est entrée entre-temps au
-dictionnaire : les triplets explicites l'emploient alors sous son identifiant du magasin.
+dictionnaire : les triplets explicites l'emploient alors sous son identifiant du magasin. Une fermeture
+déjà déposée reste, elle, valable tant que l'état n'a pas changé — or une mise à jour refusée nomme des
+termes sans rien publier : une IRI du vocabulaire entrée ainsi au dictionnaire garde, dans cette fermeture,
+son identifiant privé, et la liaison traduit aussi son identifiant du magasin.
 
 ### Recherche d'un motif
 
@@ -420,6 +426,11 @@ mémoire, littéraux remplacés par leur forme canonique, et la vue ne lit que l
 dans les motifs de la requête sont ramenés à leur forme canonique par le planificateur. Les formes
 canoniques absentes du dictionnaire sont des termes locaux à la requête : cette fermeture n'est donc pas
 partagée entre requêtes (EF-INF-LIM-05).
+
+Ce qui lit les triplets explicites les lit tels qu'ils sont écrits : les chemins `*`, `+`, `?`, `|`, `!`, la
+description rendue par `DESCRIBE`, et les gabarits des mises à jour. Sous `d`, un `DELETE` dont le gabarit
+emploie un littéral lié par la clause `WHERE` vise donc sa forme canonique : il ne retire pas un triplet où ce
+littéral est écrit autrement (`"01"^^xsd:integer`).
 
 ### Mises à jour
 

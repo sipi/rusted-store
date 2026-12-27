@@ -32,7 +32,11 @@
 Ajouté en cours de route, parce que les mesures l'ont demandé : l'optimiseur de requêtes compte les triplets
 déduits (I5.5, « Requêtes »). Retiré en cours de route : la distinction, dans l'évaluateur de chemins, entre
 pas « explicites » et pas « déduits » — l'analyseur traduit déjà les séquences en motifs de triplets, ce
-qu'une mutation restée sans effet a révélé.
+qu'une mutation restée sans effet a révélé. Corrigé à la relecture finale : la reconnaissance du vocabulaire
+entré au dictionnaire après le calcul d'une fermeture (I5.5, « Mutations ») ; et le calcul d'une fermeture,
+retenté à chaque motif de la requête quand il échouait (plafond de mémoire, échéance) ou quand le graphe
+était incohérent et qu'aucun dépôt ne gardait sa fermeture (régime `d`, mises à jour) — il a lieu désormais
+une fois par évaluation (I4.7 ; essais dans `crates/rusted-sparql/tests/entailment.rs`).
 
 ## I5.3 Ordonnancement
 
@@ -101,12 +105,12 @@ Machine : 2 cœurs virtuels, 3,8 Gio de mémoire, Linux x86-64, Rust 1.95.0, con
 | Tables : tête inversée (sujet ↔ objet) | 28 | 28 |
 | Tables : prémisse retirée ; tête tronquée | 8 | 8 |
 | Code : moteur, vue, cohérence, « S entraîne E » | 16 | 16 |
-| Code : jonction SPARQL, dépôt des fermetures | 11 | 11 |
-| **Total** | **225** | **225** |
+| Code : jonction SPARQL, dépôt des fermetures | 12 | 12 |
+| **Total** | **226** | **226** |
 
 Les tables mutées sont celles de `rdf`, `rdfs` et `rhodf`, les deux premières avec les types `xsd:integer` et
 `xsd:decimal` reconnus pour que les règles d'inclusion existent. 188 mutations sont détectées par les tests
-unitaires de `rusted-inference`, 24 par les propriétés sur graphes aléatoires, 13 par les scénarios.
+unitaires de `rusted-inference`, 24 par les propriétés sur graphes aléatoires, 14 par les scénarios.
 
 Une première campagne avait laissé **sept survivantes** sur 225. Ce qu'elles ont appris :
 
@@ -117,6 +121,17 @@ Une première campagne avait laissé **sept survivantes** sur 225. Ce qu'elles o
 | absence d'une IRI *connue du dictionnaire* | les scénarios n'employaient que des IRI inconnues du magasin | scénario ajouté : IRI servant dans un autre graphe, IRI dont le dernier triplet a été supprimé |
 | typage des littéraux de la conclusion | jugé à tort sans effet ; un nœud anonyme de la conclusion peut désigner le littéral lui-même | tests ajoutés ; et, par le même raisonnement, Grdfs14 pour les termes-triplets de la conclusion (I4.6) |
 | séquences de chemins évaluées sur les triplets explicites | code mort : l'analyseur traduit les séquences avant l'évaluateur de chemins | code simplifié, mutation retirée |
+
+La 226ᵉ mutation n'est pas née d'une survivante mais d'un **défaut trouvé à la relecture**, que ni les
+suites du W3C, ni les contrôles internes, ni les 225 mutations d'alors ne voyaient : une IRI du vocabulaire
+RDFS entrée au dictionnaire sans que l'état du magasin change — une mise à jour refusée, ou une transaction
+encore ouverte, nomment des termes sans rien publier — n'était plus reconnue par une fermeture déjà
+déposée ; jusqu'à l'écriture suivante, un motif qui la nommait (`?c rdfs:subClassOf ?d`) ne trouvait plus
+les triplets déduits. Les réponses étaient alors incomplètes, jamais fausses. Corrigé (I4.7, « Termes
+privés ») ; le scénario « le vocabulaire n'a pas à être stocké » rejoue le cas, et la mutation qui défait la
+correction est détectée. Ce que ce défaut apprend : les contrôles comparent des fermetures et des réponses
+sur des magasins dont le dictionnaire ne bouge pas entre le calcul et la requête ; la vie du dictionnaire
+est un axe d'essai à part, que ce scénario ouvre.
 
 ### Coût de l'inférence, jeu de type LUBM
 
@@ -139,6 +154,10 @@ comparables aux résultats publiés de LUBM.
 - La mémoire est de **72 octets par triplet déduit**, comme annoncé (CI-L1).
 - Sous `rdfs`, les deux tiers des triplets déduits sont de la forme `x rdf:type rdfs:Resource` ou portent sur
   des littéraux (triplets généralisés, jamais rendus) : c'est le prix des axiomes, que `rhodf` ne paie pas.
+- Ces mesures précèdent les deux corrections de la relecture finale (I5.2). Rejouées avant et après elles sur
+  5 universités, deux fois chacune, sur une machine plus lente que celle des tableaux, elles ne s'en
+  distinguent pas : fermeture `rdfs` en 4,1 s et 4,2 s avant, 4,0 s et 4,3 s après ; mêmes durées de requêtes,
+  au bruit près.
 
 **Requêtes**, fermeture acquise (20 universités, mode mémoire, médiane de 3 exécutions) :
 
@@ -233,7 +252,7 @@ Ce que les mesures disent à la version optimisée :
 | CA-INF-03 | Contrôle par le modèle | ✅ aucune violation |
 | CA-INF-04 | Second calcul | ✅ fermetures isomorphes |
 | CA-INF-05 | ρdf face à RDFS | ✅ sous l'hypothèse de I4.4 |
-| CA-INF-06 | Mutations | ✅ 225 mutations, toutes détectées |
+| CA-INF-06 | Mutations | ✅ 226 mutations, toutes détectées |
 | CA-INF-07 | Sans inférence : mêmes résultats, pas de ralentissement | ✅ 334 tests et 2683 tests W3C inchangés ; banc : aucune mesure porteuse d'objectif au-delà de 3 % |
 | CA-INF-08 | Scénarios identiques dans les deux modes | ✅ 18 scénarios |
 | CA-INF-09 | Coût mesuré et publié | ✅ I5.5 |
