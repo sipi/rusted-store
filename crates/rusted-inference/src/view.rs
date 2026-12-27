@@ -10,6 +10,7 @@
 //! * une IRI **écrite dans le motif** et absente du graphe n'est pas soumise à C2 : ce
 //!   que le régime dit d'elle est ce qu'il dit du témoin correspondant.
 
+use crate::mutation;
 use crate::regime::{Regime, Theory};
 use crate::vocab::V;
 use crate::{Kind, Source, Term, Terms, Triple};
@@ -37,14 +38,14 @@ pub enum AbsentObject {
 
 impl View<'_> {
     fn is_witness(&self, term: Term) -> bool {
-        self.theory.witnesses.contains(term)
+        !mutation::is("view:witnesses") && self.theory.witnesses.contains(term)
     }
 
     /// Vrai si le triplet déduit peut être rendu : bien formé, et sans témoin aux
     /// positions libres du motif `(s, p, o)`.
     fn admissible(&self, [fs, fp, fo]: Triple, s: Term, p: Term, o: Term) -> bool {
-        matches!(self.terms.kind(fs), Kind::Iri | Kind::Blank)
-            && self.terms.kind(fp) == Kind::Iri
+        (mutation::is("view:generalized-triples")
+            || (matches!(self.terms.kind(fs), Kind::Iri | Kind::Blank) && self.terms.kind(fp) == Kind::Iri))
             && (s != 0 || !self.is_witness(fs))
             && (p != 0 || !self.is_witness(fp))
             && (o != 0 || !self.is_witness(fo))
@@ -77,6 +78,9 @@ impl View<'_> {
     /// `rdf:_n` du graphe est rangé dans `rdf:Property` par son axiome. L'absence de ce
     /// triplet marque l'absence du terme.
     pub fn is_absent(&self, iri: Term, membership: bool) -> bool {
+        if mutation::is("view:absent-never") {
+            return false;
+        }
         let vocabulary = &self.theory.vocabulary;
         match self.theory.regime {
             Regime::Rdfs => !self.contains(&[iri, vocabulary.get(V::Type), vocabulary.get(V::Resource)]),
@@ -102,6 +106,7 @@ impl View<'_> {
         visit: &mut dyn FnMut(Term, Option<Term>) -> bool,
     ) -> bool {
         let witnesses = &self.theory.witnesses;
+        let membership = membership && !mutation::is("view:absent-membership-as-resource");
         let Some(witness) = (if membership { witnesses.membership } else { witnesses.resource }) else { return true };
         let o = match object {
             AbsentObject::Free => 0,
@@ -110,7 +115,8 @@ impl View<'_> {
         };
         self.derived.iter().all(|layer| {
             layer.scan(witness, p, o, &mut |[_, fp, fo]| {
-                let admissible = self.terms.kind(fp) == Kind::Iri && !self.is_witness(fp) && (o != 0 || !self.is_witness(fo));
+                let free_object = o == 0 && !mutation::is("view:absent-binds-witness");
+                let admissible = self.terms.kind(fp) == Kind::Iri && !self.is_witness(fp) && (!free_object || !self.is_witness(fo));
                 !admissible || visit(fp, (object != AbsentObject::Same).then_some(fo))
             })
         })

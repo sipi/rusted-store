@@ -69,6 +69,9 @@ pub fn check(theory: &Theory, sources: &[&dyn Source], values: &dyn Values) -> O
     let mut found = None;
     for &(within, iri) in &theory.datatypes {
         for &(datatype, member) in &theory.datatypes {
+            if crate::mutation::is("consistency:datatype-as-value") {
+                continue;
+            }
             if sources.iter().any(|source| source.contains(&[member, rdf_type, iri])) {
                 return Some(Contradiction::DatatypeAsValue { datatype, within });
             }
@@ -80,10 +83,12 @@ pub fn check(theory: &Theory, sources: &[&dyn Source], values: &dyn Values) -> O
         for source in sources {
             source.scan(0, rdf_type, iri, &mut |[term, _, _]| {
                 found = match values.value_in(term, datatype) {
+                    Some(false) if crate::mutation::is("consistency:value-outside") => None,
                     Some(false) => Some(Contradiction::ValueOutside { term, datatype }),
                     // Une valeur que ce type contient n'est dans aucun type disjoint ;
                     // si elle y était rangée, la boucle de ce type-là le signalerait.
                     Some(true) => None,
+                    None if crate::mutation::is("consistency:disjoint-types") => None,
                     None => disjoint
                         .iter()
                         .find(|&&(_, other)| sources.iter().any(|source| source.contains(&[term, rdf_type, other])))

@@ -537,7 +537,8 @@ impl<'a> Planner<'a> {
 
     /// Fixe le régime d'inférence sous lequel le plan sera évalué.
     pub fn set_entailment(&mut self, regime: Option<Entailment>) {
-        self.canonical_literals = (regime == Some(Entailment::D)).then(|| Entailment::D.recognized());
+        let canonical = regime == Some(Entailment::D) && !rusted_inference::mutation::is("sparql:literals-not-canonical");
+        self.canonical_literals = canonical.then(|| Entailment::D.recognized());
     }
 
     /// Soumet la planification à une échéance et à un plafond de mémoire (ce qui

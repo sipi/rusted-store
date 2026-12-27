@@ -27,10 +27,10 @@ fn w3c_test_suites() {
         .collect();
     assert!(failures.is_empty(), "{} échec(s) :\n{}", failures.len(), failures.join("\n"));
     let totals = report.totals();
-    // La révision épinglée des suites compte 2830 tests ; seuls les tests d'inférence
-    // (hors périmètre) sont ignorés.
-    assert!(totals.passed >= 2683, "{} tests réussis seulement", totals.passed);
-    assert!(totals.skipped <= 147, "{} tests ignorés", totals.skipped);
+    // La révision épinglée des suites compte 2830 tests ; seuls sont ignorés les tests
+    // d'inférence qui demandent un régime OWL ou RIF.
+    assert!(totals.passed >= 2800, "{} tests réussis seulement", totals.passed);
+    assert!(totals.skipped <= 30, "{} tests ignorés", totals.skipped);
 }
 
 /// Les suites SPARQL, les magasins des tests étant en mode disque : même décompte qu'en

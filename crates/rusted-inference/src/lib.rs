@@ -21,6 +21,7 @@ pub mod engine;
 pub mod entail;
 pub mod graph;
 pub mod index;
+pub mod mutation;
 pub mod regime;
 pub mod rule;
 pub mod semantics;

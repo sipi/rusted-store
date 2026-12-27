@@ -82,8 +82,10 @@ const PLAIN: [&str; 12] =
     ["ex:c0", "ex:c1", "ex:c2", "ex:c3", "ex:p0", "ex:p1", "ex:p2", "ex:p3", "ex:i0", "ex:i1", "ex:i2", "ex:i3"];
 const PROPERTIES: [&str; 4] = ["ex:p0", "ex:p1", "ex:p2", "ex:p3"];
 const BLANKS: [&str; 3] = ["_:b0", "_:b1", "_:b2"];
-const LITERALS: [&str; 7] =
-    ["\"a\"", "\"b\"", "\"a\"@en", "\"a\"@fr", "\"1\"^^xsd:integer", "\"x\"^^ex:dt", "\"a\"@en--ltr"];
+const LITERALS: [&str; 11] = [
+    "\"a\"", "\"b\"", "\"a\"@en", "\"a\"@fr", "\"1\"^^xsd:integer", "\"x\"^^ex:dt", "\"a\"@en--ltr",
+    "\"01\"^^xsd:integer", "\"1.0\"^^xsd:decimal", "\"1\"^^xsd:double", "\"true\"^^xsd:boolean",
+];
 const RESERVED_PROPERTIES: [&str; 9] = [
     "rdfs:member", "rdf:_1", "rdf:_2", "rdfs:label", "rdfs:seeAlso", "rdfs:isDefinedBy", "rdf:reifies", "rdf:first",
     "rdf:value",

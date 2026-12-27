@@ -181,6 +181,17 @@ impl Theory {
     /// `recognized` ne sert qu'à l'identité des littéraux, qui relève de la table de
     /// termes.
     pub fn new(regime: Regime, recognized: &Recognized, interner: &mut dyn Interner) -> Theory {
+        #[allow(unused_mut)]
+        let mut theory = Self::unmutated(regime, recognized, interner);
+        #[cfg(feature = "mutation")]
+        crate::mutation::apply(&mut theory);
+        theory
+    }
+
+    /// La table telle qu'elle est écrite ; [`Theory::new`] y applique, dans les essais
+    /// de mutation seulement, la mutation active.
+    #[doc(hidden)]
+    pub fn unmutated(regime: Regime, recognized: &Recognized, interner: &mut dyn Interner) -> Theory {
         let vocabulary = Vocabulary::new(|iri| interner.iri(iri));
         let word = |word: V| Const(vocabulary.get(word));
         let (ty, sp, sc, domain, range) =

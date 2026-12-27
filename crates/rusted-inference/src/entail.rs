@@ -92,7 +92,7 @@ impl GraphClosure {
         let mut table = TermTable::new(recognized.clone());
         let theory = Theory::new(regime, &recognized, &mut table);
         let explicit = TripleSet::from_triples(table.intern_graph(premises));
-        let ill_typed = table.ill_typed().first().copied();
+        let ill_typed = table.ill_typed().first().copied().filter(|_| !crate::mutation::is("consistency:ill-typed"));
 
         // Le graphe conclu : ses nœuds anonymes sont des inconnues.
         let mut goal = Goal { triples: Vec::new(), unknowns: 0, satisfiable: true };
@@ -119,7 +119,11 @@ impl GraphClosure {
         for index in 0..table.len() {
             let term = index as Term + 1;
             if let Entry::Iri(iri) = table.entry(term) {
-                if container_membership_index(iri).is_some() {
+                // Mutation : les rdf:_n de la conclusion seule ne reçoivent pas leurs axiomes.
+                let skipped = crate::mutation::is("entail:conclusion-membership")
+                    && named.contains(&term)
+                    && !explicit.iter().any(|triple| triple.contains(&term));
+                if container_membership_index(iri).is_some() && !skipped {
                     seed.extend(theory.membership_axioms(term));
                 }
             }
@@ -128,6 +132,8 @@ impl GraphClosure {
             let rdf_type = theory.vocabulary.get(crate::vocab::V::Type);
             for &term in &named {
                 match table.entry(term) {
+                    Entry::Iri(_) if crate::mutation::is("entail:conclusion-iris") => {}
+                    Entry::Value(_) if crate::mutation::is("entail:conclusion-literals") => {}
                     Entry::Iri(_) => seed.extend(theory.iri_axioms(term)),
                     Entry::Value(_) => {
                         table.datatypes(term, &mut |datatype| seed.push([term, rdf_type, datatype]));
@@ -263,7 +269,9 @@ fn slot(
     match term {
         model::Term::BlankNode(blank) => {
             let next = unknowns.len();
-            Slot::Unknown(*unknowns.entry(blank.as_str().to_owned()).or_insert(next))
+            // Mutation : chaque occurrence d'un nœud anonyme devient une inconnue distincte.
+            let label = if crate::mutation::is("entail:shared-unknowns") { format!("{}#{next}", blank.as_str()) } else { blank.as_str().to_owned() };
+            Slot::Unknown(*unknowns.entry(label).or_insert(next))
         }
         model::Term::NamedNode(iri) => {
             let term = table.iri(iri.as_str());

@@ -433,7 +433,7 @@ impl SnapshotCache<'_> {
     fn current(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
         let mut cache = self.inference.lock();
         let same = cache.state.upgrade().is_some_and(|known| Arc::ptr_eq(&known, self.state));
-        if !same {
+        if !same && !inference::mutation::is("cache:stale") {
             cache.closures.clear();
             cache.state = Arc::downgrade(self.state);
         }

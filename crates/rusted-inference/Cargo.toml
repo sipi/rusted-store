@@ -8,3 +8,11 @@ rust-version.workspace = true
 [dependencies]
 rusted-model.workspace = true
 rusted-io.workspace = true
+
+[features]
+# Essais de mutation (voir src/mutation.rs) : jamais dans un exécutable livré.
+mutation = []
+
+[[example]]
+name = "mutations"
+required-features = ["mutation"]

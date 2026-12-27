@@ -255,7 +255,7 @@ pub fn evaluate_query(
                     continue;
                 }
                 // La description est faite de triplets explicites, quel que soit le régime.
-                proceed = evaluator.scan_explicit(ActiveGraph::Default, resource, id::NONE, id::NONE, &mut |triple| {
+                proceed = evaluator.scan_description(ActiveGraph::Default, resource, &mut |triple| {
                     let proceed = sink.triple(&dict, triple)?;
                     evaluator.retain_output(sink.retained_bytes())?;
                     if !proceed {

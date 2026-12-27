@@ -642,13 +642,19 @@ impl<'a> Evaluator<'a> {
             None => {
                 let options = &entailment.options;
                 let graphs: &[Id] = match &graph {
+                    // Mutation : seul le premier des graphes fusionnés est complété.
+                    ActiveGraph::Default if rusted_inference::mutation::is("sparql:merge-not-closed") => {
+                        &entailment.default_graphs[..entailment.default_graphs.len().min(1)]
+                    }
                     ActiveGraph::Default => &entailment.default_graphs,
                     ActiveGraph::Named(name) => std::slice::from_ref(name),
                 };
                 // Sous le régime D, la fermeture emploie des littéraux propres à la
                 // requête : elle n'est pas partagée.
                 let cache = options.cache.filter(|_| options.regime != Entailment::D);
-                let closure_key = ClosureKey { graphs: graphs.into(), regime: options.regime };
+                let key_regime =
+                    if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
+                let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
                 let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
                     Some(closure) => closure,
                     None => {
@@ -660,7 +666,10 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                 };
-                if let (Some(contradiction), OnInconsistent::Refuse) = (closure.contradiction(), options.on_inconsistent) {
+                let refuse = !rusted_inference::mutation::is("sparql:inconsistent-accepted");
+                if let (Some(contradiction), OnInconsistent::Refuse, true) =
+                    (closure.contradiction(), options.on_inconsistent, refuse)
+                {
                     let name = match graph {
                         ActiveGraph::Default => "le graphe par défaut".to_owned(),
                         ActiveGraph::Named(name) => {
@@ -709,6 +718,8 @@ impl<'a> Evaluator<'a> {
         if !view.replaces_explicit() && !self.scan_explicit(graph, s, p, o, f)? {
             return Ok(false);
         }
+        let bound_as_written = rusted_inference::mutation::is("sparql:bound-as-written");
+        let (s_written, o_written) = (s_written || bound_as_written, o_written || bound_as_written);
         let graphs: &[Id] = match &graph {
             ActiveGraph::Default => &entailment.default_graphs,
             ActiveGraph::Named(name) => std::slice::from_ref(name),
@@ -717,6 +728,20 @@ impl<'a> Evaluator<'a> {
             self.tick()?;
             f(triple)
         })
+    }
+
+    /// Triplets dont `resource` est le sujet, pour une description (`DESCRIBE`) : les
+    /// triplets explicites, quel que soit le régime.
+    pub(crate) fn scan_description(
+        &self,
+        graph: ActiveGraph,
+        resource: Id,
+        f: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError>,
+    ) -> Result<bool, EvalError> {
+        if rusted_inference::mutation::is("sparql:describe-entailed") {
+            return self.scan(graph, resource, id::NONE, id::NONE, false, false, f);
+        }
+        self.scan_explicit(graph, resource, id::NONE, id::NONE, f)
     }
 
     /// Parcourt les triplets **explicites** du graphe actif correspondant au motif (un

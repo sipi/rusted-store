@@ -78,6 +78,9 @@ impl Context<'_> {
     }
 
     fn scan(&self, s: Term, p: Term, o: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        if crate::mutation::is("engine:skip-fixed-sources") {
+            return self.derived.scan(s, p, o, visit);
+        }
         for source in self.saturation.fixed {
             if !source.scan(s, p, o, visit) {
                 return false;
@@ -289,7 +292,7 @@ impl Saturation<'_> {
             let fresh = round.fresh;
             let added = derived.insert_all(fresh);
             stats.added += added;
-            if added == 0 {
+            if added == 0 || crate::mutation::is("engine:single-round") {
                 return Ok(stats);
             }
         }

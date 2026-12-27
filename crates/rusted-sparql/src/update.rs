@@ -357,7 +357,10 @@ fn delete_insert(
         service: options.service,
         // L'état de travail d'une transaction n'est pas un état publié : ses fermetures
         // sont calculées pour cette opération et ne vont à aucun dépôt.
-        entailment: options.entailment.map(|entailment| EntailmentOptions { cache: None, ..entailment }),
+        entailment: options
+            .entailment
+            .filter(|_| !rusted_inference::mutation::is("sparql:update-explicit"))
+            .map(|entailment| EntailmentOptions { cache: None, ..entailment }),
     };
     let evaluator =
         Evaluator::new(&dict, &state, &dataset, planner.slot_count(), planner.cache_count(), &eval_options);

@@ -410,7 +410,8 @@ struct Unhidden<'c> {
 
 impl Source for Unhidden<'_> {
     fn scan(&self, s: Id, p: Id, o: Id, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
-        self.base.scan(s, p, o, &mut |triple| self.hidden.binary_search(&triple).is_ok() || visit(triple))
+        let hide = !rusted_inference::mutation::is("sparql:base-not-hidden");
+        self.base.scan(s, p, o, &mut |triple| (hide && self.hidden.binary_search(&triple).is_ok()) || visit(triple))
     }
 
     fn contains(&self, triple: &Triple) -> bool {
@@ -667,6 +668,7 @@ impl Closure {
         let contradiction = if has_datatypes {
             let unhidden = Unhidden { base: &base.triples, hidden: &hidden };
             ill_typed
+                .filter(|_| !rusted_inference::mutation::is("consistency:ill-typed"))
                 .map(|literal| Contradiction::IllTyped { literal })
                 .or_else(|| consistency::check(theory, &[explicit_source, &unhidden, &derived], &terms))
                 .map(|contradiction| contradiction.message(&|term| describe(dict, &base.private, term)))
@@ -756,6 +758,9 @@ impl GraphView {
 
     #[inline]
     fn to_query(&self, term: Id) -> Id {
+        if rusted_inference::mutation::is("sparql:private-not-translated") {
+            return term;
+        }
         if id::is_local(term) && id::is_iri(term) { self.outbound.get(&term).copied().unwrap_or(term) } else { term }
     }
 

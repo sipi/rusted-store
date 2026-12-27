@@ -15,6 +15,7 @@ use crate::error::EvalError;
 use crate::eval::cost::{self, NODE_LIST_ENTRY};
 use crate::eval::{ActiveGraph, Evaluator, NodeList};
 use crate::plan::PPath;
+use rusted_inference::mutation;
 use rusted_storage::hash::FastSet;
 use rusted_storage::id::{self, Id};
 use std::rc::Rc;
@@ -46,12 +47,15 @@ impl Evaluator<'_> {
         f: EmitPair<'_>,
     ) -> Result<bool, EvalError> {
         match path {
-            PPath::Link(p) if inferred => self.scan(graph, s, *p, o, s_term, o_term, &mut |[qs, _, qo]| f(qs, qo)),
+            PPath::Link(p) if inferred || mutation::is("sparql:paths-see-entailed") => {
+                self.scan(graph, s, *p, o, s_term, o_term, &mut |[qs, _, qo]| f(qs, qo))
+            }
             PPath::Link(p) => self.scan_explicit(graph, s, *p, o, &mut |[qs, _, qo]| f(qs, qo)),
             PPath::Inverse(inner) => {
                 self.eval_path(inner, o, s, o_term, s_term, graph, inferred, &mut |x, y| f(y, x))
             }
             PPath::Sequence(first, second) => {
+                let inferred = inferred && !mutation::is("sparql:sequence-explicit");
                 // Le nœud intermédiaire est une variable.
                 if s != id::NONE || o == id::NONE {
                     self.eval_path(first, s, id::NONE, s_term, false, graph, inferred, &mut |x, middle| {
