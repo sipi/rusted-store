@@ -228,6 +228,18 @@ impl<'a> TermDict<'a> {
         id::iri(string, local)
     }
 
+    /// Identifiant local de l'IRI `iri`, si la requête a nommé ce texte quand le
+    /// dictionnaire global l'ignorait : c'est alors, jusqu'à la fin de la requête, le
+    /// nom que [`TermDict::iri`] lui donne, même si le texte est entré depuis au
+    /// dictionnaire global. Ne consulte que le dictionnaire local et ne crée rien.
+    pub fn local_iri(&self, iri: &str) -> Option<Id> {
+        let local = self.local.borrow();
+        if local.strings.is_empty() {
+            return None;
+        }
+        local.string_ids.get(iri).map(|&string| id::iri(string, true))
+    }
+
     pub fn simple_literal(&self, value: &str) -> Id {
         let (string, local) = self.string(value);
         id::string(string, local)
@@ -645,6 +657,35 @@ mod tests {
         assert_eq!(dict.simple_literal("valeur"), before);
         // Une nouvelle requête voit, elle, l'identifiant global.
         assert!(!id::is_local(TermDict::new(&dictionary).simple_literal("valeur")));
+    }
+
+    #[test]
+    fn local_iri_tells_the_names_a_query_keeps() {
+        let (dictionary, mut writer) = Dictionary::new();
+        let dict = TermDict::new(&dictionary);
+        // Rien de local tant que la requête n'a rien nommé.
+        assert_eq!(dict.local_iri("http://example.org/a"), None);
+        let a = dict.iri("http://example.org/a");
+        assert!(id::is_local(a));
+        assert_eq!(dict.local_iri("http://example.org/a"), Some(a));
+        assert_eq!(dict.local_iri("http://example.org/b"), None);
+        {
+            let mut interner = dictionary.interner(&mut writer);
+            interner.iri("http://example.org/a");
+            interner.iri("http://example.org/b");
+            interner.publish();
+        }
+        // Le nom donné avant l'entrée au dictionnaire global est gardé ; une IRI nommée
+        // après y prend son identifiant, et n'a pas de nom local.
+        assert_eq!(dict.iri("http://example.org/a"), a);
+        assert_eq!(dict.local_iri("http://example.org/a"), Some(a));
+        let b = dict.iri("http://example.org/b");
+        assert!(!id::is_local(b));
+        assert_eq!(dict.local_iri("http://example.org/b"), None);
+        // La recherche ne crée rien.
+        assert_eq!(dict.local_iri("http://example.org/c"), None);
+        assert_eq!(dict.local_iri("http://example.org/c"), None);
+        assert!(id::is_local(dict.iri("http://example.org/c")));
     }
 
     #[test]

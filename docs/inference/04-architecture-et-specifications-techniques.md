@@ -367,14 +367,32 @@ la requête est refusée.
 **Termes privés.** Le calcul a besoin de termes que le dictionnaire du magasin peut ne pas contenir : le
 vocabulaire RDFS, les témoins. Les y écrire violerait CI-C3. Ils reçoivent donc des identifiants **privés à
 la fermeture**, pris dans la plage que le stockage réserve aux identifiants locaux (aucun identifiant du
-magasin ne s'y trouve). À sa première utilisation par une requête, la fermeture est **liée** : chaque terme
-privé non témoin est traduit dans le dictionnaire de la requête, dans les deux sens. À l'entrée d'une
-recherche, une IRI locale à la requête qui n'a pas de correspondant est, par construction, absente de la
-fermeture. La base d'un régime est recalculée si une IRI du vocabulaire est entrée entre-temps au
-dictionnaire : les triplets explicites l'emploient alors sous son identifiant du magasin. Une fermeture
-déjà déposée reste, elle, valable tant que l'état n'a pas changé — or une mise à jour refusée nomme des
-termes sans rien publier : une IRI du vocabulaire entrée ainsi au dictionnaire garde, dans cette fermeture,
-son identifiant privé, et la liaison traduit aussi son identifiant du magasin.
+magasin ne s'y trouve). À sa première utilisation par une requête, la fermeture est **liée** : chaque IRI
+de sa théorie est traduite dans le dictionnaire de la requête, dans les deux sens, là où les deux noms
+diffèrent. À l'entrée d'une recherche, une IRI locale à la requête qui n'a pas de correspondant est, par
+construction, absente de la fermeture.
+
+**Le dictionnaire bouge pendant qu'on raisonne.** Il ne fait que croître, mais sans prévenir : une
+transaction y publie les termes qu'elle nomme dès qu'elle consulte son état de travail — qu'elle soit
+ensuite validée, refusée ou abandonnée —, et pendant que des requêtes s'exécutent. Une même IRI du
+vocabulaire peut donc porter trois noms : l'identifiant privé d'une fermeture calculée avant son entrée au
+dictionnaire ; son identifiant du magasin dans une fermeture calculée après ; l'identifiant local d'une
+requête qui l'a nommée avant, et qui garde ce nom jusqu'à sa fin. Trois règles tiennent l'ensemble :
+
+- une théorie nomme chaque IRI **une seule fois**, à sa première rencontre, et retient pour chacune si le
+  dictionnaire la connaissait (identifiant du magasin) ou non (identifiant privé) ;
+- la liaison tient compte du nom que la requête donne à **chaque** IRI de la théorie, privée ou non : une
+  fermeture calculée avant l'entrée d'une IRI au dictionnaire sert ainsi une requête qui la connaît sous
+  son identifiant du magasin, et une fermeture calculée après, une requête qui la connaît sous un
+  identifiant local (pour ce second cas, seul le dictionnaire local de la requête est consulté :
+  `TermDict::local_iri`) ;
+- la base d'un régime n'est réemployée pour un nouveau calcul que si aucune de ses IRI privées n'est entrée
+  depuis au dictionnaire : les triplets explicites pourraient l'employer sous son identifiant du magasin.
+
+Les triplets explicites, eux, n'ont pas à être traduits : un état n'emploie que des termes entrés au
+dictionnaire avant sa publication, et une requête ne donne de nom local qu'à un terme absent du
+dictionnaire après qu'elle a pris son instantané ; l'état qu'elle lit ne contient donc aucun terme qu'elle
+connaisse sous un nom local.
 
 ### Recherche d'un motif
 
@@ -445,8 +463,9 @@ ses fermetures sont donc calculées pour l'opération et abandonnées avec elle.
   du magasin. Chaque validation de transaction publie un nouvel `Arc<State>` ; le dépôt (dans
   `rusted-store`) garde une référence faible vers l'état pour lequel il a été rempli et se vide dès qu'on
   l'interroge pour un autre. Aucune fermeture périmée ne peut donc être servie, quel que soit le chemin
-  d'écriture. Seul ajout à `rusted-storage` : `Snapshot::shared_state`, l'accès à l'`Arc<State>` d'un
-  instantané.
+  d'écriture. Seuls ajouts à `rusted-storage`, deux méthodes d'accès : `Snapshot::shared_state`,
+  l'`Arc<State>` d'un instantané, et `TermDict::local_iri`, le nom local qu'une requête a donné à une IRI
+  (I4.7).
 - **Budget** : un compteur par magasin (`--entailment-memory`, 1 Gio par défaut) ; chaque fermeture y impute
   ses octets (72 par triplet déduit) pendant sa construction et les rend à sa destruction. En cas de
   dépassement, le dépôt est vidé une fois ; si cela ne suffit pas, la requête échoue
@@ -455,7 +474,9 @@ ses fermetures sont donc calculées pour l'opération et abandonnées avec elle.
 - **Échéance** : le calcul consulte l'échéance de la requête ; interrompu, il ne laisse rien dans le dépôt.
 - **Concurrence** : calcul dans le fil de la requête, hors de tout verrou ; le dépôt n'est verrouillé que le
   temps d'y lire ou d'y déposer une référence. Deux requêtes peuvent calculer la même fermeture ; la
-  première déposée est gardée.
+  première déposée est gardée. Un écrivain peut, pendant ce temps, faire entrer au dictionnaire du
+  vocabulaire que la requête ou la fermeture ont déjà nommé autrement : les réponses n'en dépendent pas
+  (I4.7, « Le dictionnaire bouge pendant qu'on raisonne »).
 - **Mode disque** : une lecture en échec arme le verrou d'erreur du stockage, que la façade consulte en fin
   de requête comme aujourd'hui.
 
@@ -544,6 +565,17 @@ côté, les termes eux-mêmes de l'autre.
 
 **Propriétés.** Idempotence, monotonie, indépendance à l'ordre des triplets et au nom des nœuds anonymes ;
 `rdf` ⊆ `rdfs` ; `rhodf` face à `rdfs` (I4.4).
+
+**Vie du dictionnaire.** Les contrôles qui précèdent comparent des fermetures et des réponses sur des
+magasins dont le dictionnaire ne bouge pas entre le calcul et la requête. Trois essais le font bouger. Dans
+`crates/rusted-sparql/tests/entailment.rs`, un dépôt de fermetures instrumenté fait intervenir un écrivain à
+un instant choisi du calcul — transaction validée, transaction abandonnée, transaction abandonnée puis autre
+requête sur le même état —, sous les trois régimes dont les fermetures passent par le dépôt, et les
+réponses doivent être celles de la requête laissée seule. Un scénario
+fait écrire le vocabulaire RDFS, terme après terme, par un fil pendant que trois autres interrogent, sous
+les quatre régimes et dans les deux modes de stockage. Un autre fait écrire ce vocabulaire par une mise à
+jour qui raisonne ensuite avec lui : en une requête, opération par opération, puis refusée à sa dernière
+opération, avec chaque fois le même résultat qu'un magasin où ces triplets auraient été chargés d'emblée.
 
 **Mutations.** `crates/rusted-inference/src/mutation.rs` tient un catalogue d'altérations : des tables
 (règle retirée, prémisse retirée, tête tronquée ou inversée, constante remplacée par sa voisine, amorce

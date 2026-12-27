@@ -33,10 +33,21 @@ Ajouté en cours de route, parce que les mesures l'ont demandé : l'optimiseur d
 déduits (I5.5, « Requêtes »). Retiré en cours de route : la distinction, dans l'évaluateur de chemins, entre
 pas « explicites » et pas « déduits » — l'analyseur traduit déjà les séquences en motifs de triplets, ce
 qu'une mutation restée sans effet a révélé. Corrigé à la relecture finale : la reconnaissance du vocabulaire
-entré au dictionnaire après le calcul d'une fermeture (I5.5, « Mutations ») ; et le calcul d'une fermeture,
-retenté à chaque motif de la requête quand il échouait (plafond de mémoire, échéance) ou quand le graphe
-était incohérent et qu'aucun dépôt ne gardait sa fermeture (régime `d`, mises à jour) — il a lieu désormais
-une fois par évaluation (I4.7 ; essais dans `crates/rusted-sparql/tests/entailment.rs`).
+entré au dictionnaire après le calcul d'une fermeture, puis celle du vocabulaire qu'un écrivain y fait
+entrer pendant qu'une requête s'exécute (I5.5, « Mutations ») ; et le calcul d'une fermeture, retenté à
+chaque motif de la requête quand il échouait (plafond de mémoire, échéance) ou quand le graphe était
+incohérent et qu'aucun dépôt ne gardait sa fermeture (régime `d`, mises à jour) — il a lieu désormais une
+fois par évaluation (I4.7 ; essais dans `crates/rusted-sparql/tests/entailment.rs`).
+
+Corrigé aussi, **hors du périmètre de l'inférence** : un défaut de l'arrêt du serveur, antérieur à ce
+chantier, qu'une campagne de mutations a fait apparaître en restant bloquée. `ServerHandle::stop` levait le
+drapeau d'arrêt sans tenir le verrou de la file des connexions ; l'ordre pouvait tomber entre l'instant où
+un fil de traitement lisait « pas d'arrêt » et celui où il se mettait en attente : son réveil était perdu,
+et l'arrêt attendait ce fil sans fin. Sont concernés l'arrêt programmé d'un serveur embarqué et les essais,
+qui démarrent et arrêtent des serveurs par milliers ; `rusted serve` ne s'arrête qu'avec son processus.
+Mesuré sur un essai qui arrête le serveur aussitôt la réponse reçue : quatre blocages en 264 000 arrêts
+avant la correction, aucun en 500 000 après. L'essai est gardé, raccourci, dans
+`crates/rusted-server/tests/server.rs`.
 
 ## I5.3 Ordonnancement
 
@@ -91,7 +102,9 @@ Machine : 2 cœurs virtuels, 3,8 Gio de mémoire, Linux x86-64, Rust 1.95.0, con
 | Témoins contre procédure de la norme, hors magasin | 300 graines × 4 régimes × 40 triplets | mêmes réponses |
 | `rhodf` face à `rdfs` (CA-INF-05) | 300 graphes ρdf | mêmes triplets purs ; et 300 graphes quelconques : ρdf inclus, strictement plus faible sur certains |
 | Idempotence, monotonie, ordre, renommage, `rdf` ⊆ `rdfs` | 300 graines | tenues |
-| Scénarios de bout en bout (CA-INF-08) | 18, dont les exemples de *Entailment Regimes* § 1.2, 3.1 à 3.5, 9, 10 | identiques en mode mémoire et en mode disque |
+| Scénarios de bout en bout (CA-INF-08) | 20, dont les exemples de *Entailment Regimes* § 1.2, 3.1 à 3.5, 9, 10 | identiques en mode mémoire et en mode disque |
+| Vie du dictionnaire : un écrivain nomme du vocabulaire RDFS pendant une requête | 3 régimes × 6 requêtes × 3 conduites de l'écrivain × 2 instants du calcul, à instant choisi ; un fil écrivain et trois fils lecteurs, 4 régimes, 2 modes, scénario répété 30 fois par mode sans un échec | réponses de la requête laissée seule |
+| Mise à jour qui écrit le vocabulaire puis raisonne avec lui | 5 opérations × 4 régimes : en une requête, une à une, refusée à la dernière | même état, mêmes réponses qu'un magasin chargé d'emblée |
 
 ### Mutations
 
@@ -105,12 +118,17 @@ Machine : 2 cœurs virtuels, 3,8 Gio de mémoire, Linux x86-64, Rust 1.95.0, con
 | Tables : tête inversée (sujet ↔ objet) | 28 | 28 |
 | Tables : prémisse retirée ; tête tronquée | 8 | 8 |
 | Code : moteur, vue, cohérence, « S entraîne E » | 16 | 16 |
-| Code : jonction SPARQL, dépôt des fermetures | 12 | 12 |
-| **Total** | **226** | **226** |
+| Code : jonction SPARQL, dépôt des fermetures | 14 | 14 |
+| **Total** | **228** | **228** |
 
 Les tables mutées sont celles de `rdf`, `rdfs` et `rhodf`, les deux premières avec les types `xsd:integer` et
 `xsd:decimal` reconnus pour que les règles d'inclusion existent. 188 mutations sont détectées par les tests
-unitaires de `rusted-inference`, 24 par les propriétés sur graphes aléatoires, 14 par les scénarios.
+unitaires de `rusted-inference`, 6 par les essais de la jonction SPARQL (`rusted-sparql`), 23 par les
+propriétés sur graphes aléatoires, 11 par les scénarios — chaque mutation est attribuée à la première
+batterie qui échoue, de la plus rapide à la plus lente. Une batterie qui ne rend pas de verdict en cinq
+minutes n'a rien prouvé : la campagne s'interrompt (code 2) plutôt que de compter un blocage pour une
+détection. Aucune détection publiée n'est un blocage : la campagne publiée a duré cinq minutes en tout,
+le temps d'un seul délai.
 
 Une première campagne avait laissé **sept survivantes** sur 225. Ce qu'elles ont appris :
 
@@ -127,11 +145,30 @@ suites du W3C, ni les contrôles internes, ni les 225 mutations d'alors ne voyai
 RDFS entrée au dictionnaire sans que l'état du magasin change — une mise à jour refusée, ou une transaction
 encore ouverte, nomment des termes sans rien publier — n'était plus reconnue par une fermeture déjà
 déposée ; jusqu'à l'écriture suivante, un motif qui la nommait (`?c rdfs:subClassOf ?d`) ne trouvait plus
-les triplets déduits. Les réponses étaient alors incomplètes, jamais fausses. Corrigé (I4.7, « Termes
-privés ») ; le scénario « le vocabulaire n'a pas à être stocké » rejoue le cas, et la mutation qui défait la
-correction est détectée. Ce que ce défaut apprend : les contrôles comparent des fermetures et des réponses
-sur des magasins dont le dictionnaire ne bouge pas entre le calcul et la requête ; la vie du dictionnaire
-est un axe d'essai à part, que ce scénario ouvre.
+les triplets déduits. Aucun triplet rendu n'était faux, mais il en manquait — et une requête qui nie ou qui
+compte (`NOT EXISTS`, `MINUS`, `COUNT`) raisonnait sur ce manque. Corrigé (I4.7, « Termes privés ») ; le
+scénario « le vocabulaire n'a pas à être stocké » rejoue le cas, et la mutation qui défait la correction est
+détectée. Ce que ce défaut apprend : les contrôles comparent des fermetures et des réponses sur des magasins
+dont le dictionnaire ne bouge pas entre le calcul et la requête ; la vie du dictionnaire est un axe d'essai
+à part, que ce scénario ouvre.
+
+Suivre cet axe a fait trouver un **second défaut**, de la même famille, que seule la concurrence
+déclenchait. Une requête garde jusqu'à sa fin le nom qu'elle a donné à un terme. Si elle nommait une IRI du
+vocabulaire que le dictionnaire ignorait, puis qu'un écrivain l'y faisait entrer avant que la requête
+n'obtienne la fermeture d'un graphe — calculée par elle ou par une autre —, cette fermeture portait l'IRI
+sous son identifiant du magasin, que la requête ne reconnaissait pas. Pour cette requête-là, et pour elle
+seule — la suivante répondait juste —, les motifs nommant l'IRI ne trouvaient plus les triplets déduits ;
+et, le même terme portant alors deux noms dans la requête, une jointure entre deux graphes pouvait se vider,
+un `DISTINCT` ou un `GROUP BY` le compter deux fois. La fenêtre est étroite : il faut qu'une IRI du
+vocabulaire RDFS entre pour la première fois au dictionnaire pendant la requête. Le scénario à fils réels
+l'a pourtant atteinte à chacune de ses douze exécutions sous la mutation qui défait la correction.
+
+Corrigé (I4.7, « Le dictionnaire bouge pendant qu'on raisonne ») : la liaison traduit le nom de chaque IRI
+de la théorie, et une théorie ne nomme chaque IRI qu'une fois. Deux mutations défont ces deux corrections
+(227ᵉ et 228ᵉ) ; les essais de `crates/rusted-sparql/tests/entailment.rs`, où l'écrivain intervient à un
+instant choisi du calcul, les détectent, et ils ont rejoint les batteries de la campagne. Le cas voisin
+d'une mise à jour qui écrit le vocabulaire puis raisonne avec lui dans ses opérations suivantes a été essayé
+de même : il était juste.
 
 ### Coût de l'inférence, jeu de type LUBM
 
@@ -154,10 +191,11 @@ comparables aux résultats publiés de LUBM.
 - La mémoire est de **72 octets par triplet déduit**, comme annoncé (CI-L1).
 - Sous `rdfs`, les deux tiers des triplets déduits sont de la forme `x rdf:type rdfs:Resource` ou portent sur
   des littéraux (triplets généralisés, jamais rendus) : c'est le prix des axiomes, que `rhodf` ne paie pas.
-- Ces mesures précèdent les deux corrections de la relecture finale (I5.2). Rejouées avant et après elles sur
+- Ces mesures précèdent les corrections de la relecture finale (I5.2). Rejouées avant et après elles sur
   5 universités, deux fois chacune, sur une machine plus lente que celle des tableaux, elles ne s'en
-  distinguent pas : fermeture `rdfs` en 4,1 s et 4,2 s avant, 4,0 s et 4,3 s après ; mêmes durées de requêtes,
-  au bruit près.
+  distinguent pas. Fermeture `rdfs` : 4,1 s et 4,2 s avant les deux premières corrections, 4,0 s et 4,3 s
+  après ; 3,8 s et 4,1 s avant la troisième (les noms du vocabulaire sous écriture concurrente), 4,0 s et
+  4,0 s après. Mêmes durées de requêtes, au bruit près.
 
 **Requêtes**, fermeture acquise (20 universités, mode mémoire, médiane de 3 exécutions) :
 
@@ -252,7 +290,7 @@ Ce que les mesures disent à la version optimisée :
 | CA-INF-03 | Contrôle par le modèle | ✅ aucune violation |
 | CA-INF-04 | Second calcul | ✅ fermetures isomorphes |
 | CA-INF-05 | ρdf face à RDFS | ✅ sous l'hypothèse de I4.4 |
-| CA-INF-06 | Mutations | ✅ 226 mutations, toutes détectées |
+| CA-INF-06 | Mutations | ✅ 228 mutations, toutes détectées |
 | CA-INF-07 | Sans inférence : mêmes résultats, pas de ralentissement | ✅ 334 tests et 2683 tests W3C inchangés ; banc : aucune mesure porteuse d'objectif au-delà de 3 % |
-| CA-INF-08 | Scénarios identiques dans les deux modes | ✅ 18 scénarios |
+| CA-INF-08 | Scénarios identiques dans les deux modes | ✅ 20 scénarios |
 | CA-INF-09 | Coût mesuré et publié | ✅ I5.5 |

@@ -8,8 +8,11 @@
 #
 # Usage : scripts/inference-mutations.sh [--filter <texte>] [--report <fichier>]
 #
+# Une batterie qui ne rend pas son verdict dans le délai imparti n'a rien prouvé : un
+# blocage n'est pas compté comme une détection, la campagne s'interrompt.
+#
 # Code de retour : 0 si toutes les mutations sont détectées, 1 s'il y a des survivantes,
-# 2 si la campagne n'a pas pu avoir lieu.
+# 2 si la campagne n'a pas pu avoir lieu ou n'a pas pu conclure.
 
 set -u
 cd "$(dirname "$0")/.."
@@ -50,13 +53,15 @@ for line in sys.stdin:
 }
 
 unit=$(executable rusted_inference lib)
+junction_unit=$(executable rusted_sparql lib)
+junction=$(executable entailment test)
 properties=$(executable properties test)
 w3c=$(executable w3c test)
 checks=$(executable inference_checks test)
 scenarios=$(executable store test)
 server=$(executable server test)
 cli=$(executable cli test)
-for binary in "$unit" "$properties" "$w3c" "$checks" "$scenarios" "$server" "$cli"; do
+for binary in "$unit" "$junction_unit" "$junction" "$properties" "$w3c" "$checks" "$scenarios" "$server" "$cli"; do
     if [ -z "$binary" ] || [ ! -x "$binary" ]; then
         echo "exécutable de test introuvable" >&2
         exit 2
@@ -65,15 +70,36 @@ done
 
 catalogue=$(cargo run -q -p rusted-inference $features --example mutations) || exit 2
 
-# Les batteries, de la plus rapide à la plus lente : nom, puis commande.
+# Délai accordé à une batterie, en secondes ; la plus longue dure quelques secondes.
+delay=300
+stalled="DÉLAI DÉPASSÉ"
+
+# Exécute une batterie : nom, puis commande. En cas d'échec, écrit le nom de la batterie,
+# précédé de « $stalled » si elle n'a pas rendu de verdict dans le délai.
+battery() {
+    local name=$1 status
+    shift
+    timeout -k 10 "$delay" "$@" >/dev/null 2>&1
+    status=$?
+    [ "$status" -eq 0 ] && return 0
+    case "$status" in
+        124 | 137) echo "$stalled : $name" ;;
+        *) echo "$name" ;;
+    esac
+    return 1
+}
+
+# Les batteries, de la plus rapide à la plus lente ; écrit le nom de la première qui échoue.
 run_batteries() {
-    "$unit" -q >/dev/null 2>&1 || { echo "tests unitaires"; return; }
-    "$w3c" -q >/dev/null 2>&1 || { echo "suites du W3C"; return; }
-    RUSTED_INFERENCE_CASES=40 timeout 300 "$properties" -q >/dev/null 2>&1 || { echo "propriétés"; return; }
-    timeout 300 "$scenarios" -q inference >/dev/null 2>&1 || { echo "scénarios"; return; }
-    RUSTED_INFERENCE_CASES=20 timeout 300 "$checks" -q >/dev/null 2>&1 || { echo "contrôles croisés"; return; }
-    timeout 300 "$server" -q entailment >/dev/null 2>&1 || { echo "serveur"; return; }
-    timeout 300 "$cli" -q entailment >/dev/null 2>&1 || { echo "ligne de commande"; return; }
+    battery "tests unitaires" "$unit" -q || return
+    battery "jonction SPARQL" "$junction_unit" -q entailment:: || return
+    battery "jonction SPARQL" "$junction" -q || return
+    battery "suites du W3C" "$w3c" -q || return
+    RUSTED_INFERENCE_CASES=40 battery "propriétés" "$properties" -q || return
+    battery "scénarios" "$scenarios" -q inference || return
+    RUSTED_INFERENCE_CASES=20 battery "contrôles croisés" "$checks" -q || return
+    battery "serveur" "$server" -q entailment || return
+    battery "ligne de commande" "$cli" -q entailment || return
     echo ""
 }
 
@@ -92,6 +118,12 @@ while IFS= read -r mutation; do
     case "$mutation" in *"$filter"*) ;; *) continue ;; esac
     total=$((total + 1))
     killer=$(RUSTED_INFERENCE_MUTATION="$mutation" run_batteries)
+    case "$killer" in
+        "$stalled"*)
+            echo "mutation $mutation — $killer (${delay} s) : campagne interrompue, rien n'est prouvé pour elle" >&2
+            exit 2
+            ;;
+    esac
     if [ -z "$killer" ]; then
         survivors=$((survivors + 1))
         killer="SURVIVANTE"
@@ -112,7 +144,8 @@ if [ -n "$report" ]; then
         echo
         echo "| Mutation | Détectée par |"
         echo "|---|---|"
-        printf '%s' "$lines" | awk -F'\t' '{ printf "| `%s` | %s |\n", $1, $2 }'
+        # Une barre verticale dans un nom (triplets d'amorce) est échappée : elle fermerait la cellule.
+        printf '%s' "$lines" | sed 's/|/\\|/g' | awk -F'\t' '{ printf "| `%s` | %s |\n", $1, $2 }'
     } > "$report"
 fi
 [ "$survivors" -eq 0 ]

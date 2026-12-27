@@ -68,6 +68,8 @@ mod enabled {
         "sparql:merge-not-closed",
         "sparql:private-not-translated",
         "sparql:store-names-not-translated",
+        "sparql:local-names-not-translated",
+        "sparql:theory-names-not-kept",
         "sparql:inconsistent-accepted",
         "sparql:update-explicit",
         "sparql:literals-not-canonical",

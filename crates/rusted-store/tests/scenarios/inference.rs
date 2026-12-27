@@ -7,6 +7,7 @@ use rusted_store::{
     Entailment, Error, EvalError, GraphName, LoadOptions, NamedNode, OnInconsistent, QueryOptions, QueryResults,
     RdfFormat, Store, StoreOptions, UpdateOptions,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PREFIXES: &str = "PREFIX ex: <http://example.org/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
@@ -658,4 +659,147 @@ fn the_deadline_covers_the_computation() {
     // Sans échéance, le calcul aboutit et sa fermeture est gardée.
     assert!(ask(&store, Entailment::Rdfs, "ASK { ex:c0 rdfs:subClassOf ex:c40 }"));
     assert!(store.entailment_memory().0 > 100 * kept);
+}
+
+/// Un écrivain fait entrer le vocabulaire RDFS, terme après terme, dans un graphe que
+/// les lecteurs n'interrogent pas. Ni l'état qu'ils lisent ni les triplets déduits des
+/// graphes qu'ils interrogent n'en dépendent : leurs réponses ne doivent pas changer,
+/// à quelque moment que le vocabulaire entre au dictionnaire — avant, pendant ou après
+/// le calcul des triplets déduits, d'un graphe à l'autre d'une même requête.
+#[test]
+fn concurrent_writers_do_not_disturb_entailed_answers() {
+    const GRAPH_A: &str = "ex:x ex:p ex:y . ex:x rdf:type ex:C . ex:C ex:p ex:D .";
+    const GRAPH_B: &str = "ex:x ex:q ex:z . ex:z rdf:type ex:C . ex:C ex:p ex:D .";
+    const VOCABULARY: [&str; 16] = [
+        "rdf:Property", "rdfs:Resource", "rdfs:Class", "rdfs:subClassOf", "rdfs:subPropertyOf", "rdfs:domain",
+        "rdfs:range", "rdfs:Literal", "rdfs:Datatype", "rdfs:member", "rdfs:ContainerMembershipProperty",
+        "rdfs:label", "rdfs:comment", "rdfs:seeAlso", "rdfs:isDefinedBy", "rdf:langString",
+    ];
+    let queries = [
+        "SELECT ?p WHERE { GRAPH ex:a { ?p rdf:type rdf:Property } GRAPH ex:b { ?p rdf:type rdf:Property } }",
+        "SELECT ?p ?q WHERE { GRAPH ex:a { ?p rdfs:subPropertyOf ?q } GRAPH ex:b { ?p rdfs:subPropertyOf ?q } }",
+        "SELECT ?c ?d WHERE { GRAPH ex:a { ?c rdfs:subClassOf ?d } GRAPH ex:b { ?c rdfs:subClassOf ?d } }",
+        "SELECT DISTINCT ?p WHERE { { GRAPH ex:a { ?p rdfs:domain ?c } } UNION { GRAPH ex:b { ?p rdfs:range ?c } } }",
+        "SELECT ?g ?t WHERE { VALUES ?g { ex:a ex:b } GRAPH ?g { rdfs:member rdf:type ?t } }",
+    ];
+    let regimes = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf, Entailment::D];
+    let populate = |store: &Store| {
+        load(store, GRAPH_A, Some("http://example.org/a"));
+        load(store, GRAPH_B, Some("http://example.org/b"));
+    };
+    // Référence : un magasin que personne ne modifie.
+    let quiet = store_with("");
+    populate(&quiet);
+    let expected: Vec<Vec<Vec<String>>> =
+        regimes.iter().map(|&regime| queries.iter().map(|query| rows(&quiet, regime, query)).collect()).collect();
+    // Chaque régime a des réponses à perdre, et `rdfs` en a à toutes les requêtes.
+    assert!(expected.iter().all(|answers| answers.iter().any(|rows| !rows.is_empty())));
+    assert!(expected[0].iter().all(|rows| !rows.is_empty()));
+
+    let rounds = if crate::MODE == rusted_store::StorageMode::Memory { 40 } else { 8 };
+    for round in 0..rounds {
+        let regime = regimes[round % regimes.len()];
+        let expected = &expected[round % regimes.len()];
+        let store = store_with("");
+        populate(&store);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for reader in 0..3 {
+                let (store, done, queries) = (&*store, &done, &queries);
+                scope.spawn(move || {
+                    let mut passes = 0;
+                    // Encore un passage après la dernière écriture.
+                    let mut last = false;
+                    while !last {
+                        last = done.load(Ordering::Acquire);
+                        // Chaque lecteur commence par une autre requête.
+                        for index in 0..queries.len() {
+                            let index = (index + reader) % queries.len();
+                            let answers = rows(store, regime, queries[index]);
+                            assert_eq!(answers, expected[index], "{regime:?}, tour {round}, passage {passes} : {}", queries[index]);
+                        }
+                        passes += 1;
+                    }
+                });
+            }
+            let (store, done) = (&*store, &done);
+            scope.spawn(move || {
+                // Les lecteurs se terminent même si une écriture échoue.
+                struct Done<'a>(&'a AtomicBool);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _done = Done(done);
+                for (index, term) in VOCABULARY.iter().enumerate() {
+                    // Tantôt la transaction est validée, tantôt elle est refusée après
+                    // avoir nommé le terme.
+                    let refused = (index + round) % 3 == 0;
+                    let tail = if refused { " ; INSERT { ?s ex:vu true } WHERE { ?s ex:absent ?o } ; LOAD <file:///absent.ttl>" } else { "" };
+                    let outcome = store.update(&format!("{PREFIXES}INSERT DATA {{ GRAPH ex:autre {{ ex:s{index} ex:nomme {term} }} }}{tail}"));
+                    assert_eq!(outcome.is_err(), refused, "{outcome:?}");
+                    std::thread::yield_now();
+                }
+            });
+        });
+    }
+}
+
+/// Une requête de mise à jour peut écrire du vocabulaire RDFS que le magasin ignorait,
+/// puis raisonner avec ce vocabulaire dans ses opérations suivantes : le résultat est
+/// celui des mêmes opérations envoyées une à une, et les réponses qui suivent sont celles
+/// d'un magasin où ces triplets auraient été chargés d'emblée.
+#[test]
+fn an_update_reasons_with_the_vocabulary_it_has_just_written() {
+    const DATA: &str = "ex:a ex:p ex:b . ex:b ex:q \"x\" .";
+    let operations = [
+        // Écrit en sujet les classes du vocabulaire : elles entrent au dictionnaire.
+        "INSERT { ?c ex:classe true } WHERE { ?c rdf:type rdfs:Class }",
+        // Raisonne avec elles, maintenant qu'elles sont dans les données.
+        "INSERT { ?c ex:sous ?d } WHERE { ?c rdfs:subClassOf ?d . ?c ex:classe true }",
+        "INSERT { ?p ex:domaine ?c } WHERE { ?p rdfs:domain ?c . ?c ex:classe true }",
+        "DELETE { ?c ex:classe true } WHERE { ?c rdfs:subClassOf rdfs:Literal }",
+        "INSERT { ?p rdfs:subPropertyOf ex:r } WHERE { ?p ex:domaine rdfs:Resource }",
+    ];
+    let everything = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    for regime in [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf, Entailment::D] {
+        let options = UpdateOptions { entailment: Some(regime), ..UpdateOptions::default() };
+        // Une à une.
+        let stepwise = store_with(DATA);
+        for operation in operations {
+            stepwise.update_with(&format!("{PREFIXES}{operation}"), &options).unwrap();
+        }
+        // En une seule requête.
+        let together = store_with(DATA);
+        together.update_with(&format!("{PREFIXES}{}", operations.join(" ;\n")), &options).unwrap();
+        let written = rows(&stepwise, Entailment::Simple, everything);
+        assert_eq!(rows(&together, Entailment::Simple, everything), written, "{regime:?}");
+        if regime == Entailment::Rdfs {
+            // Les opérations ont raisonné avec le vocabulaire qu'elles venaient d'écrire.
+            assert!(ask(&stepwise, Entailment::Simple, "ASK { rdfs:Class ex:classe true . rdfs:Datatype ex:sous rdfs:Class }"));
+            assert!(ask(&stepwise, Entailment::Simple, "ASK { rdfs:range ex:domaine rdf:Property . rdfs:label ex:domaine rdfs:Resource ; rdfs:subPropertyOf ex:r }"));
+            assert!(!ask(&stepwise, Entailment::Simple, "ASK { rdfs:Literal ex:classe true }"));
+        }
+        // Mêmes triplets, chargés d'emblée dans un magasin neuf.
+        let loaded = store_with("");
+        let mut triples = Vec::new();
+        stepwise.dump(&mut triples, RdfFormat::NTriples, None).unwrap();
+        loaded.load_str(std::str::from_utf8(&triples).unwrap(), RdfFormat::NTriples, &LoadOptions::default()).unwrap();
+        assert_eq!(rows(&loaded, Entailment::Simple, everything), written, "{regime:?}");
+        let entailed = rows(&loaded, regime, everything);
+        assert!(entailed.len() > written.len(), "{regime:?}");
+        assert_eq!(rows(&stepwise, regime, everything), entailed, "{regime:?}, une à une");
+        assert_eq!(rows(&together, regime, everything), entailed, "{regime:?}, en une requête");
+        // La même requête, refusée à sa dernière opération : rien ne change, ni dans les
+        // données ni dans les réponses, bien qu'elle ait nommé tout ce vocabulaire.
+        let refused = store_with(DATA);
+        let untouched = store_with(DATA);
+        let before = rows(&refused, regime, everything);
+        let outcome = refused.update_with(&format!("{PREFIXES}{} ;\nLOAD <file:///absent.ttl>", operations.join(" ;\n")), &options);
+        assert!(outcome.is_err(), "{regime:?}");
+        assert_eq!(rows(&refused, Entailment::Simple, everything), rows(&untouched, Entailment::Simple, everything), "{regime:?}");
+        assert_eq!(rows(&refused, regime, everything), before, "{regime:?}");
+        assert_eq!(rows(&refused, regime, everything), rows(&untouched, regime, everything), "{regime:?}");
+    }
 }

@@ -223,38 +223,66 @@ pub struct EntailmentOptions<'a> {
 /// Rang à partir duquel sont numérotés les identifiants privés d'une fermeture.
 const PRIVATE_BASE: u64 = 1 << 38;
 
-/// Termes d'une fermeture absents du dictionnaire du magasin. Leurs identifiants sont
-/// pris parmi les identifiants locaux, où aucun identifiant du magasin ne se trouve.
+/// Noms que la théorie d'une fermeture donne à ses termes. Les IRI que le dictionnaire
+/// du magasin ignore sont privées : leurs identifiants sont pris parmi les identifiants
+/// locaux, où aucun identifiant du magasin ne se trouve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PrivateTerms {
+struct TheoryNames {
     /// IRI privées : identifiant et texte.
-    iris: Vec<(Id, Box<str>)>,
-    /// Nombre de témoins.
+    private: Vec<(Id, Box<str>)>,
+    /// IRI que le dictionnaire connaissait : identifiant du magasin et texte.
+    stored: Vec<(Id, Box<str>)>,
+    /// Nombre de témoins, nœuds anonymes privés.
     witnesses: u64,
 }
 
 /// Fournit à une théorie les termes du dictionnaire, ou des termes privés.
 struct Setup<'d, 'a> {
     dict: &'d TermDict<'a>,
-    private: PrivateTerms,
+    names: TheoryNames,
+    /// Identifiant déjà donné à chaque IRI.
+    decided: FastMap<Box<str>, Id>,
+}
+
+impl<'d, 'a> Setup<'d, 'a> {
+    fn new(dict: &'d TermDict<'a>) -> Self {
+        Setup { dict, names: TheoryNames::default(), decided: FastMap::default() }
+    }
 }
 
 impl Interner for Setup<'_, '_> {
     fn iri(&mut self, iri: &str) -> Id {
-        if let Some(known) = self.dict.global().lookup_iri(iri) {
-            return known;
+        // Une IRI garde l'identifiant qu'elle a reçu à sa première rencontre : un écrivain
+        // peut la faire entrer au dictionnaire pendant que la théorie se construit, et
+        // celle-ci ne doit pas la connaître sous deux noms.
+        if let Some(&decided) = self.decided.get(iri) {
+            if rusted_inference::mutation::is("sparql:theory-names-not-kept") {
+                return self.dict.global().lookup_iri(iri).unwrap_or(decided);
+            }
+            return decided;
         }
-        if let Some(&(private, _)) = self.private.iris.iter().find(|(_, text)| &**text == iri) {
-            return private;
-        }
-        let private = id::iri(PRIVATE_BASE + self.private.iris.len() as u64, true);
-        self.private.iris.push((private, iri.into()));
-        private
+        // C'est le dictionnaire du magasin qui est consulté, non celui de la requête :
+        // la base et les fermetures servent à d'autres requêtes. Une requête qui a nommé
+        // l'IRI avant son entrée au dictionnaire la retrouve à la liaison
+        // ([`GraphView::bind`]).
+        let term = match self.dict.global().lookup_iri(iri) {
+            Some(stored) => {
+                self.names.stored.push((stored, iri.into()));
+                stored
+            }
+            None => {
+                let private = id::iri(PRIVATE_BASE + self.names.private.len() as u64, true);
+                self.names.private.push((private, iri.into()));
+                private
+            }
+        };
+        self.decided.insert(iri.into(), term);
+        term
     }
 
     fn witness(&mut self) -> Id {
-        self.private.witnesses += 1;
-        id::bnode(PRIVATE_BASE + self.private.witnesses, true)
+        self.names.witnesses += 1;
+        id::bnode(PRIVATE_BASE + self.names.witnesses, true)
     }
 }
 
@@ -263,7 +291,7 @@ impl Interner for Setup<'_, '_> {
 #[derive(Debug)]
 pub struct Base {
     theory: Theory,
-    private: PrivateTerms,
+    names: TheoryNames,
     triples: TripleSet,
     /// Termes des types `xsd:string`, `rdf:langString`, `rdf:dirLangString` (0 si le
     /// régime ne les reconnaît pas).
@@ -274,7 +302,7 @@ pub struct Base {
 impl Base {
     fn build(dict: &TermDict<'_>, options: &EntailmentOptions<'_>) -> Base {
         let regime = options.regime;
-        let mut setup = Setup { dict, private: PrivateTerms::default() };
+        let mut setup = Setup::new(dict);
         let theory = Theory::new(regime.regime(), &regime.recognized(), &mut setup);
         let string_types =
             [Datatype::String, Datatype::LangString, Datatype::DirLangString].map(|d| theory.datatype_term(d).unwrap_or(0));
@@ -286,14 +314,14 @@ impl Base {
         // La base est petite (quelques centaines de triplets) : elle est imputée sans
         // pouvoir être refusée.
         charge.set(triples.bytes() as u64);
-        Base { theory, private: setup.private, triples, string_types, _charge: charge }
+        Base { theory, names: setup.names, triples, string_types, _charge: charge }
     }
 
     /// Vrai si la base a été construite avec les identifiants que le dictionnaire
     /// donnerait aujourd'hui : une IRI du vocabulaire entrée depuis au dictionnaire
     /// porte un identifiant du magasin, que les triplets explicites emploient.
     fn matches(&self, dict: &TermDict<'_>) -> bool {
-        self.private.iris.iter().all(|(_, text)| dict.global().lookup_iri(text).is_none())
+        self.names.private.iter().all(|(_, text)| dict.global().lookup_iri(text).is_none())
     }
 
     /// Base du régime, prise au dépôt si elle y est encore valable.
@@ -495,9 +523,9 @@ impl Inspection {
 const SET_ENTRY_BYTES: u64 = 24;
 
 /// Écrit un terme d'une fermeture, pour un message.
-fn describe(dict: &TermDict<'_>, private: &PrivateTerms, term: Id) -> String {
+fn describe(dict: &TermDict<'_>, names: &TheoryNames, term: Id) -> String {
     if id::is_local(term) {
-        if let Some((_, text)) = private.iris.iter().find(|&&(known, _)| known == term) {
+        if let Some((_, text)) = names.private.iter().find(|&&(known, _)| known == term) {
             return format!("<{text}>");
         }
         if id::is_bnode(term) {
@@ -677,7 +705,7 @@ impl Closure {
                 .filter(|_| !rusted_inference::mutation::is("consistency:ill-typed"))
                 .map(|literal| Contradiction::IllTyped { literal })
                 .or_else(|| consistency::check(theory, &[explicit_source, &unhidden, &derived], &terms))
-                .map(|contradiction| contradiction.message(&|term| describe(dict, &base.private, term)))
+                .map(|contradiction| contradiction.message(&|term| describe(dict, &base.names, term)))
         } else {
             None
         };
@@ -881,10 +909,13 @@ impl<'a> Views<'a> {
 /// Liaison d'une fermeture à une requête : traduction des termes privés.
 pub(crate) struct GraphView {
     pub(crate) closure: Arc<Closure>,
-    /// Identifiant de la requête → identifiant privé.
+    /// Identifiant de la requête → identifiant de la fermeture.
     inbound: FastMap<Id, Id>,
-    /// Identifiant privé → identifiant de la requête.
+    /// Identifiant de la fermeture → identifiant de la requête.
     outbound: FastMap<Id, Id>,
+    /// Vrai si la traduction porte aussi sur des identifiants du magasin employés par la
+    /// fermeture (voir [`GraphView::bind`]).
+    renamed: bool,
 }
 
 /// Position d'un motif, vue de la fermeture.
@@ -902,23 +933,41 @@ impl GraphView {
     pub(crate) fn bind(closure: Arc<Closure>, dict: &TermDict<'_>) -> GraphView {
         let mut inbound = FastMap::default();
         let mut outbound = FastMap::default();
-        for (private, text) in &closure.base.private.iris {
+        for (private, text) in &closure.base.names.private {
             let query = dict.iri(text);
             inbound.insert(query, *private);
             outbound.insert(*private, query);
         }
-        GraphView { closure, inbound, outbound }
+        // Une requête garde jusqu'à sa fin le nom qu'elle a donné à un terme. Si elle a
+        // nommé une IRI du vocabulaire avant qu'un écrivain ne la fasse entrer au
+        // dictionnaire, une fermeture calculée depuis la porte sous son identifiant du
+        // magasin, la requête sous un identifiant local : ils sont traduits l'un dans
+        // l'autre. Aucun triplet explicite de l'état que lit la requête n'emploie cette
+        // IRI : cet état est antérieur à son entrée au dictionnaire. Une IRI que la
+        // requête n'a pas encore nommée prendra, elle, son identifiant du magasin : seul
+        // le dictionnaire local de la requête est consulté.
+        let mut renamed = false;
+        if !rusted_inference::mutation::is("sparql:local-names-not-translated") {
+            for (stored, text) in &closure.base.names.stored {
+                if let Some(local) = dict.local_iri(text) {
+                    inbound.insert(local, *stored);
+                    outbound.insert(*stored, local);
+                    renamed = true;
+                }
+            }
+        }
+        GraphView { closure, inbound, outbound, renamed }
     }
 
     fn position(&self, term: Id) -> Position {
         if term == id::NONE {
             return Position::Free;
         }
-        // Un terme privé de la fermeture, sous le nom que lui donne la requête. Ce nom
-        // peut être un identifiant du magasin : une IRI du vocabulaire entrée au
-        // dictionnaire depuis le calcul de la fermeture — par une mise à jour refusée,
-        // qui nomme des termes sans changer l'état — garde, dans la fermeture, son
-        // identifiant privé.
+        // Un terme de la fermeture, sous le nom que lui donne la requête. Ce nom peut
+        // être un identifiant du magasin : une IRI du vocabulaire entrée au dictionnaire
+        // depuis le calcul de la fermeture — par une mise à jour refusée ou par une
+        // transaction encore ouverte, qui nomment des termes sans changer l'état que lit
+        // la requête — garde, dans la fermeture, son identifiant privé.
         let translated = id::is_local(term) || !rusted_inference::mutation::is("sparql:store-names-not-translated");
         if translated && !self.inbound.is_empty() {
             if let Some(&private) = self.inbound.get(&term) {
@@ -942,7 +991,11 @@ impl GraphView {
         if rusted_inference::mutation::is("sparql:private-not-translated") {
             return term;
         }
-        if id::is_local(term) && id::is_iri(term) { self.outbound.get(&term).copied().unwrap_or(term) } else { term }
+        if id::is_iri(term) && (id::is_local(term) || self.renamed) {
+            self.outbound.get(&term).copied().unwrap_or(term)
+        } else {
+            term
+        }
     }
 
     /// Nombre approché de triplets déduits correspondant au motif : témoins et triplets
@@ -1092,5 +1145,41 @@ mod tests {
         assert_eq!(budget.used(), 0);
         // Sans budget : jamais de refus.
         assert!(Charge::new(None).set(u64::MAX));
+    }
+
+    /// Une théorie connaît chaque IRI sous un seul nom, celui de sa première rencontre,
+    /// même si un écrivain fait entrer l'IRI au dictionnaire pendant sa construction.
+    #[test]
+    fn a_theory_names_each_iri_once() {
+        const CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
+        const RESOURCE: &str = "http://www.w3.org/2000/01/rdf-schema#Resource";
+        let storage = rusted_storage::Storage::new();
+        let dict = TermDict::new(storage.dictionary());
+        let mut setup = Setup::new(&dict);
+        let class = setup.iri(CLASS);
+        let resource = setup.iri(RESOURCE);
+        assert!(id::is_local(class) && id::is_local(resource) && class != resource);
+        assert_eq!(setup.iri(CLASS), class);
+        // Un écrivain nomme l'IRI : elle entre au dictionnaire.
+        let update = crate::parse_update(&format!("INSERT DATA {{ <http://example.org/s> <http://example.org/p> <{CLASS}> }}"), None)
+            .expect("mise à jour valide");
+        let mut tx = storage.transaction();
+        crate::evaluate_update(&update, &mut tx, &crate::UpdateOptions::default()).expect("mise à jour exécutée");
+        tx.commit().expect("validation");
+        let stored = storage.dictionary().lookup_iri(CLASS).expect("IRI entrée au dictionnaire");
+        // La théorie en cours de construction garde le nom qu'elle a donné.
+        assert_eq!(setup.iri(CLASS), class);
+        assert_eq!(setup.iri(RESOURCE), resource);
+        assert_eq!(setup.names.private, [(class, CLASS.into()), (resource, RESOURCE.into())]);
+        assert!(setup.names.stored.is_empty());
+        // Une théorie construite ensuite la connaît sous son identifiant du magasin.
+        let mut later = Setup::new(&dict);
+        assert_eq!(later.iri(CLASS), stored);
+        assert_eq!(later.iri(CLASS), stored);
+        assert_eq!(later.names.stored, [(stored, CLASS.into())]);
+        assert!(later.names.private.is_empty());
+        // Les autres restent privées.
+        assert!(id::is_local(later.iri(RESOURCE)));
+        assert_eq!(later.names.private.len(), 1);
     }
 }

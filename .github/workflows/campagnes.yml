@@ -46,6 +46,7 @@ on:
       - scripts/inference-mutations.sh
       - crates/rusted-inference/**
       - crates/rusted-sparql/src/entailment.rs
+      - crates/rusted-sparql/tests/entailment.rs
 
 permissions:
   contents: read

@@ -10,7 +10,7 @@
 |---|---|---|
 | CT-01, CT-02 | Rust stable (version minimale 1.89), **aucune dépendance externe** | Pas de raisonneur ni de moteur Datalog tiers : le moteur de règles est écrit dans le dépôt. |
 | — | `#![forbid(unsafe_code)]` dans toutes les *crates* | S'applique à la nouvelle *crate* `rusted-inference`. |
-| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à une méthode d'accès près (`Snapshot::shared_state` : l'identité d'un instantané). |
+| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à deux méthodes d'accès près, qui ne font que lire : `Snapshot::shared_state` (l'identité d'un instantané) et `TermDict::local_iri` (le nom local qu'une requête a donné à une IRI). |
 | — | Banc en Python, bibliothèque standard seule | Le générateur de type LUBM est écrit ainsi. |
 
 ## I3.2 Compatibilité
