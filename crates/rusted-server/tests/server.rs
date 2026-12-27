@@ -1039,3 +1039,66 @@ fn early_errors_reach_a_client_that_is_still_sending() {
     assert_eq!(server.post("/store?default", "application/json", &document).status, 415);
     assert_eq!(server.post("/inconnu", "text/plain", &document).status, 404);
 }
+
+/// Inférence : régime par défaut du service, paramètre `entailment` de chaque requête,
+/// refus d'un graphe incohérent, description de service.
+#[test]
+fn entailment_regimes() {
+    const RDFS: &str = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+    let data = format!(
+        "{PREFIX}{RDFS} INSERT DATA {{ :Article rdfs:subClassOf :Publication . :b1 a :Publication . :b2 a :Article }}"
+    );
+    let query = format!("{PREFIX} SELECT ?x WHERE {{ ?x a :Publication }}");
+    let count = |response: &HttpResponse| {
+        assert_eq!(response.status, 200, "{}", text(response));
+        text(response).lines().count() - 1
+    };
+    let csv = "text/csv";
+
+    // Service sans inférence : le paramètre en demande une, requête par requête.
+    let fixture = Fixture::new();
+    fixture.store.update(&data).unwrap();
+    assert_eq!(count(&fixture.query(&query, csv)), 1);
+    let with = |regime: &str| fixture.get(&format!("/sparql?query={}&entailment={regime}", encode(&query)), csv);
+    assert_eq!(count(&with("rdfs")), 2);
+    assert_eq!(count(&with("rhodf")), 2);
+    assert_eq!(count(&with("RDFS")), 2);
+    assert_eq!(count(&with(&encode("http://www.w3.org/ns/entailment/RDFS"))), 2);
+    assert_eq!(count(&with("rdf")), 1);
+    assert_eq!(count(&with("simple")), 1);
+    let unknown = with("owl");
+    assert_eq!(unknown.status, 400);
+    assert!(text(&unknown).contains("entailment"), "{}", text(&unknown));
+    // Par POST, en formulaire.
+    let form = format!("query={}&entailment=rdfs", encode(&query));
+    let posted = fixture.request("POST", "/sparql", &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", csv)], Some(&form));
+    assert_eq!(count(&posted), 2);
+    // Mise à jour : la clause WHERE voit les triplets déduits.
+    let update = format!("{PREFIX} INSERT {{ ?x :listed true }} WHERE {{ ?x a :Publication }}");
+    let response = fixture.post("/update?entailment=rdfs", "application/sparql-update", &update);
+    assert_eq!(response.status, 204, "{}", text(&response));
+    assert_eq!(count(&fixture.query(&format!("{PREFIX} SELECT ?x WHERE {{ ?x :listed true }}"), csv)), 2);
+    // La description de service annonce le régime par défaut.
+    let description = text(&fixture.get("/sparql", "text/turtle"));
+    assert!(description.contains("entailment/Simple"), "{description}");
+
+    // Service sous RDFS par défaut.
+    let store = Store::with_options(StoreOptions { entailment: rusted_store::Entailment::Rdfs, ..StoreOptions::default() });
+    let rdfs = Fixture::with(store, ServerOptions { threads: 2, ..Default::default() });
+    rdfs.store.update(&data).unwrap();
+    assert_eq!(count(&rdfs.query(&query, csv)), 2);
+    assert_eq!(count(&rdfs.get(&format!("/sparql?query={}&entailment=simple", encode(&query)), csv)), 1);
+    assert!(text(&rdfs.get("/sparql", "text/turtle")).contains("entailment/RDFS"));
+    // Le Graph Store rend les triplets explicites.
+    let graph = rdfs.get("/store?default", "application/n-triples");
+    assert_eq!(text(&graph).lines().count(), 3);
+    // Un graphe incohérent : la requête est refusée, le message désigne la contradiction.
+    rdfs.store
+        .update(&format!("{PREFIX}{RDFS} INSERT DATA {{ :p rdfs:range <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> . :a :p \"x\" }}"))
+        .unwrap();
+    let refused = rdfs.query(&query, csv);
+    assert_eq!(refused.status, 500);
+    assert!(text(&refused).contains("incohérent") && text(&refused).contains("langString"), "{}", text(&refused));
+    // Sans inférence, le même graphe reste interrogeable.
+    assert_eq!(count(&rdfs.get(&format!("/sparql?query={}&entailment=simple", encode(&query)), csv)), 1);
+}
