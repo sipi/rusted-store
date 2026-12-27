@@ -93,6 +93,28 @@ impl TripleSet {
         added
     }
 
+    /// Nombre de triplets correspondant au motif (un composant nul est libre), en temps
+    /// logarithmique.
+    pub fn count(&self, s: Term, p: Term, o: Term) -> usize {
+        match (s != 0, p != 0, o != 0) {
+            (true, true, true) => usize::from(self.contains(&[s, p, o])),
+            (true, true, false) => prefix_range(&self.spo, &[s, p]).len(),
+            (true, false, false) => prefix_range(&self.spo, &[s]).len(),
+            (false, false, false) => self.spo.len(),
+            (false, true, true) => prefix_range(&self.pos, &[p, o]).len(),
+            (false, true, false) => prefix_range(&self.pos, &[p]).len(),
+            (true, false, true) => prefix_range(&self.osp, &[o, s]).len(),
+            (false, false, true) => prefix_range(&self.osp, &[o]).len(),
+        }
+    }
+
+    /// Rend la mémoire réservée au-delà des triplets présents.
+    pub fn shrink_to_fit(&mut self) {
+        self.spo.shrink_to_fit();
+        self.pos.shrink_to_fit();
+        self.osp.shrink_to_fit();
+    }
+
     /// Les triplets, dans l'ordre sujet, prédicat, objet.
     pub fn iter(&self) -> impl Iterator<Item = Triple> + '_ {
         self.spo.iter().copied()
@@ -176,6 +198,7 @@ mod tests {
                         .filter(|t| (s == 0 || t[0] == s) && (p == 0 || t[1] == p) && (o == 0 || t[2] == o))
                         .collect();
                     assert_eq!(collect(&set, s, p, o), expected, "motif {s} {p} {o}");
+                    assert_eq!(set.count(s, p, o), expected.len(), "décompte du motif {s} {p} {o}");
                 }
             }
         }

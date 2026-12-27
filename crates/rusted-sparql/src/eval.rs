@@ -12,7 +12,7 @@
 //! spécification.
 
 use crate::algebra::QueryDataset;
-use crate::entailment::{Closure, ClosureKey, Entailment, EntailmentOptions, GraphView, OnInconsistent};
+use crate::entailment::Views;
 use crate::error::EvalError;
 use crate::plan::{
     ExistsPlan, IsolatedPlan, MinusKind, Node, PTerm, SelectPlan, ServicePlan, Slot, Step,
@@ -25,7 +25,6 @@ use rusted_storage::id::{self, Id};
 use rusted_storage::{GraphSelector, State, TermDict};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Ligne de solution : un identifiant par emplacement, [`id::NONE`] si non lié.
@@ -346,25 +345,10 @@ pub struct EvalOptions<'a> {
     pub query_bytes: u64,
     /// Gestionnaire des appels `SERVICE`.
     pub service: Option<&'a dyn ServiceHandler>,
-    /// Régime d'inférence ; sans lui (ou sous le régime simple), appariement simple.
-    pub entailment: Option<EntailmentOptions<'a>>,
+    /// Vues des graphes actifs sous le régime d'inférence de l'évaluation ; sans elles,
+    /// appariement simple.
+    pub entailment: Option<&'a Views<'a>>,
 }
-
-/// Inférence d'une évaluation : options, et vues des graphes actifs déjà rencontrés.
-struct EntailmentState<'a> {
-    options: EntailmentOptions<'a>,
-    /// Graphes dont la fusion forme le graphe par défaut, triés.
-    default_graphs: Vec<Id>,
-    /// Vues par graphe actif ([`id::NONE`] : le graphe par défaut du jeu de données).
-    views: RefCell<FastMap<Id, Rc<GraphView>>>,
-    /// Dernière vue employée : les motifs d'une même requête lisent le plus souvent
-    /// le même graphe.
-    last: RefCell<Option<(ActiveGraph, Rc<GraphView>)>>,
-}
-
-/// Nombre de vues qu'une évaluation retient ; au-delà elle les abandonne (le dépôt
-/// partagé, s'il existe, les lui rendra).
-const RETAINED_VIEWS: usize = 64;
 
 fn key_hash(values: impl Iterator<Item = Id>) -> u64 {
     let mut hash = 0x9e37_79b9_7f4a_7c15u64;
@@ -402,7 +386,7 @@ pub struct Evaluator<'a> {
     pub(crate) bnode_labels_used: Cell<bool>,
     pub(crate) regex_cache: RefCell<Option<(String, String, Rc<Regex>)>>,
     pub(crate) nodes_cache: RefCell<Option<(ActiveGraph, Rc<NodeList>)>>,
-    entailment: Option<EntailmentState<'a>>,
+    entailment: Option<&'a Views<'a>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -452,12 +436,7 @@ impl<'a> Evaluator<'a> {
             bnode_labels_used: Cell::new(false),
             regex_cache: RefCell::new(None),
             nodes_cache: RefCell::new(None),
-            entailment: options.entailment.filter(|entailment| entailment.regime != Entailment::Simple).map(|options| {
-                let mut default_graphs = dataset.default.clone();
-                default_graphs.sort_unstable();
-                default_graphs.dedup();
-                EntailmentState { options, default_graphs, views: RefCell::new(FastMap::default()), last: RefCell::new(None) }
-            }),
+            entailment: options.entailment,
         }
     }
 
@@ -624,76 +603,6 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Vue du graphe actif sous le régime d'inférence de l'évaluation ; sa fermeture
-    /// est prise au dépôt partagé ou calculée à la première demande.
-    fn view(&self, entailment: &EntailmentState<'a>, graph: ActiveGraph) -> Result<Rc<GraphView>, EvalError> {
-        if let Some((known, view)) = &*entailment.last.borrow() {
-            if *known == graph {
-                return Ok(Rc::clone(view));
-            }
-        }
-        let key = match graph {
-            ActiveGraph::Default => id::NONE,
-            ActiveGraph::Named(name) => name,
-        };
-        let known = entailment.views.borrow().get(&key).cloned();
-        let view = match known {
-            Some(view) => view,
-            None => {
-                let options = &entailment.options;
-                let graphs: &[Id] = match &graph {
-                    // Mutation : seul le premier des graphes fusionnés est complété.
-                    ActiveGraph::Default if rusted_inference::mutation::is("sparql:merge-not-closed") => {
-                        &entailment.default_graphs[..entailment.default_graphs.len().min(1)]
-                    }
-                    ActiveGraph::Default => &entailment.default_graphs,
-                    ActiveGraph::Named(name) => std::slice::from_ref(name),
-                };
-                // Sous le régime D, la fermeture emploie des littéraux propres à la
-                // requête : elle n'est pas partagée.
-                let cache = options.cache.filter(|_| options.regime != Entailment::D);
-                let key_regime =
-                    if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
-                let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
-                let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
-                    Some(closure) => closure,
-                    None => {
-                        let built = Closure::build(self.dict, self.state, graphs, options, &mut || self.check_deadline())?;
-                        let built = Arc::new(built);
-                        match cache {
-                            Some(cache) => cache.insert(closure_key, built),
-                            None => built,
-                        }
-                    }
-                };
-                let refuse = !rusted_inference::mutation::is("sparql:inconsistent-accepted");
-                if let (Some(contradiction), OnInconsistent::Refuse, true) =
-                    (closure.contradiction(), options.on_inconsistent, refuse)
-                {
-                    let name = match graph {
-                        ActiveGraph::Default => "le graphe par défaut".to_owned(),
-                        ActiveGraph::Named(name) => {
-                            format!("le graphe {}", self.dict.decode(name).map(|term| term.to_string()).unwrap_or_default())
-                        }
-                    };
-                    return Err(EvalError::Inconsistent(format!(
-                        "dans {name}, sous le régime {}, {contradiction}",
-                        options.regime
-                    )));
-                }
-                let view = Rc::new(GraphView::bind(closure, self.dict));
-                let mut views = entailment.views.borrow_mut();
-                if views.len() >= RETAINED_VIEWS {
-                    views.clear();
-                }
-                views.insert(key, Rc::clone(&view));
-                view
-            }
-        };
-        *entailment.last.borrow_mut() = Some((graph, Rc::clone(&view)));
-        Ok(view)
-    }
-
     /// Parcourt les triplets du graphe actif correspondant au motif (un composant nul
     /// est libre), sous le régime d'inférence de l'évaluation : les triplets explicites,
     /// puis les triplets déduits. Chaque triplet n'est donné qu'une fois.
@@ -711,20 +620,20 @@ impl<'a> Evaluator<'a> {
         o_written: bool,
         f: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError>,
     ) -> Result<bool, EvalError> {
-        let Some(entailment) = &self.entailment else {
+        let Some(views) = self.entailment else {
             return self.scan_explicit(graph, s, p, o, f);
         };
-        let view = self.view(entailment, graph)?;
+        let key = match graph {
+            ActiveGraph::Default => id::NONE,
+            ActiveGraph::Named(name) => name,
+        };
+        let view = views.view(key)?;
         if !view.replaces_explicit() && !self.scan_explicit(graph, s, p, o, f)? {
             return Ok(false);
         }
         let bound_as_written = rusted_inference::mutation::is("sparql:bound-as-written");
         let (s_written, o_written) = (s_written || bound_as_written, o_written || bound_as_written);
-        let graphs: &[Id] = match &graph {
-            ActiveGraph::Default => &entailment.default_graphs,
-            ActiveGraph::Named(name) => std::slice::from_ref(name),
-        };
-        view.scan(self.dict, self.state, graphs, [s, p, o], s_written, o_written, &mut |triple| {
+        views.scan(&view, key, [s, p, o], s_written, o_written, &mut |triple| {
             self.tick()?;
             f(triple)
         })

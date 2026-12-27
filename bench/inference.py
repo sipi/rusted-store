@@ -148,12 +148,17 @@ def measure(options, log):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def spaced(number):
+    """Entier écrit avec une espace entre les milliers."""
+    return f"{number:,}".replace(",", " ")
+
+
 def report(options, measures):
     lines = [
         f"## {options.universities} université(s), mode {options.storage}",
         "",
-        f"Machine : {machine()}. {measures['triples']:,} triplets explicites, chargés en {measures['load_seconds']:.1f} s. "
-        f"Durées médianes sur {options.runs} exécutions.".replace(",", " "),
+        f"Machine : {machine()}. {spaced(measures['triples'])} triplets explicites, chargés en "
+        f"{measures['load_seconds']:.1f} s. Durées médianes sur {options.runs} exécutions.",
         "",
         "### Calcul des triplets déduits",
         "",
@@ -164,8 +169,8 @@ def report(options, measures):
     for regime in REGIMES[1:]:
         closure = measures["closures"][regime]
         lines.append(
-            f"| {regime} | {closure['derived']:,} | {closure['rounds']} | {closure['seconds']:.2f} s | "
-            f"{closure['mebibytes']:.1f} Mio | {measures['memory'][regime] / 2**20:.0f} Mio |".replace(",", " ")
+            f"| {regime} | {spaced(closure['derived'])} | {closure['rounds']} | {closure['seconds']:.2f} s | "
+            f"{closure['mebibytes']:.1f} Mio | {measures['memory'][regime] / 2**20:.0f} Mio |"
         )
     lines += [
         "",
@@ -179,7 +184,7 @@ def report(options, measures):
     ]
     for name, title, _ in lubm.QUERIES:
         cells = [measures["results"][(name, regime)] for regime in REGIMES]
-        counts = " | ".join(f"{count:,}".replace(",", " ") for count, _ in cells)
+        counts = " | ".join(spaced(count) for count, _ in cells)
         times = " | ".join(f"{seconds * 1000:.2f} ms" for _, seconds in cells)
         lines.append(f"| {name} | {title} | {counts} | {times} |")
     return "\n".join(lines) + "\n"

@@ -2,7 +2,7 @@
 //! [`ResultSink`].
 
 use crate::algebra::{Query, QueryDataset, QueryForm};
-use crate::entailment::EntailmentOptions;
+use crate::entailment::{EntailmentOptions, Views};
 use crate::error::EvalError;
 use crate::eval::{ActiveGraph, Dataset, EvalOptions, Evaluator, Row, ServiceHandler, cost};
 use crate::plan::{PTerm, Planner, TTerm, TemplateLabels};
@@ -128,8 +128,9 @@ pub fn evaluate_query(
     // L'échéance court dès maintenant : la planification y est soumise, comme elle
     // est soumise à ce qui reste du plafond de mémoire.
     let deadline = options.timeout.map(|timeout| Instant::now() + timeout);
+    let views = Views::new(options.entailment, &dict, state, &dataset.default, deadline);
     let mut planner = Planner::new(&dict, state, &dataset);
-    planner.set_entailment(options.entailment.map(|entailment| entailment.regime));
+    planner.set_entailment(options.entailment.map(|entailment| entailment.regime), views.as_ref());
     planner.set_limits(deadline, options.memory_limit.map(|limit| limit.saturating_sub(query.complexity.bytes)));
     let plan = planner.plan_select(&query.select, true)?;
     // Options de l'évaluation, une fois la planification terminée : ce que le plan
@@ -143,7 +144,7 @@ pub fn evaluate_query(
             memory_limit: options.memory_limit,
             query_bytes: query.complexity.bytes.saturating_add(planner.memory_bytes()),
             service: options.service,
-            entailment: options.entailment,
+            entailment: views.as_ref(),
         })
     };
     match &query.form {

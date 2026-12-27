@@ -26,8 +26,11 @@ use rusted_inference::{Kind, Source, Terms};
 use rusted_storage::hash::{FastMap, FastSet};
 use rusted_storage::id::{self, Id};
 use rusted_storage::{GraphSelector, State, TermDict};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 type Triple = [Id; 3];
 
@@ -278,6 +281,7 @@ impl Base {
         let mut triples = TripleSet::from_triples(theory.seed.clone());
         let terms = StoreTerms { dict, string_types, literal_types: None, datatypes: &theory.datatypes };
         Saturation { rules: &theory.rules, terms: &terms, fixed: &[], ordinary: false }.run_to_completion(&mut triples);
+        triples.shrink_to_fit();
         let mut charge = Charge::new(options.budget);
         // La base est petite (quelques centaines de triplets) : elle est imputée sans
         // pouvoir être refusée.
@@ -661,6 +665,7 @@ impl Closure {
         let saturated =
             saturation.run(&mut derived, &mut |progress| control().and_then(|()| reserve(&mut charge, canonical_bytes + progress.bytes as u64)))?;
 
+        derived.shrink_to_fit();
         // Triplets de la base que le graphe énonce lui-même : ils ne sont rendus qu'une fois.
         let mut hidden: Vec<Triple> = base.triples.iter().filter(|triple| explicit_source.contains(triple)).collect();
         hidden.sort_unstable();
@@ -704,6 +709,142 @@ impl Closure {
     /// Mémoire occupée, en octets (hors base, partagée).
     pub fn bytes(&self) -> u64 {
         self._charge.bytes.max(self.derived.bytes() as u64)
+    }
+}
+
+/// Nombre de vues qu'une évaluation retient ; au-delà elle les abandonne (le dépôt
+/// partagé, s'il existe, les lui rendra).
+const RETAINED_VIEWS: usize = 64;
+
+/// Vues des graphes actifs d'une évaluation, sous son régime d'inférence. Elles servent
+/// à la planification (pour compter les triplets déduits) puis à l'évaluation.
+pub struct Views<'a> {
+    options: EntailmentOptions<'a>,
+    dict: &'a TermDict<'a>,
+    state: &'a State,
+    /// Graphes dont la fusion forme le graphe par défaut, triés.
+    default_graphs: Vec<Id>,
+    deadline: Option<Instant>,
+    /// Vues par graphe actif ([`id::NONE`] : le graphe par défaut du jeu de données).
+    views: RefCell<FastMap<Id, Rc<GraphView>>>,
+    /// Dernière vue employée : les motifs d'une requête lisent le plus souvent le même graphe.
+    last: RefCell<Option<(Id, Rc<GraphView>)>>,
+}
+
+impl<'a> Views<'a> {
+    /// Vues d'une évaluation sur `state`, dont le graphe par défaut est la fusion des
+    /// graphes `default` ; `None` sans régime d'inférence (ou sous le régime simple).
+    /// Le calcul des fermetures est soumis à l'échéance `deadline`.
+    pub fn new(
+        options: Option<EntailmentOptions<'a>>,
+        dict: &'a TermDict<'a>,
+        state: &'a State,
+        default: &[Id],
+        deadline: Option<Instant>,
+    ) -> Option<Self> {
+        let options = options.filter(|options| options.regime != Entailment::Simple)?;
+        let mut default_graphs = default.to_vec();
+        default_graphs.sort_unstable();
+        default_graphs.dedup();
+        Some(Views { options, dict, state, default_graphs, deadline, views: RefCell::new(FastMap::default()), last: RefCell::new(None) })
+    }
+
+    /// Graphes dont la fusion forme le graphe actif `key` ([`id::NONE`] : le graphe par défaut).
+    pub(crate) fn graphs<'k>(&'k self, key: &'k Id) -> &'k [Id] {
+        if *key == id::NONE {
+            // Mutation : seul le premier des graphes fusionnés est complété.
+            if rusted_inference::mutation::is("sparql:merge-not-closed") {
+                return &self.default_graphs[..self.default_graphs.len().min(1)];
+            }
+            &self.default_graphs
+        } else {
+            std::slice::from_ref(key)
+        }
+    }
+
+    /// Vue du graphe actif `key` ; sa fermeture est prise au dépôt partagé ou calculée à
+    /// la première demande. Échoue si le graphe est incohérent et que la requête doit
+    /// alors être refusée.
+    pub(crate) fn view(&self, key: Id) -> Result<Rc<GraphView>, EvalError> {
+        if let Some((known, view)) = &*self.last.borrow() {
+            if *known == key {
+                return Ok(Rc::clone(view));
+            }
+        }
+        let known = self.views.borrow().get(&key).cloned();
+        let view = match known {
+            Some(view) => view,
+            None => {
+                let options = &self.options;
+                let graphs = self.graphs(&key);
+                // Sous le régime D, la fermeture emploie des littéraux propres à la
+                // requête : elle n'est pas partagée.
+                let cache = options.cache.filter(|_| options.regime != Entailment::D);
+                let key_regime =
+                    if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
+                let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
+                let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
+                    Some(closure) => closure,
+                    None => {
+                        let deadline = self.deadline;
+                        let mut control = || match deadline {
+                            Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
+                            _ => Ok(()),
+                        };
+                        let built = Arc::new(Closure::build(self.dict, self.state, graphs, options, &mut control)?);
+                        match cache {
+                            Some(cache) => cache.insert(closure_key, built),
+                            None => built,
+                        }
+                    }
+                };
+                let refuse = !rusted_inference::mutation::is("sparql:inconsistent-accepted");
+                if let (Some(contradiction), OnInconsistent::Refuse, true) =
+                    (closure.contradiction(), options.on_inconsistent, refuse)
+                {
+                    let name = if key == id::NONE {
+                        "le graphe par défaut".to_owned()
+                    } else {
+                        format!("le graphe {}", self.dict.decode(key).map(|term| term.to_string()).unwrap_or_default())
+                    };
+                    return Err(EvalError::Inconsistent(format!(
+                        "dans {name}, sous le régime {}, {contradiction}",
+                        options.regime
+                    )));
+                }
+                let view = Rc::new(GraphView::bind(closure, self.dict));
+                let mut views = self.views.borrow_mut();
+                if views.len() >= RETAINED_VIEWS {
+                    views.clear();
+                }
+                views.insert(key, Rc::clone(&view));
+                view
+            }
+        };
+        *self.last.borrow_mut() = Some((key, Rc::clone(&view)));
+        Ok(view)
+    }
+
+    /// Triplets correspondant au motif dans le graphe actif `key`, sous inférence : voir
+    /// [`GraphView::scan`].
+    pub(crate) fn scan(
+        &self,
+        view: &GraphView,
+        key: Id,
+        pattern: Triple,
+        s_written: bool,
+        o_written: bool,
+        visit: &mut dyn FnMut(Triple) -> Result<bool, EvalError>,
+    ) -> Result<bool, EvalError> {
+        view.scan(self.dict, self.state, self.graphs(&key), pattern, s_written, o_written, visit)
+    }
+
+    /// Nombre approché de triplets déduits correspondant au motif dans le graphe actif
+    /// `key` : sert d'estimation de cardinalité à l'optimiseur, qui ne connaîtrait sinon
+    /// que les triplets explicites. Zéro si la fermeture ne peut pas être obtenue —
+    /// l'évaluation dira pourquoi.
+    pub(crate) fn count_derived(&self, key: Id, pattern: Triple) -> usize {
+        self.view(key).map_or(0, |view| view.count_derived(pattern))
     }
 }
 
@@ -762,6 +903,20 @@ impl GraphView {
             return term;
         }
         if id::is_local(term) && id::is_iri(term) { self.outbound.get(&term).copied().unwrap_or(term) } else { term }
+    }
+
+    /// Nombre approché de triplets déduits correspondant au motif : témoins et triplets
+    /// généralisés compris.
+    fn count_derived(&self, pattern: Triple) -> usize {
+        let positions = pattern.map(|term| self.position(term));
+        if positions.contains(&Position::Unknown) {
+            return 0;
+        }
+        let [s, p, o] = positions.map(|position| match position {
+            Position::Known(term) => term,
+            _ => 0,
+        });
+        self.closure.derived.count(s, p, o) + self.closure.base.triples.count(s, p, o)
     }
 
     /// Vrai si la vue lit ses triplets explicites dans la fermeture (régime D) et non
