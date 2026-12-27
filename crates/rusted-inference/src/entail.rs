@@ -11,6 +11,7 @@ use crate::engine::{Saturation, Stats, appearing};
 use crate::graph::{Entry, TermTable};
 use crate::index::TripleSet;
 use crate::regime::{Regime, Theory};
+use crate::view::{AbsentObject, View};
 use crate::vocab::container_membership_index;
 use crate::{Source, Term, Terms, Triple};
 use rusted_model as model;
@@ -189,6 +190,61 @@ impl GraphClosure {
         triples.sort();
         triples.dedup();
         triples
+    }
+
+    /// La vue de la fermeture : ce qu'une requête y trouve.
+    pub fn with_view<R>(&self, work: impl FnOnce(&View<'_>) -> R) -> R {
+        let derived: [&dyn Source; 1] = [&self.derived];
+        work(&View { theory: &self.theory, terms: &self.table, explicit: &self.explicit, derived: &derived })
+    }
+
+    /// Vrai si la vue contient ce triplet, tous ses termes étant écrits dans le motif :
+    /// c'est la réponse à `ASK { s p o }`. Une IRI absente du graphe y est admise.
+    pub fn holds(&self, triple: &model::Triple) -> bool {
+        let Some(predicate) = self.table.find_iri(triple.predicate.as_str()) else { return false };
+        let subject = match &triple.subject {
+            model::Subject::NamedNode(iri) => model::Term::NamedNode(iri.clone()),
+            model::Subject::BlankNode(blank) => model::Term::BlankNode(blank.clone()),
+        };
+        self.with_view(|view| {
+            let known = self.table.find(&subject);
+            let absent = match &subject {
+                model::Term::NamedNode(iri) => {
+                    let membership = container_membership_index(iri.as_str()).is_some();
+                    let absent = match known {
+                        Some(term) => view.is_absent(term, membership),
+                        None => true,
+                    };
+                    absent.then_some(membership)
+                }
+                _ => None,
+            };
+            let mut found = false;
+            match absent {
+                Some(membership) => {
+                    let object = if triple.object == subject {
+                        AbsentObject::Same
+                    } else {
+                        match self.table.find(&triple.object) {
+                            Some(term) => AbsentObject::Term(term),
+                            None => return false,
+                        }
+                    };
+                    view.scan_absent_subject(membership, predicate, object, &mut |_, _| {
+                        found = true;
+                        false
+                    });
+                }
+                None => {
+                    let (Some(subject), Some(object)) = (known, self.table.find(&triple.object)) else { return false };
+                    view.scan(subject, predicate, object, &mut |_| {
+                        found = true;
+                        false
+                    });
+                }
+            }
+            found
+        })
     }
 
     /// Message décrivant la contradiction, si le graphe est incohérent.

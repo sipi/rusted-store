@@ -125,6 +125,27 @@ impl TermTable {
         }
     }
 
+    /// Terme d'un terme RDF, s'il figure déjà dans la table.
+    pub fn find(&self, term: &model::Term) -> Option<Term> {
+        let entry = match term {
+            model::Term::NamedNode(iri) => Entry::Iri(iri.as_str().into()),
+            model::Term::BlankNode(blank) => Entry::Blank(blank.as_str().into()),
+            model::Term::Literal(literal) => match interpret(literal, &self.recognized) {
+                Interpretation::Value(value) => Entry::Value(value),
+                Interpretation::Opaque | Interpretation::IllTyped => Entry::Literal(literal.clone()),
+            },
+            model::Term::Triple(triple) => {
+                let subject = match &triple.subject {
+                    model::Subject::NamedNode(iri) => model::Term::NamedNode(iri.clone()),
+                    model::Subject::BlankNode(blank) => model::Term::BlankNode(blank.clone()),
+                };
+                let predicate = self.find_iri(triple.predicate.as_str())?;
+                Entry::Triple([self.find(&subject)?, predicate, self.find(&triple.object)?])
+            }
+        };
+        self.index.get(&entry).copied()
+    }
+
     /// Termes des composants d'un triplet RDF.
     pub fn intern_triple(&mut self, triple: &model::Triple) -> Triple {
         let subject = match &triple.subject {

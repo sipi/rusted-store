@@ -23,7 +23,9 @@ pub mod graph;
 pub mod index;
 pub mod regime;
 pub mod rule;
+pub mod semantics;
 pub mod testing;
+pub mod view;
 pub mod vocab;
 
 pub use consistency::Contradiction;
