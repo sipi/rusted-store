@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 rusted-model.workspace = true
 rusted-io.workspace = true
+rusted-inference.workspace = true
 rusted-sparql.workspace = true
 rusted-storage.workspace = true
 rusted-store.workspace = true

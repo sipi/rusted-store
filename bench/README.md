@@ -319,10 +319,39 @@ Code de retour : 1 si une mesure porteuse d'un objectif se dégrade de plus du s
 10 % par défaut). Sur une machine partagée, une seule exécution ne dit rien : le débit du parcours
 brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise au point.
 
+## Mesurer l'inférence
+
+Deux scripts, hors du banc comparatif — Oxigraph, la référence, n'a pas d'inférence (voir
+[`docs/inference/`](../docs/inference/05-planification.md#i55-mesures)).
+
+**Jeu de type LUBM** (`lubm.py`). Des universités synthétiques à la manière du *Lehigh University
+Benchmark* — départements, enseignants, étudiants, cours, publications, environ 100 000 à 130 000 triplets
+par université — avec un schéma ramené à RDFS : hiérarchies de classes et de propriétés, domaines,
+co-domaines. Les données n'énoncent que les classes et les propriétés les plus précises ; les douze requêtes
+(celles de LUBM dont le sens se garde sous RDFS) demandent les plus générales. Le générateur et le schéma
+diffèrent de ceux de LUBM : les chiffres ne sont pas comparables aux résultats publiés.
+
+```sh
+python3 bench/lubm.py --universities 5 --output lubm.nt
+```
+
+**Coût de l'inférence** (`inference.py`). Charge le jeu, puis relève : sous chaque régime, le nombre de
+triplets déduits, les tours du point fixe, la durée du calcul et sa mémoire (par `rusted query
+--entailment-stats`, dans un processus neuf) ; puis, par un serveur qui garde les fermetures, le nombre de
+réponses et la durée médiane de chaque requête sans inférence, sous `rdfs` et sous `rhodf`.
+
+```sh
+python3 bench/inference.py --universities 1
+python3 bench/inference.py --universities 20 --runs 3 --storage disk --report rapport.md
+```
+
+Il demande l'exécutable compilé (`cargo build --release`) et Linux pour la mémoire résidente. Des rapports
+sont versionnés dans [`docs/inference/mesures/`](../docs/inference/mesures/).
+
 ## Vérifier le banc lui-même
 
 ```sh
-python3 -m unittest discover -s bench     # 24 essais : lecture, forme canonique, isomorphisme, générateurs, verdict
+python3 -m unittest discover -s bench     # 30 essais : lecture, forme canonique, isomorphisme, générateurs, verdict
 ```
 
 La comparaison de résultats est le cœur de la confiance dans le banc : ces essais vérifient qu'elle

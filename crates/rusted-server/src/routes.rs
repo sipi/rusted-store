@@ -4,6 +4,7 @@
 use crate::Shared;
 use crate::http::{self, Body, Head, HttpError, MediaType, Responder, Response};
 use rusted_store::{
+    Entailment,
     Error, EvalError, GraphDocument, GraphName, LoadOptions, NamedNode, Query, QueryDataset, QueryForm,
     QueryOptions, RdfFormat, ResultsFormat, Store, UpdateOperation, UpdateOptions,
 };
@@ -219,7 +220,7 @@ fn store_failure(error: Error) -> Failure {
     let status = match &error {
         Error::Syntax(_) => 400,
         // L'évaluation a été abandonnée pour avoir dépassé ses limites de ressources.
-        Error::Evaluation(EvalError::Timeout | EvalError::MemoryLimit) => 503,
+        Error::Evaluation(EvalError::Timeout | EvalError::MemoryLimit | EvalError::EntailmentMemory) => 503,
         Error::Evaluation(EvalError::Service(_)) => 502,
         Error::UnsupportedFormat(_) => 415,
         // Erreur de lecture du corps de la requête, transmise par l'analyseur.
@@ -328,6 +329,16 @@ fn protocol_dataset(
     Ok((!dataset.default.is_empty() || !dataset.named.is_empty()).then_some(dataset))
 }
 
+/// Régime d'inférence demandé par le paramètre `entailment` (nom du régime, ou son IRI
+/// du W3C) ; `None` : celui du service.
+fn protocol_entailment(parameters: &[(String, String)]) -> Result<Option<Entailment>, Failure> {
+    let Some((_, value)) = parameters.iter().find(|(name, _)| name == "entailment") else { return Ok(None) };
+    match Entailment::parse(value) {
+        Some(regime) => Ok(Some(regime)),
+        None => fail(400, "le paramètre entailment doit valoir simple, rdf, rdfs, rhodf ou d"),
+    }
+}
+
 fn query(
     shared: &Shared,
     head: &Head,
@@ -341,6 +352,8 @@ fn query(
         timeout: shared.options.query_timeout,
         memory_limit: shared.options.query_memory_limit,
         dataset: None,
+        entailment: protocol_entailment(parameters)?,
+        entailment_inconsistent: None,
     };
     // L'analyse est soumise au même plafond de mémoire que l'évaluation.
     let query: Query = match shared.store.prepare_query(text, &options) {
@@ -399,6 +412,8 @@ fn update(
         timeout: shared.options.query_timeout,
         memory_limit: shared.options.query_memory_limit,
         dataset: None,
+        entailment: protocol_entailment(parameters)?,
+        entailment_inconsistent: None,
     };
     let update = match shared.store.prepare_update(text, &options) {
         Ok(update) => update,
@@ -434,6 +449,11 @@ fn service_description_turtle(shared: &Shared, endpoint: &str) -> String {
     if store.options().allow_network {
         features.push("sd:BasicFederatedQuery");
     }
+    // Régime d'inférence par défaut du service, s'il porte une IRI normalisée.
+    let entailment = match store.options().entailment.iri() {
+        Some(iri) => format!("\x20 sd:defaultEntailmentRegime <{iri}> ;\n"),
+        None => String::new(),
+    };
     format!(
         "@prefix sd: <http://www.w3.org/ns/sparql-service-description#> .\n\
          @prefix sparql: <http://www.w3.org/ns/sparql#> .\n\
@@ -447,6 +467,7 @@ fn service_description_turtle(shared: &Shared, endpoint: &str) -> String {
          \x20   format:SPARQL_Results_TSV, format:Turtle, format:N-Triples, format:TriG, format:N-Quads ;\n\
          \x20 sd:inputFormat format:Turtle, format:N-Triples, format:N-Quads, format:TriG, format:RDF_XML ;\n\
          \x20 sd:feature {features} ;\n\
+         {entailment}\
          \x20 sd:defaultDataset [ a sd:Dataset ; sd:defaultGraph [ a sd:Graph ; void:triples {triples} ] ] .\n",
         languages = languages.join(", "),
         features = features.join(", "),

@@ -834,3 +834,96 @@ fn the_memory_limit_bounds_real_allocations() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("8192"));
 }
+
+/// Inférence : options `--entailment…` des commandes query, update et dump ; commande
+/// `entail` et ses codes de retour.
+#[test]
+fn entailment() {
+    let work = Workspace::new();
+    let prefixes = "@prefix : <http://example.org/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                    @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+    std::fs::write(
+        work.path("livres.ttl"),
+        format!("{prefixes}:Article rdfs:subClassOf :Publication . :b1 a :Publication . :b2 a :Article .\n"),
+    )
+    .unwrap();
+    let query = "SELECT ?x WHERE { ?x a <http://example.org/Publication> }";
+    let rows = |output: String| output.lines().count() - 1;
+
+    // Requêtes : sans inférence par défaut.
+    assert_eq!(rows(work.ok(&["query", "--data", "livres.ttl", query])), 1);
+    assert_eq!(rows(work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdfs", query])), 2);
+    assert_eq!(rows(work.ok(&["query", "--data", "livres.ttl", "--entailment=rhodf", query])), 2);
+    assert_eq!(rows(work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdf", query])), 1);
+    assert!(work.fails(&["query", "--data", "livres.ttl", "--entailment", "owl", query], 2).contains("--entailment"));
+    assert!(work.fails(&["query", "--data", "livres.ttl", "--entailment-memory", "beaucoup", query], 2).contains("--entailment-memory"));
+    assert!(work.fails(&["query", "--data", "livres.ttl", "--entailment-inconsistent", "peut-être", query], 2).contains("refuse ou ignore"));
+    // Plafond de mémoire des triplets déduits.
+    let capped = work.fails(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-memory", "1K", query], 1);
+    assert!(capped.contains("plafond de mémoire de l'inférence"), "{capped}");
+
+    // Magasin durable : mise à jour sous inférence, export avec et sans triplets déduits.
+    work.ok(&["load", "--location", "store", "livres.ttl"]);
+    let update = "INSERT { ?x <http://example.org/listed> true } WHERE { ?x a <http://example.org/Publication> }";
+    work.ok(&["update", "--location", "store", "--entailment", "rdfs", update]);
+    assert_eq!(rows(work.ok(&["query", "--location", "store", "SELECT ?x WHERE { ?x <http://example.org/listed> true }"])), 2);
+    let explicit = work.ok(&["dump", "--location", "store"]);
+    assert_eq!(explicit.lines().count(), 5);
+    let entailed = work.ok(&["dump", "--location", "store", "--entailment", "rdfs"]);
+    assert!(entailed.lines().count() > 100);
+    assert!(entailed.contains("<http://example.org/b2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Publication> ."));
+    for line in explicit.lines() {
+        assert!(entailed.contains(line), "{line}");
+    }
+    let rho = work.ok(&["dump", "--location", "store", "--entailment", "rhodf", "--default-graph", "--format", "nt"]);
+    assert!(rho.lines().count() > 5 && rho.lines().count() < 30, "{rho}");
+
+    // Cohérence d'un graphe du magasin.
+    assert_eq!(work.ok(&["entail", "--location", "store", "--entailment", "rdfs", "--check"]).trim(), "cohérent");
+    assert!(work.fails(&["entail", "--location", "store", "--check"], 2).contains("régime"));
+    work.ok(&["update", "--location", "store", "PREFIX : <http://example.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        INSERT DATA { :p rdfs:range <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> . :a :p \"x\" }"]);
+    let output = work.run(&["entail", "--location", "store", "--entailment", "rdfs", "--check"]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("incohérent"), "{output:?}");
+    // Une requête sur ce graphe est refusée ; --entailment-inconsistent ignore la laisse passer.
+    let refused = work.fails(&["query", "--location", "store", "--entailment", "rdfs", query], 1);
+    assert!(refused.contains("incohérent") && refused.contains("langString"), "{refused}");
+    assert_eq!(rows(work.ok(&["query", "--location", "store", "--entailment", "rdfs", "--entailment-inconsistent", "ignore", query])), 2);
+    assert_eq!(rows(work.ok(&["query", "--location", "store", query])), 1);
+
+    // « S entraîne E » entre deux fichiers.
+    std::fs::write(work.path("oui.ttl"), format!("{prefixes}:b2 a :Publication . _:x rdfs:subClassOf :Publication .\n")).unwrap();
+    std::fs::write(work.path("non.ttl"), format!("{prefixes}:b1 a :Article .\n")).unwrap();
+    std::fs::write(work.path("absurde.ttl"), format!("{prefixes}:p rdfs:range rdf:langString . :a :p \"x\" .\n")).unwrap();
+    std::fs::write(work.path("dix.ttl"), format!("{prefixes}:a :p \"010\"^^xsd:integer .\n")).unwrap();
+    std::fs::write(work.path("dix-canonique.ttl"), format!("{prefixes}:a :p \"10\"^^xsd:integer .\n")).unwrap();
+    assert_eq!(work.ok(&["entail", "livres.ttl", "oui.ttl"]).trim(), "entraîné");
+    let verdict = |arguments: &[&str]| {
+        let output = work.run(arguments);
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    assert_eq!(verdict(&["entail", "livres.ttl", "non.ttl"]), (Some(3), "non entraîné".to_owned()));
+    assert_eq!(verdict(&["entail", "--regime", "simple", "livres.ttl", "oui.ttl"]).0, Some(3));
+    assert_eq!(verdict(&["entail", "--regime", "rdf", "livres.ttl", "oui.ttl"]).0, Some(3));
+    assert_eq!(verdict(&["entail", "--regime", "rhodf", "livres.ttl", "oui.ttl"]).0, Some(0));
+    let (code, message) = verdict(&["entail", "absurde.ttl", "non.ttl"]);
+    assert_eq!(code, Some(4));
+    assert!(message.starts_with("prémisses incohérentes") && message.contains("langString"), "{message}");
+    assert_eq!(verdict(&["entail", "--regime", "rhodf", "absurde.ttl", "non.ttl"]).0, Some(3));
+    // Types de données reconnus à la demande.
+    assert_eq!(verdict(&["entail", "dix.ttl", "dix-canonique.ttl"]).0, Some(3));
+    let integer = "http://www.w3.org/2001/XMLSchema#integer";
+    assert_eq!(verdict(&["entail", "--recognize", integer, "dix.ttl", "dix-canonique.ttl"]).0, Some(0));
+    assert_eq!(verdict(&["entail", "--regime", "simple", "--recognize", integer, "dix.ttl", "dix-canonique.ttl"]).0, Some(0));
+    // Mauvais usages.
+    assert!(work.fails(&["entail", "livres.ttl"], 2).contains("deux fichiers"));
+    assert!(work.fails(&["entail", "--recognize", "http://example.org/dt", "livres.ttl", "oui.ttl"], 2).contains("inconnu"));
+    assert!(work.fails(&["entail", "--regime", "d", "livres.ttl", "oui.ttl"], 2).contains("--recognize"));
+    assert!(work.fails(&["entail", "livres.ttl", "absent.ttl"], 1).contains("absent.ttl"));
+    // L'aide présente l'inférence.
+    assert!(work.ok(&["help", "entailment"]).contains("rhodf"));
+    assert!(work.ok(&["help", "entail"]).contains("--recognize"));
+    assert!(work.ok(&["query", "--help"]).contains("--entailment"));
+    assert!(work.ok(&["help"]).contains("entail "));
+}

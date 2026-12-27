@@ -1,0 +1,18 @@
+[package]
+name = "rusted-inference"
+description = "Inférence pour rusted-store : moteur de règles à point fixe, régimes RDF, RDFS et ρdf, types de données, cohérence, test d'entraînement entre graphes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusted-model.workspace = true
+rusted-io.workspace = true
+
+[features]
+# Essais de mutation (voir src/mutation.rs) : jamais dans un exécutable livré.
+mutation = []
+
+[[example]]
+name = "mutations"
+required-features = ["mutation"]

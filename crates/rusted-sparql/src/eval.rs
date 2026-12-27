@@ -12,6 +12,7 @@
 //! spécification.
 
 use crate::algebra::QueryDataset;
+use crate::entailment::Views;
 use crate::error::EvalError;
 use crate::plan::{
     ExistsPlan, IsolatedPlan, MinusKind, Node, PTerm, SelectPlan, ServicePlan, Slot, Step,
@@ -344,6 +345,9 @@ pub struct EvalOptions<'a> {
     pub query_bytes: u64,
     /// Gestionnaire des appels `SERVICE`.
     pub service: Option<&'a dyn ServiceHandler>,
+    /// Vues des graphes actifs sous le régime d'inférence de l'évaluation ; sans elles,
+    /// appariement simple.
+    pub entailment: Option<&'a Views<'a>>,
 }
 
 fn key_hash(values: impl Iterator<Item = Id>) -> u64 {
@@ -382,6 +386,7 @@ pub struct Evaluator<'a> {
     pub(crate) bnode_labels_used: Cell<bool>,
     pub(crate) regex_cache: RefCell<Option<(String, String, Rc<Regex>)>>,
     pub(crate) nodes_cache: RefCell<Option<(ActiveGraph, Rc<NodeList>)>>,
+    entailment: Option<&'a Views<'a>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -431,6 +436,7 @@ impl<'a> Evaluator<'a> {
             bnode_labels_used: Cell::new(false),
             regex_cache: RefCell::new(None),
             nodes_cache: RefCell::new(None),
+            entailment: options.entailment,
         }
     }
 
@@ -598,9 +604,60 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Parcourt les triplets du graphe actif correspondant au motif (un composant nul
-    /// est libre). Le graphe par défaut d'un jeu de données à plusieurs graphes est
-    /// leur fusion : un triplet présent dans plusieurs graphes n'est donné qu'une fois.
+    /// est libre), sous le régime d'inférence de l'évaluation : les triplets explicites,
+    /// puis les triplets déduits. Chaque triplet n'est donné qu'une fois.
+    ///
+    /// `s_written` et `o_written` signalent un terme écrit dans le motif, par opposition
+    /// à la valeur d'une variable : voir [`GraphView::scan`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn scan(
+        &self,
+        graph: ActiveGraph,
+        s: Id,
+        p: Id,
+        o: Id,
+        s_written: bool,
+        o_written: bool,
+        f: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError>,
+    ) -> Result<bool, EvalError> {
+        let Some(views) = self.entailment else {
+            return self.scan_explicit(graph, s, p, o, f);
+        };
+        let key = match graph {
+            ActiveGraph::Default => id::NONE,
+            ActiveGraph::Named(name) => name,
+        };
+        let view = views.view(key)?;
+        if !view.replaces_explicit() && !self.scan_explicit(graph, s, p, o, f)? {
+            return Ok(false);
+        }
+        let bound_as_written = rusted_inference::mutation::is("sparql:bound-as-written");
+        let (s_written, o_written) = (s_written || bound_as_written, o_written || bound_as_written);
+        views.scan(&view, key, [s, p, o], s_written, o_written, &mut |triple| {
+            self.tick()?;
+            f(triple)
+        })
+    }
+
+    /// Triplets dont `resource` est le sujet, pour une description (`DESCRIBE`) : les
+    /// triplets explicites, quel que soit le régime.
+    pub(crate) fn scan_description(
+        &self,
+        graph: ActiveGraph,
+        resource: Id,
+        f: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError>,
+    ) -> Result<bool, EvalError> {
+        if rusted_inference::mutation::is("sparql:describe-entailed") {
+            return self.scan(graph, resource, id::NONE, id::NONE, false, false, f);
+        }
+        self.scan_explicit(graph, resource, id::NONE, id::NONE, f)
+    }
+
+    /// Parcourt les triplets **explicites** du graphe actif correspondant au motif (un
+    /// composant nul est libre). Le graphe par défaut d'un jeu de données à plusieurs
+    /// graphes est leur fusion : un triplet présent dans plusieurs graphes n'est donné
+    /// qu'une fois.
+    pub(crate) fn scan_explicit(
         &self,
         graph: ActiveGraph,
         s: Id,
@@ -754,7 +811,7 @@ impl<'a> Evaluator<'a> {
                 else {
                     return Ok(true);
                 };
-                self.scan(cx.graph, sv, pv, ov, &mut |[qs, qp, qo]| {
+                let visit: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError> = &mut |[qs, qp, qo]| {
                     let mut trail = Trail::new();
                     let matched = (sv != id::NONE || self.bind(s, qs, row, &mut trail))
                         && (pv != id::NONE || self.bind(p, qp, row, &mut trail))
@@ -762,7 +819,14 @@ impl<'a> Evaluator<'a> {
                     let result = if matched { self.steps(rest, row, cx, &mut *emit) } else { Ok(true) };
                     trail.restore(row);
                     result
-                })
+                };
+                if self.entailment.is_none() {
+                    // Sans inférence : le chemin d'avant, sans détour.
+                    self.scan_explicit(cx.graph, sv, pv, ov, visit)
+                } else {
+                    let (s_written, o_written) = (matches!(s, PTerm::Const(_)), matches!(o, PTerm::Const(_)));
+                    self.scan(cx.graph, sv, pv, ov, s_written, o_written, visit)
+                }
             }
             Step::Path { s, path, o } => {
                 let (Some(sv), Some(ov)) = (self.resolve(s, row), self.resolve(o, row)) else {

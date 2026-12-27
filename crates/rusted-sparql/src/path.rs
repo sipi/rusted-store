@@ -4,11 +4,20 @@
 //! par cheminement) ; les chemins `?`, `*` et `+` une sémantique d'ensemble (chaque
 //! couple une seule fois), obtenue par un parcours du graphe avec marquage des nœuds
 //! atteints.
+//!
+//! Sous un régime d'inférence, ces chemins parcourent les triplets **explicites**, comme
+//! le prévoit *SPARQL 1.1 Entailment Regimes* (§ 10). Les formes que la spécification
+//! ramène à des motifs de triplets — une propriété, son inverse, une séquence — ne
+//! parviennent pas jusqu'ici : l'analyseur les a déjà traduites en motifs de triplets,
+//! qui, eux, voient les triplets déduits. Ne restent que les chemins dont l'opérateur de
+//! tête est `?`, `*`, `+`, une alternative ou un ensemble nié, avec tout ce qu'ils
+//! contiennent.
 
 use crate::error::EvalError;
 use crate::eval::cost::{self, NODE_LIST_ENTRY};
 use crate::eval::{ActiveGraph, Evaluator, NodeList};
 use crate::plan::PPath;
+use rusted_inference::mutation;
 use rusted_storage::hash::FastSet;
 use rusted_storage::id::{self, Id};
 use std::rc::Rc;
@@ -35,7 +44,10 @@ impl Evaluator<'_> {
         f: EmitPair<'_>,
     ) -> Result<bool, EvalError> {
         match path {
-            PPath::Link(p) => self.scan(graph, s, *p, o, &mut |[qs, _, qo]| f(qs, qo)),
+            PPath::Link(p) if mutation::is("sparql:paths-see-entailed") => {
+                self.scan(graph, s, *p, o, s_term, o_term, &mut |[qs, _, qo]| f(qs, qo))
+            }
+            PPath::Link(p) => self.scan_explicit(graph, s, *p, o, &mut |[qs, _, qo]| f(qs, qo)),
             PPath::Inverse(inner) => self.eval_path(inner, o, s, o_term, s_term, graph, &mut |x, y| f(y, x)),
             PPath::Sequence(first, second) => {
                 // Le nœud intermédiaire est une variable.
@@ -50,11 +62,13 @@ impl Evaluator<'_> {
                     })
                 }
             }
-            PPath::Alternative(left, right) => Ok(self.eval_path(left, s, o, s_term, o_term, graph, &mut *f)?
-                && self.eval_path(right, s, o, s_term, o_term, graph, f)?),
+            PPath::Alternative(left, right) => {
+                Ok(self.eval_path(left, s, o, s_term, o_term, graph, &mut *f)?
+                    && self.eval_path(right, s, o, s_term, o_term, graph, f)?)
+            }
             PPath::Negated { forward, backward } => {
                 if !forward.is_empty() || backward.is_empty() {
-                    let proceed = self.scan(graph, s, id::NONE, o, &mut |[qs, qp, qo]| {
+                    let proceed = self.scan_explicit(graph, s, id::NONE, o, &mut |[qs, qp, qo]| {
                         if forward.contains(&qp) { Ok(true) } else { f(qs, qo) }
                     })?;
                     if !proceed {
@@ -62,7 +76,7 @@ impl Evaluator<'_> {
                     }
                 }
                 if !backward.is_empty() {
-                    return self.scan(graph, o, id::NONE, s, &mut |[qs, qp, qo]| {
+                    return self.scan_explicit(graph, o, id::NONE, s, &mut |[qs, qp, qo]| {
                         if backward.contains(&qp) { Ok(true) } else { f(qo, qs) }
                     });
                 }
@@ -180,12 +194,12 @@ impl Evaluator<'_> {
     /// Vrai si `node` est le sujet ou l'objet d'un triplet du graphe actif.
     fn is_graph_node(&self, graph: ActiveGraph, node: Id) -> Result<bool, EvalError> {
         let mut found = false;
-        self.scan(graph, node, id::NONE, id::NONE, &mut |_| {
+        self.scan_explicit(graph, node, id::NONE, id::NONE, &mut |_| {
             found = true;
             Ok(false)
         })?;
         if !found {
-            self.scan(graph, id::NONE, id::NONE, node, &mut |_| {
+            self.scan_explicit(graph, id::NONE, id::NONE, node, &mut |_| {
                 found = true;
                 Ok(false)
             })?;
@@ -260,7 +274,7 @@ impl Evaluator<'_> {
         let mut seen = FastSet::default();
         let mut nodes = Vec::new();
         let mut memory = self.reservation();
-        self.scan(graph, id::NONE, id::NONE, id::NONE, &mut |[s, _, o]| {
+        self.scan_explicit(graph, id::NONE, id::NONE, id::NONE, &mut |[s, _, o]| {
             for node in [s, o] {
                 if seen.insert(node) {
                     nodes.push(node);

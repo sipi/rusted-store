@@ -6,6 +6,7 @@
 use crate::algebra::{
     GraphPattern, GraphTarget, QuadPattern, QueryDataset, TermPattern, TransferKind, Update, UpdateOperation,
 };
+use crate::entailment::{EntailmentOptions, Views};
 use crate::error::EvalError;
 use crate::eval::{Dataset, EvalOptions, Evaluator, ServiceHandler, cost};
 use crate::exec::{instantiate, instantiate_triple};
@@ -66,6 +67,9 @@ pub struct UpdateOptions<'a> {
     /// Jeu de données imposé par le protocole (`using-graph-uri`,
     /// `using-named-graph-uri`) pour les clauses `WHERE`.
     pub dataset: Option<&'a QueryDataset>,
+    /// Régime d'inférence des clauses `WHERE` : elles voient les triplets déduits. Les
+    /// gabarits `INSERT` et `DELETE` portent sur les triplets explicites.
+    pub entailment: Option<EntailmentOptions<'a>>,
 }
 
 fn failure<T>(message: impl Into<String>) -> Result<T, EvalError> {
@@ -324,7 +328,15 @@ fn delete_insert(
     };
     // L'échéance et le plafond de mémoire valent dès la planification.
     let deadline = options.timeout.map(|timeout| Instant::now() + timeout);
+    // L'état de travail d'une transaction n'est pas un état publié : ses fermetures sont
+    // calculées pour cette opération et ne vont à aucun dépôt.
+    let entailment = options
+        .entailment
+        .filter(|_| !rusted_inference::mutation::is("sparql:update-explicit"))
+        .map(|entailment| EntailmentOptions { cache: None, ..entailment });
+    let views = Views::new(entailment, &dict, &state, &dataset.default, deadline);
     let mut planner = Planner::new(&dict, &state, &dataset);
+    planner.set_entailment(entailment.map(|entailment| entailment.regime), views.as_ref());
     planner.set_limits(deadline, options.memory_limit.map(|limit| limit.saturating_sub(update_bytes)));
     let node = planner.plan_pattern(pattern)?;
     let mut labels = TemplateLabels::new();
@@ -350,6 +362,7 @@ fn delete_insert(
         memory_limit: options.memory_limit,
         query_bytes: update_bytes.saturating_add(planner.memory_bytes()),
         service: options.service,
+        entailment: views.as_ref(),
     };
     let evaluator =
         Evaluator::new(&dict, &state, &dataset, planner.slot_count(), planner.cache_count(), &eval_options);

@@ -1,5 +1,5 @@
-//! Exécution des suites de tests de syntaxe RDF (N-Triples, N-Quads, Turtle, TriG,
-//! RDF/XML), versions 1.1 et 1.2.
+//! Exécution des suites de tests RDF, versions 1.1 et 1.2 : syntaxe (N-Triples,
+//! N-Quads, Turtle, TriG, RDF/XML) et, par [`crate::entailment_tests`], sémantique.
 
 use crate::isomorphism::are_isomorphic;
 use crate::manifest::{TestCase, TestFiles, iri_of};
@@ -69,13 +69,11 @@ fn first_difference(expected: &[Quad], actual: &[Quad]) -> String {
 
 fn run(files: &TestFiles, test: &TestCase) -> Result<Outcome, String> {
     let kind = test.kind_name();
+    if matches!(kind, "PositiveEntailmentTest" | "NegativeEntailmentTest") {
+        return crate::entailment_tests::run(files, test);
+    }
     let Some(format) = format_of_kind(kind) else {
-        return Ok(Outcome::Skip(match kind {
-            "PositiveEntailmentTest" | "NegativeEntailmentTest" => {
-                "inférence (hors périmètre)".to_owned()
-            }
-            other => format!("type de test non pris en charge : {other}"),
-        }));
+        return Ok(Outcome::Skip(format!("type de test non pris en charge : {kind}")));
     };
     let parsed = parse_action(files, test, format)?;
     if kind.ends_with("PositiveSyntax") {

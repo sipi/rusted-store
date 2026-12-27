@@ -1039,3 +1039,120 @@ fn early_errors_reach_a_client_that_is_still_sending() {
     assert_eq!(server.post("/store?default", "application/json", &document).status, 415);
     assert_eq!(server.post("/inconnu", "text/plain", &document).status, 404);
 }
+
+/// Inférence : régime par défaut du service, paramètre `entailment` de chaque requête,
+/// refus d'un graphe incohérent, description de service.
+#[test]
+fn entailment_regimes() {
+    const RDFS: &str = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+    let data = format!(
+        "{PREFIX}{RDFS} INSERT DATA {{ :Article rdfs:subClassOf :Publication . :b1 a :Publication . :b2 a :Article }}"
+    );
+    let query = format!("{PREFIX} SELECT ?x WHERE {{ ?x a :Publication }}");
+    let count = |response: &HttpResponse| {
+        assert_eq!(response.status, 200, "{}", text(response));
+        text(response).lines().count() - 1
+    };
+    let csv = "text/csv";
+
+    // Service sans inférence : le paramètre en demande une, requête par requête.
+    let fixture = Fixture::new();
+    fixture.store.update(&data).unwrap();
+    assert_eq!(count(&fixture.query(&query, csv)), 1);
+    let with = |regime: &str| fixture.get(&format!("/sparql?query={}&entailment={regime}", encode(&query)), csv);
+    assert_eq!(count(&with("rdfs")), 2);
+    assert_eq!(count(&with("rhodf")), 2);
+    assert_eq!(count(&with("RDFS")), 2);
+    assert_eq!(count(&with(&encode("http://www.w3.org/ns/entailment/RDFS"))), 2);
+    assert_eq!(count(&with("rdf")), 1);
+    assert_eq!(count(&with("simple")), 1);
+    let unknown = with("owl");
+    assert_eq!(unknown.status, 400);
+    assert!(text(&unknown).contains("entailment"), "{}", text(&unknown));
+    // Par POST, en formulaire.
+    let form = format!("query={}&entailment=rdfs", encode(&query));
+    let posted = fixture.request("POST", "/sparql", &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", csv)], Some(&form));
+    assert_eq!(count(&posted), 2);
+    // Mise à jour : la clause WHERE voit les triplets déduits.
+    let update = format!("{PREFIX} INSERT {{ ?x :listed true }} WHERE {{ ?x a :Publication }}");
+    let response = fixture.post("/update?entailment=rdfs", "application/sparql-update", &update);
+    assert_eq!(response.status, 204, "{}", text(&response));
+    assert_eq!(count(&fixture.query(&format!("{PREFIX} SELECT ?x WHERE {{ ?x :listed true }}"), csv)), 2);
+    // La description de service annonce le régime par défaut.
+    let description = text(&fixture.get("/sparql", "text/turtle"));
+    assert!(description.contains("entailment/Simple"), "{description}");
+
+    // Service sous RDFS par défaut.
+    let store = Store::with_options(StoreOptions { entailment: rusted_store::Entailment::Rdfs, ..StoreOptions::default() });
+    let rdfs = Fixture::with(store, ServerOptions { threads: 2, ..Default::default() });
+    rdfs.store.update(&data).unwrap();
+    assert_eq!(count(&rdfs.query(&query, csv)), 2);
+    assert_eq!(count(&rdfs.get(&format!("/sparql?query={}&entailment=simple", encode(&query)), csv)), 1);
+    assert!(text(&rdfs.get("/sparql", "text/turtle")).contains("entailment/RDFS"));
+    // Le Graph Store rend les triplets explicites.
+    let graph = rdfs.get("/store?default", "application/n-triples");
+    assert_eq!(text(&graph).lines().count(), 3);
+    // Un graphe incohérent : la requête est refusée, le message désigne la contradiction.
+    rdfs.store
+        .update(&format!("{PREFIX}{RDFS} INSERT DATA {{ :p rdfs:range <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString> . :a :p \"x\" }}"))
+        .unwrap();
+    let refused = rdfs.query(&query, csv);
+    assert_eq!(refused.status, 500);
+    assert!(text(&refused).contains("incohérent") && text(&refused).contains("langString"), "{}", text(&refused));
+    // Sans inférence, le même graphe reste interrogeable.
+    assert_eq!(count(&rdfs.get(&format!("/sparql?query={}&entailment=simple", encode(&query)), csv)), 1);
+}
+
+/// Arrêter le serveur au moment où un fil de traitement finit de répondre ne doit pas
+/// bloquer : l'ordre d'arrêt pouvait tomber entre l'instant où ce fil lisait « pas
+/// d'arrêt » et celui où il se mettait en attente, et [`ServerHandle::stop`] attendait
+/// alors sans fin un fil que plus rien ne réveillerait.
+///
+/// Essai statistique : l'entrelacement fautif se produisait environ une fois sur
+/// cinquante mille arrêts. Le nombre de tours par défaut tient en une seconde et ne
+/// l'atteint que rarement ; `RUSTED_STOP_ROUNDS` l'allonge (250 000 pour une preuve).
+/// Un blocage est rendu en échec, non en attente sans fin.
+#[test]
+fn stopping_right_after_a_reply_does_not_hang() {
+    const CLIENTS: usize = 2;
+    let rounds: usize = std::env::var("RUSTED_STOP_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500).max(1);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for client in 0..CLIENTS {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for round in 0..rounds {
+                let options = ServerOptions { threads: 2, ..Default::default() };
+                let server = Server::bind(Store::new(), "127.0.0.1:0", options).unwrap().spawn().unwrap();
+                let mut stream = TcpStream::connect(server.address()).unwrap();
+                stream.write_all(b"GET /sparql?query=ASK%20%7B%7D HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+                let mut response = Vec::new();
+                let _ = stream.read_to_end(&mut response);
+                assert!(response.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&response));
+                drop(stream);
+                sender.send((client, round, false)).unwrap();
+                server.stop();
+                sender.send((client, round, true)).unwrap();
+            }
+        });
+    }
+    drop(sender);
+    // Dernier arrêt entrepris par chaque client, et s'il est revenu.
+    let mut last = [(0, true); CLIENTS];
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(20)) {
+            Ok((client, round, stopped)) => last[client] = (round, stopped),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let blocked: Vec<String> = last
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, stopped))| !stopped)
+                    .map(|(client, (round, _))| format!("client {client}, tour {round}"))
+                    .collect();
+                panic!("arrêt du serveur bloqué depuis 20 s : {}", blocked.join(" ; "));
+            }
+        }
+    }
+    // Tous les clients sont allés au bout : aucun n'a échoué en route.
+    assert!(last.iter().all(|&(round, stopped)| stopped && round + 1 == rounds), "{last:?}");
+}

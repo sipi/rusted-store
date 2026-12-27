@@ -17,10 +17,12 @@ use crate::algebra::{
     AggregateFunction, Arithmetic, Comparison, Expression, Function, GraphPattern, PatternElement,
     PropertyPath, Select, TermPattern, TriplePattern, VarList,
 };
+use crate::entailment::{Entailment, Views};
 use crate::error::EvalError;
 use crate::eval::Dataset;
 use crate::regex::Regex;
 use rusted_model::vocab::xsd;
+use rusted_inference::datatype::{Interpretation, Recognized, interpret};
 use rusted_storage::hash::FastMap;
 use rusted_storage::id::{self, Id};
 use rusted_storage::{GraphSelector, State, TermDict};
@@ -499,6 +501,12 @@ pub struct Planner<'a> {
     /// consultation de l'heure.
     work: u64,
     next_clock: u64,
+    /// Régime D : types de données reconnus. Les littéraux écrits dans les motifs sont
+    /// alors ramenés à leur forme canonique, celle des réponses.
+    canonical_literals: Option<Recognized>,
+    /// Vues des graphes actifs sous inférence : les estimations de cardinalité y
+    /// comptent les triplets déduits.
+    views: Option<&'a Views<'a>>,
 }
 
 /// Travail entre deux consultations de l'heure (de l'ordre de la milliseconde).
@@ -526,7 +534,17 @@ impl<'a> Planner<'a> {
             expired: false,
             work: 0,
             next_clock: CLOCK_INTERVAL,
+            canonical_literals: None,
+            views: None,
         }
+    }
+
+    /// Fixe le régime d'inférence sous lequel le plan sera évalué, et les vues qui
+    /// donneront à l'optimiseur le nombre des triplets déduits.
+    pub fn set_entailment(&mut self, regime: Option<Entailment>, views: Option<&'a Views<'a>>) {
+        let canonical = regime == Some(Entailment::D) && !rusted_inference::mutation::is("sparql:literals-not-canonical");
+        self.canonical_literals = canonical.then(|| Entailment::D.recognized());
+        self.views = views;
     }
 
     /// Soumet la planification à une échéance et à un plafond de mémoire (ce qui
@@ -842,10 +860,23 @@ impl<'a> Planner<'a> {
         };
         let (cs, cp, co) = (constant(s), constant(p), constant(o));
         let selectors = self.selectors();
-        let total: usize = selectors.iter().map(|&sel| self.state.count(sel, cs, cp, co)).sum();
+        let explicit: usize = selectors.iter().map(|&sel| self.state.count(sel, cs, cp, co)).sum();
+        // Sous inférence, les triplets déduits du graphe actif comptent aussi (quand le
+        // graphe est une variable, on ne sait pas lequel : seuls les explicites comptent).
+        let derived = match (self.views, self.graph_ctx) {
+            (Some(views), GraphCtx::Default) => views.count_derived(id::NONE, [cs, cp, co]),
+            (Some(views), GraphCtx::Named(graph)) => views.count_derived(graph, [cs, cp, co]),
+            _ => 0,
+        };
+        let total = explicit + derived;
         let bound = |pos: Pos| matches!(pos, Pos::Bound);
         if total == 0 || !(bound(s) || bound(p) || bound(o)) {
             return total as f64;
+        }
+        if explicit == 0 {
+            // Seuls des triplets déduits correspondent : pas d'échantillon dans les index
+            // du magasin pour mesurer l'éventail d'une position liée.
+            return (total as f64).sqrt().max(1.0);
         }
         // Éventail moyen mesuré sur un échantillon de correspondances.
         let Some(&selector) = selectors.iter().find(|&&sel| self.state.count(sel, cs, cp, co) > 0) else {
@@ -912,7 +943,15 @@ impl<'a> Planner<'a> {
         match term {
             TermPattern::Variable(v) => PTerm::Var(self.slot(v)),
             TermPattern::NamedNode(n) => PTerm::Const(self.dict.iri(n.as_str())),
-            TermPattern::Literal(l) => PTerm::Const(self.dict.literal(l)),
+            TermPattern::Literal(l) => PTerm::Const(match &self.canonical_literals {
+                // Sous le régime D, un littéral désigne sa valeur ; un littéral mal
+                // formé ne désigne rien et reste tel quel.
+                Some(recognized) => match interpret(l, recognized) {
+                    Interpretation::Value(value) => self.dict.literal(&value.canonical_literal()),
+                    Interpretation::IllTyped | Interpretation::Opaque => self.dict.literal(l),
+                },
+                None => self.dict.literal(l),
+            }),
             TermPattern::BlankNode(label) => PTerm::Var(self.slot(&format!("_:{label}"))),
             TermPattern::Triple(t) => {
                 let parts = [self.pterm(&t.subject), self.pterm(&t.predicate), self.pterm(&t.object)];

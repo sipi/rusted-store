@@ -7,19 +7,25 @@
 
 | | Tests | Réussis | Échecs | Ignorés |
 |---|---:|---:|---:|---:|
-| RDF 1.1 — N-Triples, N-Quads, Turtle, TriG, RDF/XML | 1041 | 993 | 0 | 48 |
-| RDF 1.2 — N-Triples, N-Quads, Turtle, TriG, RDF/XML | 380 | 351 | 0 | 29 |
+| RDF 1.1 — N-Triples, N-Quads, Turtle, TriG, RDF/XML, sémantique | 1041 | 1041 | 0 | 0 |
+| RDF 1.2 — N-Triples, N-Quads, Turtle, TriG, RDF/XML, sémantique | 380 | 380 | 0 | 0 |
 | SPARQL 1.0 — syntaxe, évaluation | 487 | 487 | 0 | 0 |
-| SPARQL 1.1 — syntaxe, évaluation, mises à jour, formats de résultats, fédération, protocoles HTTP | 651 | 581 | 0 | 70 |
+| SPARQL 1.1 — syntaxe, évaluation, mises à jour, formats de résultats, fédération, régimes d'inférence, protocoles HTTP | 651 | 621 | 0 | 30 |
 | SPARQL 1.2 — syntaxe, évaluation, termes-triplets, direction de base | 271 | 271 | 0 | 0 |
-| **Total** | **2830** | **2683** | **0** | **147** |
+| **Total** | **2830** | **2800** | **0** | **30** |
 
-Tous les tests exécutés réussissent. Les 147 tests ignorés portent tous sur l'**inférence**, hors du
-périmètre du projet (document 1, § 1.5) :
+Tous les tests exécutés réussissent. Les 30 tests ignorés sont des tests des régimes d'inférence de
+SPARQL 1.1 (`sparql11/entailment`) qui ne valent que sous un régime **OWL** (26) ou **RIF** (4), hors du
+périmètre du projet.
+
+Les tests d'**inférence** sont exécutés depuis l'ajout de l'inférence
+([`inference/`](inference/01-specifications-fonctionnelles.md)) :
 
 - 77 tests de sémantique RDF (`rdf11/rdf-mt` : 48 ; `rdf12/rdf-semantics` : 29) — conséquence logique
-  simple, RDF, RDFS ;
-- 70 tests des régimes d'inférence de SPARQL 1.1 (`sparql11/entailment`).
+  simple, RDF et RDFS entre deux graphes, types de données reconnus à la demande du test, détection des
+  graphes incohérents ;
+- 40 tests des régimes d'inférence de SPARQL 1.1 (`sparql11/entailment`) valables sous RDF, RDFS ou D. Un
+  test qui admet plusieurs régimes est évalué sous RDFS s'il est du nombre, sinon sous RDF, sinon sous D.
 
 Référentiel : dépôt `w3c/rdf-tests`, révision `202a74e`, épinglée par `scripts/fetch-w3c-tests.sh`.
 Le détail par suite figure au § 6.
@@ -27,9 +33,9 @@ Le détail par suite figure au § 6.
 **Les deux modes de stockage rendent le même décompte.** Le tableau ci-dessus est celui du mode mémoire, où le
 magasin de chaque test est en mémoire vive. Avec `cargo run -p rusted-testsuite -- --storage disk all`, chaque
 magasin d'un test est créé en mode disque dans un dossier temporaire, puis fermé et rouvert avant d'être
-interrogé ou comparé : 2683 réussis, 0 échec, 147 ignorés. Ces magasins sont ouverts sous des réglages réduits,
+interrogé ou comparé : 2800 réussis, 0 échec, 30 ignorés. Ces magasins sont ouverts sous des réglages réduits,
 pour que les quelques triplets d'un test passent par les fichiers d'index et non par les seuls niveaux en
-mémoire. Les suites de syntaxe RDF n'emploient pas de magasin : ce sont, parmi les 1 339 tests SPARQL exécutés,
+mémoire. Les suites de syntaxe RDF n'emploient pas de magasin : ce sont, parmi les 1 379 tests SPARQL exécutés,
 les tests d'évaluation, de mise à jour et de protocole qui éprouvent le stockage. `cargo test` rejoue les
 suites SPARQL dans les deux modes quand elles sont présentes et vérifie que les décomptes sont égaux.
 
@@ -39,6 +45,7 @@ suites SPARQL dans les deux modes quand elles sont présentes et vérifie que le
 |---|---|
 | Syntaxe RDF positive / négative | Le document est accepté / rejeté par l'analyseur. |
 | Évaluation RDF (`…Eval`) | Le graphe ou le jeu de données lu est **isomorphe** à celui du fichier N-Triples ou N-Quads attendu (les nœuds anonymes sont appariés). |
+| Inférence RDF positive / négative (`PositiveEntailmentTest`, `NegativeEntailmentTest`) | Sous le régime et avec les types de données reconnus que nomme le test, les prémisses entraînent / n'entraînent pas le graphe conclu ; ou, quand le résultat est `false`, sont / ne sont pas incohérentes. Un test positif n'est pas tenu pour réussi parce que les prémisses seraient jugées incohérentes. |
 | Syntaxe SPARQL positive / négative (requêtes, mises à jour) | Le texte est accepté / rejeté. |
 | `QueryEvaluationTest` | La requête est évaluée sur un magasin neuf chargé des données du test. `SELECT` : même multiensemble de solutions à une bijection des nœuds anonymes près, dans le même ordre si la requête comporte `ORDER BY`. `ASK` : même booléen. `CONSTRUCT`, `DESCRIBE` : graphe isomorphe. Les résultats attendus sont lus aux formats XML, JSON, TSV, Turtle, RDF/XML. |
 | `UpdateEvaluationTest` | Après la mise à jour, graphe par défaut et graphes nommés isomorphes à ceux attendus ; la liste des graphes nommés est comparée quand le manifeste la donne. |
@@ -122,7 +129,7 @@ et de syntaxe alors exécutés) :
 
 | Suite | Réussis | Échecs | Ignorés | Taux |
 |---|---:|---:|---:|---:|
-| `rdf/rdf11/rdf-mt` | 0 | 0 | 48 | 100.0 % |
+| `rdf/rdf11/rdf-mt` | 48 | 0 | 0 | 100.0 % |
 | `rdf/rdf11/rdf-n-quads` | 87 | 0 | 0 | 100.0 % |
 | `rdf/rdf11/rdf-n-triples` | 70 | 0 | 0 | 100.0 % |
 | `rdf/rdf11/rdf-trig` | 357 | 0 | 0 | 100.0 % |
@@ -130,7 +137,7 @@ et de syntaxe alors exécutés) :
 | `rdf/rdf11/rdf-xml` | 166 | 0 | 0 | 100.0 % |
 | `rdf/rdf12/rdf-n-quads` | 72 | 0 | 0 | 100.0 % |
 | `rdf/rdf12/rdf-n-triples` | 75 | 0 | 0 | 100.0 % |
-| `rdf/rdf12/rdf-semantics` | 0 | 0 | 29 | 100.0 % |
+| `rdf/rdf12/rdf-semantics` | 29 | 0 | 0 | 100.0 % |
 | `rdf/rdf12/rdf-trig` | 64 | 0 | 0 | 100.0 % |
 | `rdf/rdf12/rdf-turtle` | 109 | 0 | 0 | 100.0 % |
 | `rdf/rdf12/rdf-xml` | 31 | 0 | 0 | 100.0 % |
@@ -178,7 +185,7 @@ et de syntaxe alors exécutés) :
 | `sparql/sparql11/delete-insert` | 17 | 0 | 0 | 100.0 % |
 | `sparql/sparql11/delete-where` | 6 | 0 | 0 | 100.0 % |
 | `sparql/sparql11/drop` | 4 | 0 | 0 | 100.0 % |
-| `sparql/sparql11/entailment` | 0 | 0 | 70 | 100.0 % |
+| `sparql/sparql11/entailment` | 40 | 0 | 30 | 100.0 % |
 | `sparql/sparql11/exists` | 6 | 0 | 0 | 100.0 % |
 | `sparql/sparql11/functions` | 76 | 0 | 0 | 100.0 % |
 | `sparql/sparql11/grouping` | 6 | 0 | 0 | 100.0 % |
@@ -207,11 +214,12 @@ et de syntaxe alors exécutés) :
 | `sparql/sparql12/syntax-triple-terms-negative` | 65 | 0 | 0 | 100.0 % |
 | `sparql/sparql12/syntax-triple-terms-positive` | 113 | 0 | 0 | 100.0 % |
 | `sparql/sparql12/version` | 9 | 0 | 0 | 100.0 % |
-| **Total** | **2683** | **0** | **147** | **100.0 %** |
+| **Total** | **2800** | **0** | **30** | **100.0 %** |
 | Raison | Nombre |
 |---|---:|
-| inférence (hors périmètre) | 77 |
-| régime d'inférence (SPARQL Entailment Regimes) hors périmètre | 70 |
+| régime d'inférence non pris en charge : OWL-Direct | 18 |
+| régime d'inférence non pris en charge : OWL-Direct, OWL-RDF-Based | 8 |
+| régime d'inférence non pris en charge : RIF | 4 |
 
 ## 7. Écarts connus, hors de la portée des tests
 
@@ -231,7 +239,7 @@ Ces points ne font échouer aucun test mais s'écartent des spécifications ou l
 
 ## 8. Tests propres au projet
 
-`cargo test --workspace` exécute 334 tests, dont les suites W3C ci-dessus (deux tests, un par mode de
+`cargo test --workspace` exécute 439 tests, dont les suites W3C ci-dessus (deux tests, un par mode de
 stockage, sans objet si elles ne sont pas téléchargées) ; un test de plus, ignoré par défaut, est une campagne
 de deux minutes en mode disque — transactions aléatoires, réouvertures, pannes d'écriture simulées, 60 graines
 (`cargo test -p rusted-storage --lib -- --ignored`). L'intégration continue exécute les premiers, suites du
@@ -242,11 +250,12 @@ W3C téléchargées, à chaque pull request, et la campagne chaque semaine (READ
 | `rusted-model` | 15 | termes, IRI (exemples de la RFC 3986), langues, types XSD |
 | `rusted-io` | 33 | analyseurs et sérialiseurs, XML, JSON ; lectures sous borne de mémoire |
 | `rusted-storage` | 108 | identifiants, dictionnaire, index (dont la mémoire, qui doit suivre le contenu après doublons et suppressions), transactions, instantanés ; journal et points de contrôle (journal tronqué à chaque octet, enregistrement altéré, point de contrôle endommagé ou interrompu) ; **mode disque** (49 tests des modules `disk::*`, la campagne ignorée non comprise, et ceux des index et du dictionnaire sur disque) : cache de blocs et réserve de tampons, tranches triées, fichiers altérés ou tronqués, fusions, index confronté à un modèle sous opérations aléatoires, fichier de textes, manifeste, arrêt à chaque étape d'une validation, disque plein |
-| `rusted-sparql` | 43 | analyse, expressions rationnelles, empreintes, formats de résultats (dont leur lecture sous borne de mémoire) ; évaluation de bout en bout |
-| `rusted-store` | 78 | API ; durabilité ; lectures concurrentes ; **les 16 scénarios d'intégration joués dans chacun des deux modes de stockage** (en mode disque sous des réglages réduits, un test vérifiant qu'ils passent bien par les fichiers), et 8 tests propres au mode disque : requêtes et mises à jour comparées au mode mémoire, réouverture, lecteurs pendant une écriture, mode choisi à la création puis reconnu, mode discordant et budget trop petit refusés, fichier altéré signalé et non servi ; **entrées pathologiques** (imbrications et longueurs démesurées, expressions rationnelles coûteuses, échéances, documents dont la lecture naïve coûte un temps quadratique) ; **plafond de mémoire** (19 tests : chaque structure que l'évaluation conserve, résultats rendus en mémoire, analyse et planification des requêtes, réponses de `SERVICE`, documents de `LOAD`, quads à écrire et termes ajoutés au dictionnaire ; coûts unitaires confrontés aux capacités réelles) |
-| `rusted-server` | 38 | HTTP (analyse, corps, réponses, négociation) ; protocoles de bout en bout, dont `SERVICE` et `LOAD` entre deux serveurs ; requêtes refusées pour leur taille (413) ou leur mémoire (503) |
-| `rusted-cli` | 11 | l'exécutable `rusted`, lancé pour de bon — options de stockage, `optimize` et `bench --storage disk` compris — dont un test du mode disque dans un processus limité à 32 Mio d'espace d'adressage (600 000 triplets chargés, comptés, copiés d'un graphe à l'autre puis supprimés sous un budget de 16 Mio, là où le mode mémoire ne peut pas les charger), et deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
-| `rusted-testsuite` | 8 | isomorphisme ; magasins de test en mode disque ; suites W3C dans les deux modes |
+| `rusted-inference` | 47 | moteur de règles, tables des régimes, types de données, contradictions, « S entraîne E » sur les exemples des normes ; contrôle par le modèle ; propriétés sur graphes aléatoires (voir [`inference/`](inference/04-architecture-et-specifications-techniques.md#i410-vérification)) |
+| `rusted-sparql` | 45 | analyse, expressions rationnelles, empreintes, formats de résultats (dont leur lecture sous borne de mémoire) ; évaluation de bout en bout ; régimes d'inférence, budget des triplets déduits |
+| `rusted-store` | 115 | API ; durabilité ; lectures concurrentes ; **les 34 scénarios d'intégration — dont 18 d'inférence — joués dans chacun des deux modes de stockage** (en mode disque sous des réglages réduits, un test vérifiant qu'ils passent bien par les fichiers), et 8 tests propres au mode disque : requêtes et mises à jour comparées au mode mémoire, réouverture, lecteurs pendant une écriture, mode choisi à la création puis reconnu, mode discordant et budget trop petit refusés, fichier altéré signalé et non servi ; **entrées pathologiques** (imbrications et longueurs démesurées, expressions rationnelles coûteuses, échéances, documents dont la lecture naïve coûte un temps quadratique) ; **plafond de mémoire** (19 tests : chaque structure que l'évaluation conserve, résultats rendus en mémoire, analyse et planification des requêtes, réponses de `SERVICE`, documents de `LOAD`, quads à écrire et termes ajoutés au dictionnaire ; coûts unitaires confrontés aux capacités réelles) |
+| `rusted-server` | 39 | HTTP (analyse, corps, réponses, négociation) ; protocoles de bout en bout, dont `SERVICE` et `LOAD` entre deux serveurs ; requêtes refusées pour leur taille (413) ou leur mémoire (503) |
+| `rusted-cli` | 12 | l'exécutable `rusted`, lancé pour de bon — options de stockage, `optimize` et `bench --storage disk` compris — dont un test du mode disque dans un processus limité à 32 Mio d'espace d'adressage (600 000 triplets chargés, comptés, copiés d'un graphe à l'autre puis supprimés sous un budget de 16 Mio, là où le mode mémoire ne peut pas les charger), et deux tests dans un processus limité à 64 Mio d'espace d'adressage, où une requête ou une réponse de service démesurée doit échouer proprement sous plafond (et où, sans plafond, le processus meurt) |
+| `rusted-testsuite` | 14 | isomorphisme ; magasins de test en mode disque ; suites W3C dans les deux modes ; contrôles croisés de l'inférence (triplets axiomatiques, second calcul par le moteur SPARQL, moteur de requêtes contre procédure de la norme) |
 
 ## 9. Confrontation à un autre moteur
 

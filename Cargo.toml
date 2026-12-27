@@ -5,6 +5,7 @@ members = [
     "crates/rusted-io",
     "crates/rusted-testsuite",
     "crates/rusted-storage",
+    "crates/rusted-inference",
     "crates/rusted-sparql",
     "crates/rusted-store",
     "crates/rusted-server",
@@ -21,6 +22,7 @@ repository = "https://github.com/sipi/rusted-store"
 rusted-model = { path = "crates/rusted-model" }
 rusted-io = { path = "crates/rusted-io" }
 rusted-storage = { path = "crates/rusted-storage" }
+rusted-inference = { path = "crates/rusted-inference" }
 rusted-sparql = { path = "crates/rusted-sparql" }
 rusted-store = { path = "crates/rusted-store" }
 rusted-server = { path = "crates/rusted-server" }

@@ -1,0 +1,234 @@
+# Campagne de mutations de l'inférence
+
+228 mutations, 228 détectées, 0 survivantes.
+
+| Mutation | Détectée par |
+|---|---|
+| `table:rdf:rule-drop:GrdfD1` | tests unitaires |
+| `table:rdf:constant-swap:GrdfD1` | tests unitaires |
+| `table:rdf:head-reverse:GrdfD1` | tests unitaires |
+| `table:rdf:rule-drop:rdfD2` | tests unitaires |
+| `table:rdf:constant-swap:rdfD2` | tests unitaires |
+| `table:rdf:head-reverse:rdfD2` | tests unitaires |
+| `table:rdf:rule-drop:rdfD2-t` | tests unitaires |
+| `table:rdf:constant-swap:rdfD2-t` | tests unitaires |
+| `table:rdf:head-reverse:rdfD2-t` | tests unitaires |
+| `table:rdf:rule-drop:inclusion` | tests unitaires |
+| `table:rdf:constant-swap:inclusion` | tests unitaires |
+| `table:rdf:head-reverse:inclusion` | tests unitaires |
+| `table:rdf:seed-drop:Type\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Subject\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Predicate\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Object\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Reifies\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:First\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Rest\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Value\|Type\|Property` | tests unitaires |
+| `table:rdf:seed-drop:Nil\|Type\|List` | tests unitaires |
+| `table:rdf:seed-drop:w.String\|Type\|dt.String` | tests unitaires |
+| `table:rdf:seed-drop:w.LangString\|Type\|LangString` | tests unitaires |
+| `table:rdf:seed-drop:w.DirLangString\|Type\|DirLangString` | tests unitaires |
+| `table:rdf:seed-drop:w.Decimal\|Type\|dt.Decimal` | tests unitaires |
+| `table:rdf:seed-drop:w.Integer\|Type\|dt.Integer` | tests unitaires |
+| `table:rdf:seed-drop:w.membership\|Type\|Property` | tests unitaires |
+| `table:rdfs:rule-drop:GrdfD1` | tests unitaires |
+| `table:rdfs:constant-swap:GrdfD1` | tests unitaires |
+| `table:rdfs:head-reverse:GrdfD1` | tests unitaires |
+| `table:rdfs:rule-drop:rdfD2` | tests unitaires |
+| `table:rdfs:constant-swap:rdfD2` | tests unitaires |
+| `table:rdfs:head-reverse:rdfD2` | tests unitaires |
+| `table:rdfs:rule-drop:rdfD2-t` | tests unitaires |
+| `table:rdfs:constant-swap:rdfD2-t` | tests unitaires |
+| `table:rdfs:head-reverse:rdfD2-t` | tests unitaires |
+| `table:rdfs:rule-drop:inclusion` | tests unitaires |
+| `table:rdfs:constant-swap:inclusion` | tests unitaires |
+| `table:rdfs:head-reverse:inclusion` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs2` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs2` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs2` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs3` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs3` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs3` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs4a` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs4a` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs4a` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs4b` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs4b` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs4b` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs5` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs5` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs5` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs6` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs6` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs7` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs7` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs7` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs8` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs8` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs8` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs9` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs9` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs9` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs10` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs10` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs11` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs11` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs11` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs12` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs12` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs12` | tests unitaires |
+| `table:rdfs:rule-drop:rdfs13` | tests unitaires |
+| `table:rdfs:constant-swap:rdfs13` | tests unitaires |
+| `table:rdfs:head-reverse:rdfs13` | tests unitaires |
+| `table:rdfs:rule-drop:Grdfs14` | tests unitaires |
+| `table:rdfs:premise-drop:Grdfs14:2` | tests unitaires |
+| `table:rdfs:constant-swap:Grdfs14` | tests unitaires |
+| `table:rdfs:head-reverse:Grdfs14` | tests unitaires |
+| `table:rdfs:seed-drop:Type\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Subject\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Predicate\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Object\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Reifies\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:First\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Rest\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Value\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Nil\|Type\|List` | tests unitaires |
+| `table:rdfs:seed-drop:w.String\|Type\|dt.String` | tests unitaires |
+| `table:rdfs:seed-drop:w.LangString\|Type\|LangString` | tests unitaires |
+| `table:rdfs:seed-drop:w.DirLangString\|Type\|DirLangString` | tests unitaires |
+| `table:rdfs:seed-drop:w.Decimal\|Type\|dt.Decimal` | tests unitaires |
+| `table:rdfs:seed-drop:w.Integer\|Type\|dt.Integer` | tests unitaires |
+| `table:rdfs:seed-drop:w.membership\|Type\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:w.membership\|Type\|ContainerMembershipProperty` | tests unitaires |
+| `table:rdfs:seed-drop:w.membership\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:w.membership\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Type\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Reifies\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Domain\|Domain\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Range\|Domain\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:SubPropertyOf\|Domain\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:SubClassOf\|Domain\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:Subject\|Domain\|Statement` | tests unitaires |
+| `table:rdfs:seed-drop:Predicate\|Domain\|Statement` | tests unitaires |
+| `table:rdfs:seed-drop:Object\|Domain\|Statement` | tests unitaires |
+| `table:rdfs:seed-drop:Member\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:First\|Domain\|List` | tests unitaires |
+| `table:rdfs:seed-drop:Rest\|Domain\|List` | tests unitaires |
+| `table:rdfs:seed-drop:SeeAlso\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:IsDefinedBy\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Comment\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Label\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Value\|Domain\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Type\|Range\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:Reifies\|Range\|Proposition` | tests unitaires |
+| `table:rdfs:seed-drop:Domain\|Range\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:Range\|Range\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:SubPropertyOf\|Range\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:SubClassOf\|Range\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:Subject\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Predicate\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Object\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Member\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:First\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Rest\|Range\|List` | tests unitaires |
+| `table:rdfs:seed-drop:SeeAlso\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:IsDefinedBy\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Comment\|Range\|Literal` | tests unitaires |
+| `table:rdfs:seed-drop:Label\|Range\|Literal` | tests unitaires |
+| `table:rdfs:seed-drop:Value\|Range\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:Alt\|SubClassOf\|Container` | tests unitaires |
+| `table:rdfs:seed-drop:Bag\|SubClassOf\|Container` | tests unitaires |
+| `table:rdfs:seed-drop:Seq\|SubClassOf\|Container` | tests unitaires |
+| `table:rdfs:seed-drop:ContainerMembershipProperty\|SubClassOf\|Property` | tests unitaires |
+| `table:rdfs:seed-drop:Proposition\|SubClassOf\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:IsDefinedBy\|SubPropertyOf\|SeeAlso` | tests unitaires |
+| `table:rdfs:seed-drop:Datatype\|SubClassOf\|Class` | tests unitaires |
+| `table:rdfs:seed-drop:dt.String\|Type\|Datatype` | tests unitaires |
+| `table:rdfs:seed-drop:LangString\|Type\|Datatype` | tests unitaires |
+| `table:rdfs:seed-drop:DirLangString\|Type\|Datatype` | tests unitaires |
+| `table:rdfs:seed-drop:dt.Decimal\|Type\|Datatype` | tests unitaires |
+| `table:rdfs:seed-drop:dt.Integer\|Type\|Datatype` | tests unitaires |
+| `table:rdfs:seed-drop:w.resource\|Type\|Resource` | tests unitaires |
+| `table:rdfs:seed-drop:w.proposition\|Type\|Proposition` | tests unitaires |
+| `table:rhodf:rule-drop:2a` | tests unitaires |
+| `table:rhodf:constant-swap:2a` | propriétés |
+| `table:rhodf:head-reverse:2a` | propriétés |
+| `table:rhodf:rule-drop:2b` | tests unitaires |
+| `table:rhodf:premise-drop:2b:1` | tests unitaires |
+| `table:rhodf:constant-swap:2b` | tests unitaires |
+| `table:rhodf:head-reverse:2b` | propriétés |
+| `table:rhodf:rule-drop:3a` | tests unitaires |
+| `table:rhodf:constant-swap:3a` | propriétés |
+| `table:rhodf:head-reverse:3a` | propriétés |
+| `table:rhodf:rule-drop:3b` | tests unitaires |
+| `table:rhodf:constant-swap:3b` | tests unitaires |
+| `table:rhodf:head-reverse:3b` | propriétés |
+| `table:rhodf:rule-drop:4a` | tests unitaires |
+| `table:rhodf:constant-swap:4a` | propriétés |
+| `table:rhodf:head-reverse:4a` | propriétés |
+| `table:rhodf:rule-drop:4b` | tests unitaires |
+| `table:rhodf:constant-swap:4b` | propriétés |
+| `table:rhodf:head-reverse:4b` | propriétés |
+| `table:rhodf:rule-drop:5a` | tests unitaires |
+| `table:rhodf:premise-drop:5a:1` | tests unitaires |
+| `table:rhodf:constant-swap:5a` | tests unitaires |
+| `table:rhodf:head-reverse:5a` | tests unitaires |
+| `table:rhodf:rule-drop:5b` | tests unitaires |
+| `table:rhodf:premise-drop:5b:1` | propriétés |
+| `table:rhodf:constant-swap:5b` | tests unitaires |
+| `table:rhodf:head-reverse:5b` | tests unitaires |
+| `table:rhodf:rule-drop:6a` | tests unitaires |
+| `table:rhodf:constant-swap:6a` | propriétés |
+| `table:rhodf:rule-drop:6b` | tests unitaires |
+| `table:rhodf:head-drop:6b:0` | propriétés |
+| `table:rhodf:head-drop:6b:1` | propriétés |
+| `table:rhodf:constant-swap:6b` | propriétés |
+| `table:rhodf:rule-drop:6d-dom` | tests unitaires |
+| `table:rhodf:constant-swap:6d-dom` | propriétés |
+| `table:rhodf:rule-drop:6d-range` | tests unitaires |
+| `table:rhodf:constant-swap:6d-range` | propriétés |
+| `table:rhodf:rule-drop:7a` | tests unitaires |
+| `table:rhodf:head-drop:7a:0` | propriétés |
+| `table:rhodf:head-drop:7a:1` | propriétés |
+| `table:rhodf:constant-swap:7a` | propriétés |
+| `table:rhodf:rule-drop:7b-dom` | tests unitaires |
+| `table:rhodf:constant-swap:7b-dom` | propriétés |
+| `table:rhodf:rule-drop:7b-range` | tests unitaires |
+| `table:rhodf:constant-swap:7b-range` | propriétés |
+| `table:rhodf:rule-drop:7b-type` | tests unitaires |
+| `table:rhodf:constant-swap:7b-type` | jonction SPARQL |
+| `table:rhodf:seed-drop:SubPropertyOf\|SubPropertyOf\|SubPropertyOf` | tests unitaires |
+| `table:rhodf:seed-drop:SubClassOf\|SubPropertyOf\|SubClassOf` | tests unitaires |
+| `table:rhodf:seed-drop:Type\|SubPropertyOf\|Type` | tests unitaires |
+| `table:rhodf:seed-drop:Domain\|SubPropertyOf\|Domain` | tests unitaires |
+| `table:rhodf:seed-drop:Range\|SubPropertyOf\|Range` | tests unitaires |
+| `engine:single-round` | tests unitaires |
+| `engine:skip-fixed-sources` | tests unitaires |
+| `view:generalized-triples` | tests unitaires |
+| `view:witnesses` | tests unitaires |
+| `view:absent-never` | scénarios |
+| `view:absent-binds-witness` | scénarios |
+| `view:absent-membership-as-resource` | propriétés |
+| `consistency:value-outside` | tests unitaires |
+| `consistency:disjoint-types` | tests unitaires |
+| `consistency:datatype-as-value` | tests unitaires |
+| `consistency:ill-typed` | tests unitaires |
+| `entail:conclusion-iris` | tests unitaires |
+| `entail:conclusion-membership` | tests unitaires |
+| `entail:conclusion-literals` | tests unitaires |
+| `entail:conclusion-triple-terms` | tests unitaires |
+| `entail:shared-unknowns` | tests unitaires |
+| `sparql:paths-see-entailed` | scénarios |
+| `sparql:describe-entailed` | scénarios |
+| `sparql:base-not-hidden` | scénarios |
+| `sparql:bound-as-written` | scénarios |
+| `sparql:merge-not-closed` | scénarios |
+| `sparql:private-not-translated` | jonction SPARQL |
+| `sparql:store-names-not-translated` | jonction SPARQL |
+| `sparql:local-names-not-translated` | jonction SPARQL |
+| `sparql:theory-names-not-kept` | jonction SPARQL |
+| `sparql:inconsistent-accepted` | jonction SPARQL |
+| `sparql:update-explicit` | scénarios |
+| `sparql:literals-not-canonical` | scénarios |
+| `cache:stale` | scénarios |
+| `cache:regime-ignored` | scénarios |
