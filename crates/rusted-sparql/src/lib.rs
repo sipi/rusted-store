@@ -4,6 +4,7 @@
 
 mod aggregate;
 pub mod algebra;
+pub mod entailment;
 pub mod error;
 pub mod eval;
 pub mod exec;
@@ -18,6 +19,7 @@ pub mod results;
 pub mod update;
 
 pub use algebra::{Complexity, Query, QueryDataset, QueryForm, Update};
+pub use entailment::{Budget, Closure, ClosureCache, ClosureKey, Entailment, EntailmentOptions, OnInconsistent};
 pub use error::EvalError;
 pub use eval::{ServiceError, ServiceHandler, ServiceResults};
 pub use exec::{QueryOptions, evaluate_query, with_stack};

@@ -17,10 +17,12 @@ use crate::algebra::{
     AggregateFunction, Arithmetic, Comparison, Expression, Function, GraphPattern, PatternElement,
     PropertyPath, Select, TermPattern, TriplePattern, VarList,
 };
+use crate::entailment::Entailment;
 use crate::error::EvalError;
 use crate::eval::Dataset;
 use crate::regex::Regex;
 use rusted_model::vocab::xsd;
+use rusted_inference::datatype::{Interpretation, Recognized, interpret};
 use rusted_storage::hash::FastMap;
 use rusted_storage::id::{self, Id};
 use rusted_storage::{GraphSelector, State, TermDict};
@@ -499,6 +501,9 @@ pub struct Planner<'a> {
     /// consultation de l'heure.
     work: u64,
     next_clock: u64,
+    /// Régime D : types de données reconnus. Les littéraux écrits dans les motifs sont
+    /// alors ramenés à leur forme canonique, celle des réponses.
+    canonical_literals: Option<Recognized>,
 }
 
 /// Travail entre deux consultations de l'heure (de l'ordre de la milliseconde).
@@ -526,7 +531,13 @@ impl<'a> Planner<'a> {
             expired: false,
             work: 0,
             next_clock: CLOCK_INTERVAL,
+            canonical_literals: None,
         }
+    }
+
+    /// Fixe le régime d'inférence sous lequel le plan sera évalué.
+    pub fn set_entailment(&mut self, regime: Option<Entailment>) {
+        self.canonical_literals = (regime == Some(Entailment::D)).then(|| Entailment::D.recognized());
     }
 
     /// Soumet la planification à une échéance et à un plafond de mémoire (ce qui
@@ -912,7 +923,15 @@ impl<'a> Planner<'a> {
         match term {
             TermPattern::Variable(v) => PTerm::Var(self.slot(v)),
             TermPattern::NamedNode(n) => PTerm::Const(self.dict.iri(n.as_str())),
-            TermPattern::Literal(l) => PTerm::Const(self.dict.literal(l)),
+            TermPattern::Literal(l) => PTerm::Const(match &self.canonical_literals {
+                // Sous le régime D, un littéral désigne sa valeur ; un littéral mal
+                // formé ne désigne rien et reste tel quel.
+                Some(recognized) => match interpret(l, recognized) {
+                    Interpretation::Value(value) => self.dict.literal(&value.canonical_literal()),
+                    Interpretation::IllTyped | Interpretation::Opaque => self.dict.literal(l),
+                },
+                None => self.dict.literal(l),
+            }),
             TermPattern::BlankNode(label) => PTerm::Var(self.slot(&format!("_:{label}"))),
             TermPattern::Triple(t) => {
                 let parts = [self.pterm(&t.subject), self.pterm(&t.predicate), self.pterm(&t.object)];

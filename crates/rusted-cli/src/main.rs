@@ -1,6 +1,7 @@
 //! `rusted` : ligne de commande de rusted-store.
 //!
-//! Codes de retour : 0 succès, 1 échec de l'opération, 2 erreur d'usage.
+//! Codes de retour : 0 succès, 1 échec de l'opération, 2 erreur d'usage ; la commande
+//! `entail` répond en outre 3 (non entraîné) ou 4 (incohérent).
 
 #![forbid(unsafe_code)]
 
@@ -8,10 +9,11 @@ mod bench;
 
 use rusted_io::serializer::QuadWriter;
 use rusted_server::{Server, ServerOptions};
+use rusted_store::inference::{Datatype, Recognized, Regime, Verdict, entails};
 use rusted_store::{
-    DEFAULT_PREFIXES, DEFAULT_STORAGE_MEMORY, Error, GraphName, LoadOptions, MIN_STORAGE_MEMORY, NamedNode, QueryForm,
-    QueryOptions, QueryParseError, RdfFormat, ResultsFormat, StorageMode, Store, StoreOptions, UpdateOptions,
-    parse_query_within,
+    DEFAULT_PREFIXES, DEFAULT_STORAGE_MEMORY, Entailment, Error, GraphName, LoadOptions, MIN_STORAGE_MEMORY, NamedNode,
+    OnInconsistent, Quad, QueryForm, QueryOptions, QueryParseError, RdfFormat, ResultsFormat, StorageMode, Store,
+    StoreOptions, Triple, UpdateOptions, parse_query_within,
 };
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -30,6 +32,7 @@ Commandes :
   update      exécute une mise à jour SPARQL
   dump        exporte le contenu d'un magasin
   serve       sert le magasin par HTTP (SPARQL Protocol, Graph Store Protocol)
+  entail      dit si un graphe en entraîne un autre, ou si un graphe est cohérent
   convert     convertit un document RDF d'une syntaxe à une autre
   stats       affiche les mesures d'un magasin
   checkpoint  écrit un point de contrôle (abrège la prochaine ouverture)
@@ -39,6 +42,7 @@ Commandes :
 
 « rusted help <commande> » détaille les options de chaque commande.
 « rusted help storage » présente les deux modes de stockage : memory et disk.
+« rusted help entailment » présente l'inférence : régimes rdf, rdfs, rhodf et d.
 Formats RDF : nt (N-Triples), nq (N-Quads), ttl (Turtle), trig (TriG), rdf (RDF/XML, en lecture seulement).
 Formats de résultats : json, xml, csv, tsv.
 ";
@@ -55,6 +59,62 @@ Stockage (« rusted help storage ») :
 "
     };
 }
+
+/// Options d'inférence, communes aux commandes qui interrogent un magasin.
+macro_rules! entailment_options_help {
+    () => {
+        "
+Inférence (« rusted help entailment ») :
+  --entailment <régime>      simple (par défaut), rdf, rdfs, rhodf ou d
+  --entailment-memory <octets>
+                             plafond de la mémoire des triplets déduits (défaut : 1G)
+  --entailment-inconsistent <conduite>
+                             face à un graphe incohérent : refuse (par défaut) ou ignore
+"
+    };
+}
+
+const ENTAILMENT_HELP: &str = "\
+Inférence
+
+Sans inférence, une requête ne trouve que les triplets écrits dans le graphe. Sous un
+régime d'inférence, elle trouve aussi ceux qui en découlent :
+
+  simple  Aucune inférence. C'est le régime par défaut.
+  rdf     Inférence RDF : le prédicat d'un triplet est une rdf:Property.
+  rdfs    Inférence RDFS (RDF Semantics du W3C) : sous-classes, sous-propriétés,
+          domaines, co-domaines, et les triplets axiomatiques du vocabulaire.
+  rhodf   Fragment ρdf de RDFS : rdfs:subClassOf, rdfs:subPropertyOf, rdfs:domain,
+          rdfs:range et rdf:type, sans triplets axiomatiques ni types de données.
+  d       rdfs, plus les types de données xsd numériques et booléen : deux littéraux
+          de même valeur sont un même terme, rendu sous sa forme canonique.
+
+Options des commandes query, update, dump et serve :
+
+  --entailment <régime>      Régime des requêtes et des clauses WHERE des mises à jour.
+                             Pour serve, c'est le régime par défaut du service ; chaque
+                             requête HTTP peut en demander un autre par le paramètre
+                             « entailment ».
+  --entailment-memory <octets>
+                             Plafond de la mémoire des triplets déduits (suffixes K, M,
+                             G ; défaut : 1G). Au-delà, la requête échoue.
+  --entailment-inconsistent <conduite>
+                             Un graphe peut être incohérent (un littéral mal formé, une
+                             ressource rangée dans deux types de données disjoints).
+                             « refuse » (par défaut) : la requête est refusée, avec un
+                             message qui désigne la contradiction. « ignore » : elle est
+                             évaluée quand même.
+
+L'inférence s'applique graphe par graphe : le graphe par défaut et chaque graphe nommé
+sont complétés séparément ; plusieurs clauses FROM se fusionnent d'abord. Les triplets
+déduits ne sont jamais stockés : ils sont calculés à la première requête qui suit une
+modification, puis gardés en mémoire jusqu'à la modification suivante. Les chemins de
+propriétés *, +, ?, | et ! parcourent les triplets explicites.
+
+  rusted query --location dossier --entailment rdfs 'SELECT ?x { ?x a <http://e/Agent> }'
+  rusted dump --location dossier --entailment rdfs --default-graph
+  rusted entail --regime rdfs premisses.ttl conclusion.ttl
+";
 
 const STORAGE_HELP: &str = "\
 Modes de stockage
@@ -93,6 +153,27 @@ index d'un magasin en mode disk en un seul fichier.
 fn help(command: &str) -> Option<&'static str> {
     Some(match command {
         "storage" => STORAGE_HELP,
+        "entailment" => ENTAILMENT_HELP,
+        "entail" => concat!("\
+Usage : rusted entail [--regime <régime>] [--recognize <iri>]… <prémisses> <conclusion>
+        rusted entail --location <dossier> --entailment <régime> --check [--graph <iri>]
+
+Première forme : dit si le graphe du fichier <prémisses> entraîne celui du fichier
+<conclusion>. Les nœuds anonymes de la conclusion sont existentiels.
+
+  --regime <régime>   simple, rdf, rdfs (par défaut) ou rhodf
+  --recognize <iri>   type de données reconnu en plus de ceux du régime (répétable) :
+                      types xsd numériques, xsd:boolean, rdf:JSON, rdf:XMLLiteral
+
+Seconde forme : dit si un graphe du magasin est cohérent sous un régime d'inférence.
+
+  --location <dossier>  dossier du magasin
+  --check               vérifie la cohérence
+  --graph <iri>         graphe nommé à vérifier (par défaut : le graphe par défaut)
+
+Codes de retour : 0 — entraîné, ou cohérent ; 3 — non entraîné ; 4 — prémisses (ou
+graphe) incohérentes : elles entraînent tout ; 1 — échec ; 2 — mauvais usage.
+", entailment_options_help!(), storage_options_help!()),
         "load" => concat!("\
 Usage : rusted load --location <dossier> [options] <fichier>…
 
@@ -121,7 +202,7 @@ Exécute une requête SPARQL et écrit ses résultats sur la sortie standard.
   --memory-limit <octets>   plafond de la mémoire de travail de la requête, analyse
                             comprise (suffixes K, M, G ; par défaut : aucun)
   --allow-network           autorise SERVICE vers des points d'accès http://
-", storage_options_help!()),
+", entailment_options_help!(), storage_options_help!()),
         "update" => concat!("\
 Usage : rusted update [options] [<mise à jour>]
 
@@ -139,7 +220,7 @@ Exécute une mise à jour SPARQL ; toutes ses opérations forment une transactio
   --allow-file-load        autorise LOAD <file://…>
   --allow-network          autorise LOAD et SERVICE vers des adresses http://
   --no-sync                ne force pas l'écriture sur disque à chaque transaction
-", storage_options_help!()),
+", entailment_options_help!(), storage_options_help!()),
         "dump" => concat!("\
 Usage : rusted dump --location <dossier> [options]
 
@@ -150,7 +231,9 @@ Exporte le contenu du magasin (par défaut : tout, en N-Quads, sur la sortie sta
   --graph <iri>         n'exporte que ce graphe nommé
   --default-graph       n'exporte que le graphe par défaut
   --output <fichier>    écrit dans ce fichier
-", storage_options_help!()),
+
+Avec --entailment, l'export contient aussi les triplets déduits de chaque graphe.
+", entailment_options_help!(), storage_options_help!()),
         "serve" => concat!("\
 Usage : rusted serve [options]
 
@@ -173,7 +256,7 @@ derrière un frontal pour l'exposer.
   --allow-file-load        autorise LOAD <file://…>
   --allow-network          autorise LOAD et SERVICE vers des adresses http://
   --no-sync                ne force pas l'écriture sur disque à chaque transaction
-", storage_options_help!()),
+", entailment_options_help!(), storage_options_help!()),
         "convert" => "\
 Usage : rusted convert [options] [<entrée> [<sortie>]]
 
@@ -221,6 +304,8 @@ pub(crate) enum Failure {
     Operation(String),
     /// Le lecteur de la sortie s'est retiré (« rusted … | head ») : rien d'anormal.
     OutputClosed,
+    /// Réponse négative d'une commande qui pose une question (code de retour donné).
+    Answer(u8),
 }
 
 impl From<Error> for Failure {
@@ -412,6 +497,44 @@ fn memory_limit(arguments: &Arguments) -> Result<Option<Option<u64>>, Failure> {
 /// Options de stockage que toute commande ouvrant un dossier accepte.
 const STORAGE_OPTIONS: [&str; 2] = ["storage", "storage-memory"];
 
+/// Options d'inférence des commandes qui interrogent un magasin.
+const ENTAILMENT_OPTIONS: [&str; 3] = ["entailment", "entailment-memory", "entailment-inconsistent"];
+
+/// Options à valeur d'une commande qui interroge un magasin : les siennes, celles de
+/// l'inférence, celles du stockage.
+fn with_query_options<'a>(own: &[&'a str]) -> Vec<&'a str> {
+    own.iter().copied().chain(ENTAILMENT_OPTIONS).chain(STORAGE_OPTIONS).collect()
+}
+
+/// Régime d'inférence nommé par une option.
+fn entailment_named(option: &str, name: &str) -> Result<Entailment, Failure> {
+    match Entailment::parse(name) {
+        Some(regime) => Ok(regime),
+        None => usage(format!("valeur invalide pour --{option} : {name} (simple, rdf, rdfs, rhodf ou d)")),
+    }
+}
+
+/// Réglages d'inférence demandés : régime (`--entailment`), plafond de mémoire
+/// (`--entailment-memory`), conduite face à un graphe incohérent
+/// (`--entailment-inconsistent`). Chacun vaut `None` si l'option est absente.
+fn entailment_options(arguments: &Arguments) -> Result<(Option<Entailment>, Option<u64>, Option<OnInconsistent>), Failure> {
+    let regime = arguments.value("entailment")?.map(|name| entailment_named("entailment", name)).transpose()?;
+    let memory = match arguments.value("entailment-memory")? {
+        None => None,
+        Some(text) => match byte_size(text) {
+            Some(bytes) => Some(bytes),
+            None => return usage(format!("valeur invalide pour --entailment-memory : {text}")),
+        },
+    };
+    let inconsistent = match arguments.value("entailment-inconsistent")? {
+        None => None,
+        Some("refuse") => Some(OnInconsistent::Refuse),
+        Some("ignore") => Some(OnInconsistent::Ignore),
+        Some(other) => return usage(format!("valeur invalide pour --entailment-inconsistent : {other} (refuse ou ignore)")),
+    };
+    Ok((regime, memory, inconsistent))
+}
+
 /// Options à valeur d'une commande : les siennes, puis celles du stockage.
 fn with_storage_options<'a>(own: &[&'a str]) -> Vec<&'a str> {
     own.iter().copied().chain(STORAGE_OPTIONS).collect()
@@ -447,13 +570,18 @@ fn storage_options(arguments: &Arguments) -> Result<(Option<StorageMode>, Option
 /// fichiers `--data`.
 fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failure> {
     let (storage, storage_memory) = storage_options(arguments)?;
+    let (entailment, entailment_memory, entailment_inconsistent) = entailment_options(arguments)?;
+    let defaults = StoreOptions::default();
     let options = StoreOptions {
         sync: !arguments.flag("no-sync"),
         allow_file_load: arguments.flag("allow-file-load"),
         allow_network: arguments.flag("allow-network"),
         storage,
         storage_memory: storage_memory.unwrap_or(DEFAULT_STORAGE_MEMORY),
-        ..StoreOptions::default()
+        entailment: entailment.unwrap_or(defaults.entailment),
+        entailment_memory: entailment_memory.unwrap_or(defaults.entailment_memory),
+        entailment_inconsistent: entailment_inconsistent.unwrap_or(defaults.entailment_inconsistent),
+        ..defaults
     };
     let data: Vec<&str> = arguments.values("data").collect();
     match arguments.value("location")? {
@@ -576,7 +704,7 @@ fn mebibytes(bytes: u64) -> String {
 
 fn query(raw: &[String]) -> Result<(), Failure> {
     let valued =
-        with_storage_options(&["location", "data", "file", "results-format", "output", "base", "timeout", "memory-limit"]);
+        with_query_options(&["location", "data", "file", "results-format", "output", "base", "timeout", "memory-limit"]);
     let arguments = Arguments::parse(raw, &valued, &["allow-network"])?;
     let text = operation_text(&arguments, "requête")?;
     let base = arguments.value("base")?.map(str::to_owned);
@@ -584,7 +712,7 @@ fn query(raw: &[String]) -> Result<(), Failure> {
         base_iri: base,
         timeout: timeout(&arguments)?,
         memory_limit: memory_limit(&arguments)?.flatten(),
-        dataset: None,
+        ..QueryOptions::default()
     };
     // L'analyse est soumise au même plafond de mémoire que l'évaluation.
     let query = match parse_query_within(&text, options.base_iri.as_deref(), options.memory_limit) {
@@ -622,7 +750,7 @@ fn query(raw: &[String]) -> Result<(), Failure> {
 }
 
 fn update(raw: &[String]) -> Result<(), Failure> {
-    let valued = with_storage_options(&["location", "data", "file", "dump", "base", "timeout", "memory-limit"]);
+    let valued = with_query_options(&["location", "data", "file", "dump", "base", "timeout", "memory-limit"]);
     let arguments = Arguments::parse(raw, &valued, &["allow-file-load", "allow-network", "no-sync"])?;
     let text = operation_text(&arguments, "mise à jour")?;
     let dump = arguments.value("dump")?;
@@ -631,7 +759,7 @@ fn update(raw: &[String]) -> Result<(), Failure> {
         base_iri: arguments.value("base")?.map(str::to_owned),
         timeout: timeout(&arguments)?,
         memory_limit: memory_limit(&arguments)?.flatten(),
-        dataset: None,
+        ..UpdateOptions::default()
     };
     let store = open_store(&arguments, false)?;
     store.update_with(&text, &options)?;
@@ -643,7 +771,7 @@ fn update(raw: &[String]) -> Result<(), Failure> {
 
 fn dump(raw: &[String]) -> Result<(), Failure> {
     let arguments =
-        Arguments::parse(raw, &with_storage_options(&["location", "format", "graph", "output"]), &["default-graph"])?;
+        Arguments::parse(raw, &with_query_options(&["location", "format", "graph", "output"]), &["default-graph"])?;
     arguments.no_positional()?;
     let path = arguments.value("output")?;
     let format = match (arguments.value("format")?, path) {
@@ -664,8 +792,87 @@ fn dump(raw: &[String]) -> Result<(), Failure> {
             return operation(format!("le graphe <{}> n'existe pas", name.as_str()));
         }
     }
-    store.dump(output(path)?, format, graph.as_ref())?;
+    // Sous un régime d'inférence, l'export contient aussi les triplets déduits.
+    store.dump_entailed(output(path)?, format, graph.as_ref(), store.options().entailment)?;
     Ok(())
+}
+
+/// Lit un fichier RDF comme un graphe : les triplets de son graphe par défaut.
+fn read_graph(path: &str) -> Result<Vec<Triple>, Failure> {
+    let format = format_of(path)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => return operation(format!("lecture de {path} impossible : {error}")),
+    };
+    match rusted_io::parse_to_vec(format, &text, None) {
+        Ok(quads) => Ok(quads.into_iter().filter(|quad| quad.graph_name.is_default_graph()).map(Quad::into_triple).collect()),
+        Err(error) => operation(format!("{path} : {error}")),
+    }
+}
+
+/// Code de retour : le premier graphe n'entraîne pas le second.
+const NOT_ENTAILED: u8 = 3;
+/// Code de retour : graphe incohérent.
+const INCONSISTENT: u8 = 4;
+
+fn entail(raw: &[String]) -> Result<(), Failure> {
+    let valued = with_query_options(&["location", "graph", "regime", "recognize"]);
+    let arguments = Arguments::parse(raw, &valued, &["check"])?;
+    if arguments.flag("check") {
+        // Cohérence d'un graphe du magasin.
+        arguments.no_positional()?;
+        let graph = match arguments.value("graph")? {
+            Some(iri) => GraphName::NamedNode(named_node(iri)?),
+            None => GraphName::DefaultGraph,
+        };
+        let store = open_store(&arguments, true)?;
+        let regime = store.options().entailment;
+        if regime == Entailment::Simple {
+            return usage("--check demande un régime d'inférence : --entailment rdf, rdfs ou d");
+        }
+        return match store.check_consistency(&graph, regime)? {
+            None => {
+                println!("cohérent");
+                Ok(())
+            }
+            Some(message) => {
+                println!("incohérent : {message}");
+                Err(Failure::Answer(INCONSISTENT))
+            }
+        };
+    }
+    let [premises, conclusion] = arguments.positional.as_slice() else {
+        return usage("deux fichiers sont attendus : les prémisses, puis la conclusion");
+    };
+    let regime = match arguments.value("regime")? {
+        None => Regime::Rdfs,
+        Some(name) => match entailment_named("regime", name)? {
+            Entailment::D => return usage("--regime d n'existe pas ici : employez --regime rdfs et --recognize"),
+            other => other.regime(),
+        },
+    };
+    let mut recognized = Vec::new();
+    for iri in arguments.values("recognize") {
+        match Datatype::from_iri(iri) {
+            Some(datatype) => recognized.push(datatype),
+            None => return usage(format!("type de données inconnu de l'inférence : {iri}")),
+        }
+    }
+    let verdict = entails(&read_graph(premises)?, &read_graph(conclusion)?, regime, &Recognized::of(&recognized));
+    match verdict {
+        Verdict::Entailed => {
+            println!("entraîné");
+            Ok(())
+        }
+        Verdict::NotEntailed => {
+            println!("non entraîné");
+            Err(Failure::Answer(NOT_ENTAILED))
+        }
+        Verdict::Inconsistent(message) => {
+            println!("prémisses incohérentes : {message}");
+            Err(Failure::Answer(INCONSISTENT))
+        }
+    }
 }
 
 /// Taille en octets, avec suffixe facultatif K, M ou G.
@@ -680,7 +887,7 @@ fn byte_size(text: &str) -> Option<u64> {
 }
 
 fn serve(raw: &[String]) -> Result<(), Failure> {
-    let valued = with_storage_options(&[
+    let valued = with_query_options(&[
         "location",
         "data",
         "bind",
@@ -911,6 +1118,7 @@ fn run(arguments: &[String]) -> Result<(), Failure> {
         "update" => update(rest),
         "dump" => dump(rest),
         "serve" => serve(rest),
+        "entail" => entail(rest),
         "convert" => convert(rest),
         "stats" => stats(rest),
         "checkpoint" => checkpoint(rest),
@@ -946,5 +1154,6 @@ fn main() -> ExitCode {
             eprintln!("rusted : {message}\nEssayez « rusted help ».");
             ExitCode::from(2)
         }
+        Err(Failure::Answer(code)) => ExitCode::from(code),
     }
 }

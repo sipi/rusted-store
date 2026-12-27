@@ -42,6 +42,7 @@ dependencies = [
 name = "rusted-sparql"
 version = "0.1.0"
 dependencies = [
+ "rusted-inference",
  "rusted-io",
  "rusted-model",
  "rusted-storage",
@@ -58,6 +59,7 @@ dependencies = [
 name = "rusted-store"
 version = "0.1.0"
 dependencies = [
+ "rusted-inference",
  "rusted-io",
  "rusted-model",
  "rusted-sparql",

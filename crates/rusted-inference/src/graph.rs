@@ -313,7 +313,7 @@ mod tests {
         // Une chaîne simple et la même chaîne typée explicitement sont un même terme.
         let plain = table.literal(&Literal::new_simple("a"));
         assert_eq!(table.literal(&typed("a", Datatype::String)), plain);
-        assert_eq!(table.describe(ten), "\"10\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+        assert_eq!(table.describe(ten), "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>");
     }
 
     #[test]

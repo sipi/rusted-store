@@ -26,6 +26,11 @@ pub enum EvalError {
     /// ses résultats intermédiaires (tables, tri, regroupement, termes calculés), la
     /// réponse d'un `SERVICE` ou le document d'un `LOAD`.
     MemoryLimit,
+    /// Le graphe interrogé est incohérent sous le régime d'inférence demandé : la
+    /// requête est refusée. Le message désigne la contradiction.
+    Inconsistent(String),
+    /// Plafond de mémoire des triplets déduits dépassé.
+    EntailmentMemory,
     /// Erreur d'entrée-sortie pendant l'écriture des résultats.
     Io(std::io::Error),
 }
@@ -39,6 +44,10 @@ impl fmt::Display for EvalError {
             EvalError::Service(m) => write!(f, "échec de SERVICE : {m}"),
             EvalError::Timeout => f.write_str("délai d'exécution dépassé"),
             EvalError::MemoryLimit => f.write_str("plafond de mémoire de la requête dépassé"),
+            EvalError::Inconsistent(m) => write!(f, "requête refusée, le graphe interrogé est incohérent : {m}"),
+            EvalError::EntailmentMemory => {
+                f.write_str("plafond de mémoire de l'inférence dépassé : les triplets déduits n'y tiennent pas")
+            }
             EvalError::Io(e) => write!(f, "erreur d'entrée-sortie : {e}"),
         }
     }

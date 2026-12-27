@@ -10,6 +10,7 @@ rusted-model.workspace = true
 rusted-io.workspace = true
 rusted-storage.workspace = true
 rusted-sparql.workspace = true
+rusted-inference.workspace = true
 
 [dev-dependencies]
 rusted-storage.workspace = true

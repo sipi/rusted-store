@@ -198,6 +198,13 @@ impl Snapshot {
         &self.state
     }
 
+    /// L'état de l'instantané, partagé : deux instantanés du même état publié rendent
+    /// le même `Arc`, et un état publié ne change plus. Sert d'identité à ce qui est
+    /// calculé pour un état.
+    pub fn shared_state(&self) -> &Arc<State> {
+        &self.state
+    }
+
     pub fn dictionary(&self) -> &Dictionary {
         &self.dictionary
     }

@@ -38,15 +38,20 @@ pub use rusted_sparql::{
     parse_query, parse_query_within, parse_update, parse_update_within,
 };
 pub use rusted_sparql::algebra::UpdateOperation;
+pub use rusted_sparql::{Entailment, OnInconsistent};
+/// Inférence entre graphes, hors du magasin : régimes, types de données reconnus,
+/// test « un graphe en entraîne un autre » ([`inference::entails`]).
+pub use rusted_inference as inference;
 pub use rusted_storage::{CacheStats, DiskStats, IoStats, StorageError};
 
 use rusted_io::serializer::QuadWriter;
-use rusted_sparql::{CollectSink, GraphResultsWriter, ResultsWriter};
-use rusted_storage::{BlankNodeMap, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, Storage};
+use rusted_sparql::{Budget, Closure, ClosureCache, ClosureKey, CollectSink, EntailmentOptions, GraphResultsWriter, ResultsWriter};
+use rusted_storage::{BlankNodeMap, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, State, Storage, TermDict};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Erreur d'une opération sur le magasin.
@@ -204,7 +209,25 @@ pub struct StoreOptions {
     /// changer d'une ouverture à l'autre. La mémoire de travail des requêtes
     /// ([`StoreOptions::memory_limit`]) n'en fait pas partie.
     pub storage_memory: u64,
+    /// Régime d'inférence des requêtes et des clauses `WHERE` des mises à jour, sauf
+    /// indication contraire de l'appel. Par défaut [`Entailment::Simple`] : aucune
+    /// inférence.
+    ///
+    /// Sous un autre régime, la recherche d'un motif de triplet rend aussi les
+    /// triplets que le graphe actif entraîne. Ils ne sont jamais stockés : ils sont
+    /// calculés à la première requête qui suit une modification, puis gardés en mémoire
+    /// jusqu'à la suivante. Voir `docs/inference/`.
+    pub entailment: Entailment,
+    /// Plafond, en octets, de la mémoire des triplets déduits, toutes requêtes
+    /// confondues. Au-delà, la requête échoue avec [`EvalError::EntailmentMemory`].
+    pub entailment_memory: u64,
+    /// Conduite face à un graphe incohérent sous le régime d'inférence : refuser la
+    /// requête (par défaut), ou répondre quand même.
+    pub entailment_inconsistent: OnInconsistent,
 }
+
+/// Plafond par défaut de la mémoire des triplets déduits : 1 Gio.
+pub const DEFAULT_ENTAILMENT_MEMORY: u64 = 1 << 30;
 
 impl Default for StoreOptions {
     fn default() -> Self {
@@ -218,6 +241,9 @@ impl Default for StoreOptions {
             allow_network: false,
             storage: None,
             storage_memory: DEFAULT_STORAGE_MEMORY,
+            entailment: Entailment::Simple,
+            entailment_memory: DEFAULT_ENTAILMENT_MEMORY,
+            entailment_inconsistent: OnInconsistent::Refuse,
         }
     }
 }
@@ -272,6 +298,10 @@ pub struct QueryOptions {
     pub memory_limit: Option<u64>,
     /// Jeu de données imposé par le protocole ; il remplace `FROM` et `FROM NAMED`.
     pub dataset: Option<QueryDataset>,
+    /// Régime d'inférence de la requête (à défaut, celui du magasin).
+    pub entailment: Option<Entailment>,
+    /// Conduite face à un graphe incohérent (à défaut, celle du magasin).
+    pub entailment_inconsistent: Option<OnInconsistent>,
 }
 
 /// Paramètres d'une mise à jour.
@@ -300,6 +330,11 @@ pub struct UpdateOptions {
     pub memory_limit: Option<u64>,
     /// Jeu de données imposé par le protocole ; il remplace `USING` et `USING NAMED`.
     pub dataset: Option<QueryDataset>,
+    /// Régime d'inférence des clauses `WHERE` (à défaut, celui du magasin). Elles
+    /// voient les triplets déduits ; les triplets supprimés et insérés sont explicites.
+    pub entailment: Option<Entailment>,
+    /// Conduite face à un graphe incohérent (à défaut, celle du magasin).
+    pub entailment_inconsistent: Option<OnInconsistent>,
 }
 
 /// Document RDF à écrire dans un graphe (voir [`Store::replace_graph`] et
@@ -357,11 +392,85 @@ fn check_writable(format: RdfFormat) -> Result<(), Error> {
     }
 }
 
+/// Triplets déduits gardés d'une requête à l'autre.
+///
+/// Une fermeture vaut pour un état du magasin. Chaque transaction validée publie un
+/// nouvel état ; le dépôt retient, par une référence faible, l'état pour lequel il a
+/// été rempli, et se vide dès qu'on l'interroge pour un autre. Aucune fermeture périmée
+/// ne peut donc être servie, quel que soit le chemin d'écriture.
+struct Inference {
+    budget: Arc<Budget>,
+    cache: Mutex<InferenceCache>,
+}
+
+#[derive(Default)]
+struct InferenceCache {
+    state: Weak<State>,
+    closures: HashMap<ClosureKey, Arc<Closure>>,
+    /// Bases des régimes : elles ne dépendent pas de l'état, seulement des identifiants
+    /// que le dictionnaire donne au vocabulaire, ce que leur emploi vérifie.
+    bases: HashMap<Entailment, Arc<rusted_sparql::entailment::Base>>,
+}
+
+impl Inference {
+    fn new(memory: u64) -> Arc<Self> {
+        Arc::new(Inference { budget: Arc::new(Budget::new(memory)), cache: Mutex::new(InferenceCache::default()) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Le dépôt, vu d'une requête qui lit l'état `state`.
+struct SnapshotCache<'a> {
+    inference: &'a Inference,
+    state: &'a Arc<State>,
+}
+
+impl SnapshotCache<'_> {
+    /// Verrouille le dépôt après l'avoir vidé s'il a été rempli pour un autre état.
+    fn current(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
+        let mut cache = self.inference.lock();
+        let same = cache.state.upgrade().is_some_and(|known| Arc::ptr_eq(&known, self.state));
+        if !same {
+            cache.closures.clear();
+            cache.state = Arc::downgrade(self.state);
+        }
+        cache
+    }
+}
+
+impl ClosureCache for SnapshotCache<'_> {
+    fn get(&self, key: &ClosureKey) -> Option<Arc<Closure>> {
+        self.current().closures.get(key).cloned()
+    }
+
+    fn insert(&self, key: ClosureKey, closure: Arc<Closure>) -> Arc<Closure> {
+        Arc::clone(self.current().closures.entry(key).or_insert(closure))
+    }
+
+    fn base(&self, regime: Entailment) -> Option<Arc<rusted_sparql::entailment::Base>> {
+        self.inference.lock().bases.get(&regime).cloned()
+    }
+
+    fn insert_base(&self, regime: Entailment, base: Arc<rusted_sparql::entailment::Base>) {
+        self.inference.lock().bases.insert(regime, base);
+    }
+
+    fn evict(&self) {
+        let mut cache = self.inference.lock();
+        cache.closures.clear();
+        cache.bases.clear();
+    }
+}
+
 /// Magasin de quads RDF 1.2.
 #[derive(Clone)]
 pub struct Store {
     storage: Arc<Storage>,
     options: Arc<StoreOptions>,
+    inference: Arc<Inference>,
 }
 
 impl Default for Store {
@@ -378,7 +487,7 @@ impl Store {
 
     /// Magasin en mémoire, vide, avec des réglages particuliers.
     pub fn with_options(options: StoreOptions) -> Self {
-        Self { storage: Arc::new(Storage::new()), options: Arc::new(options) }
+        Self::from_storage(Storage::new(), options)
     }
 
     /// Ouvre (ou crée) un magasin durable dans le répertoire `path` : son contenu est
@@ -409,7 +518,7 @@ impl Store {
                 rusted_storage::open_on_disk(path, &disk)?
             }
         };
-        Ok(Self { storage: Arc::new(storage), options: Arc::new(options) })
+        Ok(Self::from_storage(storage, options))
     }
 
     /// Magasin posé sur un moteur de stockage déjà ouvert. Sert à régler le moteur plus
@@ -418,7 +527,8 @@ impl Store {
     /// stockage (`storage`, `storage_memory`, `sync`, `checkpoint_wal_bytes`) sont alors
     /// sans effet.
     pub fn from_storage(storage: Storage, options: StoreOptions) -> Self {
-        Self { storage: Arc::new(storage), options: Arc::new(options) }
+        let inference = Inference::new(options.entailment_memory);
+        Self { storage: Arc::new(storage), options: Arc::new(options), inference }
     }
 
     /// Mode de stockage du magasin que contient le répertoire `path` ; `None` s'il
@@ -674,11 +784,19 @@ impl Store {
         rusted_sparql::with_stack(query.complexity.stack_bytes(), || -> Result<(), Error> {
             let snapshot = self.storage.snapshot();
             let service = remote::HttpService;
+            let cache = SnapshotCache { inference: &self.inference, state: snapshot.shared_state() };
+            let regime = options.entailment.unwrap_or(self.options.entailment);
             let sparql_options = rusted_sparql::QueryOptions {
                 timeout: options.timeout.or(self.options.timeout),
                 memory_limit: options.memory_limit.or(self.options.memory_limit),
                 service: self.options.allow_network.then_some(&service as &dyn rusted_sparql::ServiceHandler),
                 dataset: options.dataset.as_ref(),
+                entailment: (regime != Entailment::Simple).then_some(EntailmentOptions {
+                    regime,
+                    on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
+                    budget: Some(&self.inference.budget),
+                    cache: Some(&cache),
+                }),
             };
             rusted_sparql::evaluate_query(query, snapshot.dictionary(), snapshot.state(), &sparql_options, sink)?;
             // Mode disque : une lecture qui a échoué a pu tronquer les résultats.
@@ -757,6 +875,7 @@ impl Store {
         update.complexity.check_memory(options.memory_limit.or(self.options.memory_limit))?;
         rusted_sparql::with_stack(update.complexity.stack_bytes(), || -> Result<(), Error> {
             let service = remote::HttpService;
+            let regime = options.entailment.unwrap_or(self.options.entailment);
             let loader = remote::DocumentLoader {
                 allow_files: self.options.allow_file_load,
                 allow_network: self.options.allow_network,
@@ -767,6 +886,13 @@ impl Store {
                 service: self.options.allow_network.then_some(&service as &dyn rusted_sparql::ServiceHandler),
                 loader: Some(&loader),
                 dataset: options.dataset.as_ref(),
+                entailment: (regime != Entailment::Simple).then_some(EntailmentOptions {
+                    regime,
+                    on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
+                    budget: Some(&self.inference.budget),
+                    // Les clauses WHERE lisent l'état de travail de la transaction.
+                    cache: None,
+                }),
             };
             let mut tx = self.storage.transaction();
             rusted_sparql::evaluate_update(update, &mut tx, &sparql_options)?;
@@ -917,6 +1043,83 @@ impl Store {
         Ok(())
     }
 
+    /// Écrit le contenu du magasin tel que le voit une requête sous le régime
+    /// `entailment` : triplets explicites **et** triplets déduits. Mêmes conventions
+    /// que [`Store::dump`] pour `graph` ; sous [`Entailment::Simple`], c'est `dump`.
+    ///
+    /// Chaque graphe est complété séparément. Les triplets rendus sont ceux qu'une
+    /// requête `SELECT * { ?s ?p ?o }` trouverait : bien formés, sur les termes du
+    /// graphe et du vocabulaire du régime.
+    pub fn dump_entailed(
+        &self,
+        out: impl Write + Send,
+        format: RdfFormat,
+        graph: Option<&GraphName>,
+        entailment: Entailment,
+    ) -> Result<(), Error> {
+        if entailment == Entailment::Simple {
+            return self.dump(out, format, graph);
+        }
+        check_writable(format)?;
+        let mut sink = QuadSink { writer: QuadWriter::new(out, format, &default_prefixes()), failure: None };
+        let mut run = |text: &str, dataset: Option<QueryDataset>| -> Result<(), Error> {
+            let options = QueryOptions { entailment: Some(entailment), dataset, ..QueryOptions::default() };
+            let query = self.prepare_query(text, &options)?;
+            let outcome = self.evaluate_query(&query, &options, &mut sink);
+            match sink.failure.take() {
+                Some(error) => Err(Error::Io(error)),
+                None => outcome,
+            }
+        };
+        const TRIPLES: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+        match graph {
+            None => {
+                run(TRIPLES, None)?;
+                if format.supports_named_graphs() {
+                    run("SELECT ?s ?p ?o ?g WHERE { GRAPH ?g { ?s ?p ?o } }", None)?;
+                }
+            }
+            Some(GraphName::DefaultGraph) => run(TRIPLES, None)?,
+            Some(GraphName::NamedNode(name)) => {
+                if self.contains_named_graph(name) {
+                    run(TRIPLES, Some(QueryDataset { default: vec![name.clone()], named: Vec::new() }))?;
+                }
+            }
+            Some(GraphName::BlankNode(_)) => {}
+        }
+        sink.writer.finish()?.flush()?;
+        Ok(())
+    }
+
+    /// Vérifie la cohérence d'un graphe sous un régime d'inférence : `None` s'il est
+    /// cohérent, sinon un message qui désigne la contradiction. Un graphe est toujours
+    /// cohérent sous [`Entailment::Simple`] et [`Entailment::RhoDf`].
+    pub fn check_consistency(&self, graph: &GraphName, entailment: Entailment) -> Result<Option<String>, Error> {
+        let dataset = match graph {
+            GraphName::DefaultGraph => None,
+            GraphName::NamedNode(name) => Some(QueryDataset { default: vec![name.clone()], named: Vec::new() }),
+            GraphName::BlankNode(_) => return Ok(None),
+        };
+        let options = QueryOptions {
+            entailment: Some(entailment),
+            entailment_inconsistent: Some(OnInconsistent::Refuse),
+            dataset,
+            ..QueryOptions::default()
+        };
+        // Toute recherche dans le graphe demande sa fermeture, et donc ce contrôle.
+        match self.query_with("ASK { ?s ?p ?o }", &options) {
+            Ok(_) => Ok(None),
+            Err(Error::Evaluation(EvalError::Inconsistent(message))) => Ok(Some(message)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Mémoire qu'occupent les triplets déduits gardés en mémoire, en octets, et son
+    /// plafond ([`StoreOptions::entailment_memory`]).
+    pub fn entailment_memory(&self) -> (u64, u64) {
+        (self.inference.budget.used(), self.inference.budget.limit())
+    }
+
     // ----- administration --------------------------------------------------------
 
     /// Mesures de l'état courant.
@@ -974,6 +1177,57 @@ fn lookup_quad(dictionary: &rusted_storage::Dictionary, quad: &Quad) -> Option<[
         dictionary.lookup(&quad.object)?,
         graph,
     ])
+}
+
+/// Puits qui écrit chaque solution `(?s ?p ?o [?g])` comme un quad d'un document RDF.
+struct QuadSink<W: Write> {
+    writer: QuadWriter<W>,
+    failure: Option<io::Error>,
+}
+
+impl<W: Write + Send> ResultSink for QuadSink<W> {
+    fn start_solutions(&mut self, _variables: &[String]) -> Result<(), EvalError> {
+        Ok(())
+    }
+
+    fn solution(&mut self, dict: &TermDict<'_>, values: &[Id]) -> Result<bool, EvalError> {
+        let quad = (|| {
+            let Term::NamedNode(predicate) = dict.decode(*values.get(1)?)? else { return None };
+            let graph_name = match values.get(3) {
+                Some(&graph) => dict.decode_graph(graph)?,
+                None => GraphName::DefaultGraph,
+            };
+            Some(Quad {
+                subject: dict.decode(*values.first()?)?.into_subject()?,
+                predicate,
+                object: dict.decode(*values.get(2)?)?,
+                graph_name,
+            })
+        })();
+        match quad.map(|quad| self.writer.write_quad(&quad)) {
+            Some(Err(error)) => {
+                self.failure = Some(error);
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn boolean(&mut self, _value: bool) -> Result<(), EvalError> {
+        Ok(())
+    }
+
+    fn start_graph(&mut self) -> Result<(), EvalError> {
+        Ok(())
+    }
+
+    fn triple(&mut self, _dict: &TermDict<'_>, _triple: [Id; 3]) -> Result<bool, EvalError> {
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> Result<(), EvalError> {
+        Ok(())
+    }
 }
 
 fn decode_quad(snapshot: &Snapshot, [s, p, o, g]: [Id; 4]) -> Option<Quad> {

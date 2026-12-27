@@ -239,8 +239,10 @@ impl Value {
         }
     }
 
-    /// Littéral canonique de la valeur : forme canonique XSD 1.1, dans le type primitif
-    /// de la famille (*SPARQL 1.1 Entailment Regimes*, § 5.2).
+    /// Littéral canonique de la valeur : forme canonique XSD 1.1, dans un type qui ne
+    /// dépend que de la valeur (*SPARQL 1.1 Entailment Regimes*, § 5.1) — `xsd:integer`
+    /// pour un décimal entier, `xsd:decimal` pour les autres, le type de la famille
+    /// sinon.
     pub fn canonical_literal(&self) -> Literal {
         let typed = |text: &str, iri: &str| Literal::new_typed(text, NamedNode::new_unchecked(iri));
         match self {
@@ -249,7 +251,8 @@ impl Value {
             Value::DirLangString(text, language, direction) => {
                 Literal::new_lang_dir_unchecked(&**text, &**language, Some(*direction))
             }
-            Value::Decimal(canonical) => typed(canonical, xsd::DECIMAL),
+            Value::Decimal(canonical) if canonical.contains('.') => typed(canonical, xsd::DECIMAL),
+            Value::Decimal(canonical) => typed(canonical, xsd::INTEGER),
             Value::Float(bits) => typed(&rusted_model::xsd::format_float(f32::from_bits(*bits)), xsd::FLOAT),
             Value::Double(bits) => typed(&rusted_model::xsd::format_double(f64::from_bits(*bits)), xsd::DOUBLE),
             Value::Boolean(value) => typed(if *value { "true" } else { "false" }, xsd::BOOLEAN),
@@ -709,7 +712,8 @@ mod tests {
             let literal = value(lexical, datatype).unwrap().canonical_literal();
             (literal.value().to_owned(), literal.datatype().to_owned())
         };
-        assert_eq!(canonical("+02", Datatype::Short), ("2".to_owned(), xsd::DECIMAL.to_owned()));
+        assert_eq!(canonical("+02", Datatype::Short), ("2".to_owned(), xsd::INTEGER.to_owned()));
+        assert_eq!(canonical("2.0", Datatype::Decimal), ("2".to_owned(), xsd::INTEGER.to_owned()));
         assert_eq!(canonical("100.50", Datatype::Decimal), ("100.5".to_owned(), xsd::DECIMAL.to_owned()));
         assert_eq!(canonical("1", Datatype::Boolean), ("true".to_owned(), xsd::BOOLEAN.to_owned()));
         assert_eq!(canonical("1", Datatype::Double), ("1.0E0".to_owned(), xsd::DOUBLE.to_owned()));

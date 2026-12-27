@@ -18,7 +18,8 @@ use rusted_model::{BlankNode, GraphName, Literal, NamedNode, Quad, Subject, Term
 use rusted_sparql::results::{decode_triple, read_csv_rows};
 use rusted_sparql::update::{GraphLoader, LoadedDocument};
 use rusted_sparql::{
-    CollectSink, Query, QueryForm, QueryOptions, QueryResults, ResultsFormat, ResultsWriter, ServiceHandler,
+    CollectSink, Entailment, EntailmentOptions, Query, QueryForm, QueryOptions, QueryResults, ResultsFormat,
+    ResultsWriter, ServiceHandler,
     ServiceResults, UpdateOptions, evaluate_query, evaluate_update, parse_query, parse_update, read_json_results,
     read_tsv_results, read_xml_results,
 };
@@ -652,6 +653,26 @@ struct Prepared {
     query: Query,
     storage: TestStorage,
     services: TestServices,
+    /// Régime d'inférence sous lequel le test s'évalue.
+    entailment: Option<Entailment>,
+}
+
+/// Régime sous lequel évaluer un test qui en admet plusieurs : RDFS s'il est du nombre,
+/// sinon RDF, sinon D. `Err` nomme les régimes d'un test qui n'en admet aucun de ceux-là.
+fn entailment_of(regimes: &[Term]) -> Result<Entailment, String> {
+    const PREFIX: &str = "http://www.w3.org/ns/entailment/";
+    let names: Vec<&str> = regimes
+        .iter()
+        .filter_map(|regime| match regime {
+            Term::NamedNode(iri) => Some(iri.as_str().strip_prefix(PREFIX).unwrap_or(iri.as_str())),
+            _ => None,
+        })
+        .collect();
+    [("RDFS", Entailment::Rdfs), ("RDF", Entailment::Rdf), ("D", Entailment::D)]
+        .into_iter()
+        .find(|(name, _)| names.contains(name))
+        .map(|(_, regime)| regime)
+        .ok_or_else(|| names.join(", "))
 }
 
 enum Preparation {
@@ -662,11 +683,25 @@ enum Preparation {
 fn prepare_query(files: &TestFiles, test: &TestCase) -> Result<Preparation, String> {
     let action = test.action.as_ref().ok_or("mf:action absent")?;
     let graph = &test.graph;
-    if graph.object_of(action, &format!("{SD}entailmentRegime")).is_some() || test.id.contains("/entailment/") {
-        return Ok(Preparation::Done(Outcome::Skip(
-            "régime d'inférence (SPARQL Entailment Regimes) hors périmètre".to_owned(),
-        )));
-    }
+    // `sd:entailmentRegime` : un régime, ou la liste de ceux sous lesquels le résultat vaut.
+    let entailment = match graph.object_of(action, &format!("{SD}entailmentRegime")) {
+        Some(regime) => {
+            let listed = graph.list(regime);
+            let regimes = if listed.is_empty() { vec![regime.clone()] } else { listed };
+            match entailment_of(&regimes) {
+                Ok(regime) => Some(regime),
+                Err(others) => {
+                    return Ok(Preparation::Done(Outcome::Skip(format!(
+                        "régime d'inférence non pris en charge : {others}"
+                    ))));
+                }
+            }
+        }
+        None if test.id.contains("/entailment/") => {
+            return Ok(Preparation::Done(Outcome::Skip("régime d'inférence non précisé".to_owned())));
+        }
+        None => None,
+    };
     let query_iri = match action {
         Term::NamedNode(n) => n.as_str().to_owned(),
         other => iri_of(graph.object_of(other, &format!("{QT}query")))?.to_owned(),
@@ -707,7 +742,7 @@ fn prepare_query(files: &TestFiles, test: &TestCase) -> Result<Preparation, Stri
     }
     // En mode disque, la requête lit ce que les fichiers restituent.
     let storage = storage.reopen()?;
-    Ok(Preparation::Ready(Box::new(Prepared { query, storage, services })))
+    Ok(Preparation::Ready(Box::new(Prepared { query, storage, services, entailment })))
 }
 
 /// `mf:QueryEvaluationTest`.
@@ -716,9 +751,14 @@ pub fn query_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outco
         Preparation::Ready(prepared) => prepared,
         Preparation::Done(outcome) => return Ok(outcome),
     };
-    let Prepared { query, storage, services } = *prepared;
+    let Prepared { query, storage, services, entailment } = *prepared;
     let snapshot = storage.snapshot();
-    let options = QueryOptions { service: Some(&services), timeout: Some(TIMEOUT), ..QueryOptions::default() };
+    let options = QueryOptions {
+        service: Some(&services),
+        timeout: Some(TIMEOUT),
+        entailment: entailment.map(|regime| EntailmentOptions { regime, ..EntailmentOptions::default() }),
+        ..QueryOptions::default()
+    };
     let mut sink = CollectSink::new();
     if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut sink) {
         return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
@@ -745,9 +785,14 @@ pub fn csv_format_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, St
         Preparation::Ready(prepared) => prepared,
         Preparation::Done(outcome) => return Ok(outcome),
     };
-    let Prepared { query, storage, services } = *prepared;
+    let Prepared { query, storage, services, entailment } = *prepared;
     let snapshot = storage.snapshot();
-    let options = QueryOptions { service: Some(&services), timeout: Some(TIMEOUT), ..QueryOptions::default() };
+    let options = QueryOptions {
+        service: Some(&services),
+        timeout: Some(TIMEOUT),
+        entailment: entailment.map(|regime| EntailmentOptions { regime, ..EntailmentOptions::default() }),
+        ..QueryOptions::default()
+    };
     let mut writer = ResultsWriter::new(Vec::new(), ResultsFormat::Csv);
     if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut writer) {
         return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
