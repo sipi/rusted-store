@@ -145,7 +145,7 @@ La norme laisse ce comportement au système, à charge pour lui de le documenter
 
 | Id | Limite assumée |
 |---|---|
-| EF-INF-LIM-01 | **Complétude garantie** pour `rdf`, `rdfs` et `rhodf` sur des graphes sans terme-triplet. Pour les termes-triplets, *RDF 1.2 Semantics* ne fait que « postuler » la complétude de ses règles : le système les applique, les tests du W3C passent, mais aucun théorème ne couvre ce cas. |
+| EF-INF-LIM-01 | **Complétude garantie** pour `rdf`, `rdfs` et `rhodf` sur des graphes sans terme-triplet. Pour les termes-triplets, *RDF 1.2 Semantics* ne fait que « postuler » la complétude de ses règles : le système les applique, les tests du W3C passent, mais aucun théorème ne couvre ce cas. Une lacune est connue, hors des requêtes : le test « S entraîne E » ne conclut pas quand E contient un nœud anonyme *dans* un terme-triplet que S ne mentionne pas. |
 | EF-INF-LIM-02 | **Régime `d`** : correct, et complet pour les cas énumérés en [I4.5](04-architecture-et-specifications-techniques.md#i45-types-de-données). Il n'existe pas de procédure générale ; en particulier les raisonnements par cas sur un type fini (« une ressource booléenne vaut vrai ou faux ») ne sont pas faits. |
 | EF-INF-LIM-03 | Les triplets déduits sont **recalculés** après chaque modification, puis gardés jusqu'à la suivante. Le premier appel qui suit une modification paie le calcul. |
 | EF-INF-LIM-04 | Les triplets déduits tiennent **en mémoire**, sous un plafond réglable (`--entailment-memory`). Au-delà, la requête échoue avec un message explicite — y compris en mode disque, dont la mémoire reste ainsi bornée. |

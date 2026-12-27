@@ -811,8 +811,7 @@ impl<'a> Evaluator<'a> {
                 else {
                     return Ok(true);
                 };
-                let (s_written, o_written) = (matches!(s, PTerm::Const(_)), matches!(o, PTerm::Const(_)));
-                self.scan(cx.graph, sv, pv, ov, s_written, o_written, &mut |[qs, qp, qo]| {
+                let visit: &mut dyn FnMut([Id; 3]) -> Result<bool, EvalError> = &mut |[qs, qp, qo]| {
                     let mut trail = Trail::new();
                     let matched = (sv != id::NONE || self.bind(s, qs, row, &mut trail))
                         && (pv != id::NONE || self.bind(p, qp, row, &mut trail))
@@ -820,7 +819,14 @@ impl<'a> Evaluator<'a> {
                     let result = if matched { self.steps(rest, row, cx, &mut *emit) } else { Ok(true) };
                     trail.restore(row);
                     result
-                })
+                };
+                if self.entailment.is_none() {
+                    // Sans inférence : le chemin d'avant, sans détour.
+                    self.scan_explicit(cx.graph, sv, pv, ov, visit)
+                } else {
+                    let (s_written, o_written) = (matches!(s, PTerm::Const(_)), matches!(o, PTerm::Const(_)));
+                    self.scan(cx.graph, sv, pv, ov, s_written, o_written, visit)
+                }
             }
             Step::Path { s, path, o } => {
                 let (Some(sv), Some(ov)) = (self.resolve(s, row), self.resolve(o, row)) else {

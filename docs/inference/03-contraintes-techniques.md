@@ -10,7 +10,7 @@
 |---|---|---|
 | CT-01, CT-02 | Rust stable (version minimale 1.89), **aucune dépendance externe** | Pas de raisonneur ni de moteur Datalog tiers : le moteur de règles est écrit dans le dépôt. |
 | — | `#![forbid(unsafe_code)]` dans toutes les *crates* | S'applique à la nouvelle *crate* `rusted-inference`. |
-| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à une méthode d'accès près (identité d'un instantané). |
+| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à une méthode d'accès près (`Snapshot::shared_state` : l'identité d'un instantané). |
 | — | Banc en Python, bibliothèque standard seule | Le générateur de type LUBM est écrit ainsi. |
 
 ## I3.2 Compatibilité
@@ -18,7 +18,7 @@
 | Id | Contrainte |
 |---|---|
 | CI-C1 | **Sans inférence, rien ne change** : mêmes résultats, mêmes formats de fichiers, mêmes performances. Le régime par défaut est `simple`. |
-| CI-C2 | Les changements d'API sont **additifs** : nouveaux champs d'options munis de valeurs par défaut, nouvelles commandes. Aucune signature publique de `rusted-store` n'est retirée. |
+| CI-C2 | Les changements d'API sont **additifs** : nouveaux champs d'options munis de valeurs par défaut, nouvelles commandes, deux variantes d'erreur (`EvalError::Inconsistent`, `EvalError::EntailmentMemory`). Aucune signature publique de `rusted-store` n'est retirée. Un code qui construit `QueryOptions` ou `UpdateOptions` champ par champ, sans `..Default::default()`, doit nommer les nouveaux champs. |
 | CI-C3 | L'inférence **n'écrit rien** : ni triplet déduit, ni terme dans le dictionnaire, ni fichier. Un magasin interrogé sous inférence reste lisible par une version antérieure. |
 | CI-C4 | Le moteur de règles ne connaît ni SPARQL ni le stockage ; le stockage ne connaît pas l'inférence. La jonction se fait dans `rusted-sparql` (évaluation) et `rusted-store` (options, cache). |
 
@@ -48,7 +48,7 @@
 | Id | Limite | Valeur |
 |---|---|---|
 | CI-L1 | Mémoire des triplets déduits, par magasin | plafond réglable, 1 Gio par défaut ; 72 octets par triplet déduit (trois ordres de 24 octets) |
-| CI-L2 | Dépassement du plafond | la requête échoue (`EvalError::MemoryLimit`), le magasin reste utilisable |
+| CI-L2 | Dépassement du plafond | la requête échoue (`EvalError::EntailmentMemory`), le magasin reste utilisable |
 | CI-L3 | Graphe explicite | lu dans les index du magasin, jamais recopié (régimes `rdf`, `rdfs`, `rhodf`) ; recopié en mémoire sous le régime `d` |
 | CI-L4 | Temps de calcul | soumis à l'échéance de la requête (`timeout`) : un calcul trop long s'interrompt |
 | CI-L5 | Nombre de tours de la saturation | borné par la taille de la fermeture ; en pratique par la profondeur des hiérarchies |

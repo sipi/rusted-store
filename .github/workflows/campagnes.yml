@@ -5,11 +5,14 @@
 #             le test que `cargo test` ignore par défaut ;
 #   justesse  rusted-store, dans ses deux modes de stockage, face à Oxigraph : mêmes
 #             données, mêmes requêtes et mêmes mises à jour — écrites ou tirées au
-#             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md).
+#             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md) ;
+#   mutations les altérations délibérées de l'inférence (règle retirée, axiome en moins,
+#             filtre désactivé…) : chacune doit faire échouer un test
+#             (scripts/inference-mutations.sh, docs/inference/).
 #
 # Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow », où se
 # choisissent la graine et la conservation des pièces) ; sur les pull requests qui touchent
-# à ce fichier, à l'installation de Rust ou au banc.
+# à ce fichier, à l'installation de Rust, au banc ou à l'inférence.
 #
 # Taille et graine de la comparaison. Sur une pull request : passe rapide (500 requêtes et
 # 150 mises à jour aléatoires), graine fixe — un échec doit y tenir au changement proposé.
@@ -40,6 +43,9 @@ on:
       - .github/actions/rust/**
       - bench/**
       - scripts/benchmark.sh
+      - scripts/inference-mutations.sh
+      - crates/rusted-inference/**
+      - crates/rusted-sparql/src/entailment.rs
 
 permissions:
   contents: read
@@ -165,3 +171,48 @@ jobs:
             target/banc/journaux
           if-no-files-found: ignore
           retention-days: 30
+
+  mutations:
+    name: Mutations de l'inférence (les tests doivent les détecter toutes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version du projet
+        uses: ./.github/actions/rust
+
+      # Les suites du W3C sont l'une des batteries de tests de la campagne.
+      - name: Suites de tests du W3C (téléchargement à la révision épinglée)
+        run: scripts/fetch-w3c-tests.sh
+
+      # Code de sortie du script : 0 si toutes les mutations sont détectées, 1 s'il y a
+      # des survivantes, 2 si la campagne n'a pas pu avoir lieu.
+      - name: Campagne
+        run: |
+          code=0
+          scripts/inference-mutations.sh --report "$RUNNER_TEMP/mutations.md" > "$RUNNER_TEMP/mutations.tsv" || code=$?
+          bilan="campagne non exécutée"
+          if [ -s "$RUNNER_TEMP/mutations.md" ]; then
+            bilan="$(sed -n '3p' "$RUNNER_TEMP/mutations.md")"
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Mutations de l'inférence::$bilan"
+          else
+            echo "::error title=Mutations de l'inférence::$bilan (code $code)"
+          fi
+          {
+            echo "### Mutations de l'inférence"
+            echo
+            echo "$bilan"
+            echo
+            if grep -q SURVIVANTE "$RUNNER_TEMP/mutations.tsv"; then
+              echo "Mutations qu'aucun test n'a fait échouer :"
+              echo
+              grep SURVIVANTE "$RUNNER_TEMP/mutations.tsv" | cut -f 1 | sed 's/^/- `/; s/$/`/'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"

@@ -39,25 +39,27 @@ trait.
 | Module | Contenu |
 |---|---|
 | `vocab` | IRI des vocabulaires RDF et RDFS ; listes « vocabulaire RDF », « vocabulaire RDFS » de la norme. |
-| `rule` | Types de données des règles : `Rule { name, body, head }`, `Pattern`, `Atom`, `Builtin`. |
-| `regime` | Les tables : `Regime::{Simple, Rdf, Rdfs, RhoDf}` et l'option « types reconnus » ; axiomes, règles, témoins. |
+| `rule` | Types de données des règles : `Rule { name, body, head }`, `Pattern`, `Atom`, `Premise`. |
+| `regime` | Les tables : `Theory` (axiomes, règles, témoins) pour un `Regime` — `Simple`, `Rdf`, `Rdfs`, `RhoDf` — et un ensemble de types reconnus. |
 | `index` | `TripleSet` : ensemble de triplets en mémoire, trié selon trois ordres (SPO, POS, OSP). |
-| `engine` | `saturate` : le point fixe naïf sur une superposition de sources. |
+| `engine` | `Saturation` : le point fixe naïf sur une superposition de sources. |
 | `datatype` | Types de données reconnus : forme lexicale, valeur, espace de valeurs. |
 | `consistency` | Détection des contradictions. |
 | `graph` | Table de termes autonome (`rusted_model::Term` ↔ entier), pour l'usage hors magasin. |
 | `entail` | « S entraîne E » : fermeture de S vers E, puis recherche d'une instance de E. |
+| `view` | Ce qu'une requête voit d'une fermeture : conditions de réponse, IRI absentes du graphe. |
 | `semantics` | Contrôle par le modèle : les conditions sémantiques normatives, vérifiées sur une fermeture. |
+| `testing`, `mutation` | Outils des tests : graphes aléatoires ; mutations (compilées seulement pour les essais). |
 
 ### Termes
 
 ```rust
-pub type Term = u64;
+pub type Term = u64;                                            // 0 : « libre » dans une recherche
 
 pub trait Terms {
-    fn kind(&self, term: Term) -> Kind;                        // Iri, Blank, Literal, Triple
-    fn triple(&self, term: Term) -> Option<[Term; 3]>;         // composants d'un terme-triplet
-    fn datatype(&self, term: Term) -> Option<Term>;            // IRI du type d'un littéral, s'il est reconnu
+    fn kind(&self, term: Term) -> Kind;                         // Iri, Blank, Literal, Triple
+    fn triple(&self, term: Term) -> Option<[Term; 3]>;          // composants d'un terme-triplet
+    fn datatypes(&self, literal: Term, visit: &mut dyn FnMut(Term));  // types reconnus qui contiennent sa valeur
 }
 ```
 
@@ -69,19 +71,21 @@ pub struct Pattern { pub s: Atom, pub p: Atom, pub o: Atom }
 pub enum Premise {
     Triple(Pattern),                                // un triplet de l'ensemble
     TripleTerm { term: u8, s: u8, p: u8, o: u8 },   // « term » est le terme-triplet <<( s p o )>>
-    Datatype { literal: u8, datatype: u8 },         // « literal » est un littéral du type reconnu « datatype »
-    Iri(u8), Subject(u8),                           // gardes de ρdf : prédicat IRI, sujet admis
+    Appears { within: u8, term: u8 },               // « term » apparaît dans « within », à toute profondeur
+    Datatype { literal: u8, datatype: u8 },         // « literal » a sa valeur dans le type reconnu « datatype »
+    Iri(u8),                                        // garde de ρdf : le terme est une IRI
 }
 pub struct Rule { pub name: &'static str, pub body: Vec<Premise>, pub head: Vec<Pattern> }
 ```
 
-Une règle est sûre : toute variable de la tête figure dans le corps. Les prémisses `TripleTerm` et `Datatype`
-ne font qu'**inspecter** un terme déjà lié : elles ne créent rien. La fermeture ne contient donc que des
-termes présents au départ ; elle est finie, et bornée par le cube du nombre de termes.
+`Rule::validate` vérifie qu'une règle est sûre : toute variable de la tête figure dans le corps, et les
+prémisses autres que `Triple` n'**inspectent** qu'un terme déjà lié. Aucune règle ne crée donc de terme : la
+fermeture ne contient que des termes présents au départ ; elle est finie, et bornée par le cube du nombre de
+termes.
 
 ### Sources et point fixe
 
-Le moteur lit une **superposition** de sources, chacune interrogeable par motif (`scan(s?, p?, o?)`,
+Le moteur lit une **superposition** de sources, chacune interrogeable par motif (trait `Source` : `scan`,
 `contains`) :
 
 1. les triplets explicites — dans le magasin, les index existants, lus en place ; hors magasin, un `TripleSet` ;
@@ -101,7 +105,8 @@ répéter
 Pendant un tour, l'ensemble lu ne change pas : un tour calcule exactement « une application de toutes les
 règles ». L'appariement d'un corps est une boucle imbriquée, prémisse après prémisse, chaque prémisse étant
 une recherche par motif. Aucun état n'est gardé d'un tour à l'autre : c'est ce qui rend le moteur naïf, et
-lent — chaque tour refait le travail des précédents.
+lent — chaque tour refait le travail des précédents. Un mode « triplets ordinaires » écarte toute conclusion
+qui n'est pas un triplet RDF ; il ne sert qu'à la vérification ([I4.10](#i410-vérification)).
 
 ## I4.3 Régimes `rdf` et `rdfs`
 
@@ -112,13 +117,15 @@ Les tables sont celles de *RDF 1.2 Semantics* (§ 8, § 9), qui reprennent celle
 
 | Règle | Si l'ensemble contient | il contient aussi | Régime |
 |---|---|---|---|
-| GrdfD1 | un triplet où apparaît un littéral `l` d'un type reconnu `d` | `l rdf:type d` | rdf, rdfs |
+| GrdfD1 | `x a y`, où un littéral `l` d'un type reconnu `d` apparaît dans `y` | `l rdf:type d` | rdf, rdfs |
 | rdfD2 | `x a y` | `a rdf:type rdf:Property` | rdf, rdfs |
-| rdfD2-t | un triplet où apparaît `<<( x a y )>>` | `a rdf:type rdf:Property` | rdf, rdfs |
+| rdfD2-t | `x a y`, où `<<( u b v )>>` apparaît dans `y` | `b rdf:type rdf:Property` | rdf, rdfs |
+| inclusion | `x rdf:type d`, l'espace de valeurs de `d` étant inclus dans celui de `d'` | `x rdf:type d'` | rdf, rdfs |
 | rdfs1 | — (pour chaque type reconnu `d`) | `d rdf:type rdfs:Datatype` | rdfs |
 | rdfs2 | `a rdfs:domain x`, `y a z` | `y rdf:type x` | rdfs |
 | rdfs3 | `a rdfs:range x`, `y a z` | `z rdf:type x` | rdfs |
-| rdfs4 | un triplet où apparaît `x` | `x rdf:type rdfs:Resource` | rdfs |
+| rdfs4a | `x a y` | `x rdf:type rdfs:Resource` | rdfs |
+| rdfs4b | `x a y`, où `u` apparaît dans `y` | `u rdf:type rdfs:Resource` | rdfs |
 | rdfs5 | `x rdfs:subPropertyOf y`, `y rdfs:subPropertyOf z` | `x rdfs:subPropertyOf z` | rdfs |
 | rdfs6 | `x rdf:type rdf:Property` | `x rdfs:subPropertyOf x` | rdfs |
 | rdfs7 | `a rdfs:subPropertyOf b`, `x a y` | `x b y` | rdfs |
@@ -128,20 +135,25 @@ Les tables sont celles de *RDF 1.2 Semantics* (§ 8, § 9), qui reprennent celle
 | rdfs11 | `x rdfs:subClassOf y`, `y rdfs:subClassOf z` | `x rdfs:subClassOf z` | rdfs |
 | rdfs12 | `x rdf:type rdfs:ContainerMembershipProperty` | `x rdfs:subPropertyOf rdfs:member` | rdfs |
 | rdfs13 | `x rdf:type rdfs:Datatype` | `x rdfs:subClassOf rdfs:Literal` | rdfs |
-| Grdfs14 | un triplet où apparaît `t = <<( x a y )>>` | `t rdf:type rdfs:Proposition` | rdfs |
+| Grdfs14 | `x a y`, où `t = <<( u b v )>>` apparaît dans `y` | `t rdf:type rdfs:Proposition` | rdfs |
 
-« Apparaît » s'entend à toute profondeur : un composant d'un terme-triplet apparaît dans le triplet qui
-contient ce terme. Les règles s'appliquent à des **triplets généralisés** : un littéral ou un terme-triplet
-peut être sujet, un nœud anonyme prédicat ([I2.1](02-etat-de-l-art.md#i21-les-textes-qui-font-foi)).
+« Apparaît dans » s'entend à toute profondeur : un terme apparaît dans lui-même et, si c'est un
+terme-triplet, dans ce qui apparaît dans ses composants. Les règles s'appliquent à des **triplets
+généralisés** : un littéral ou un terme-triplet peut être sujet, un nœud anonyme prédicat
+([I2.1](02-etat-de-l-art.md#i21-les-textes-qui-font-foi)). Les règles « où … apparaît dans `y` » ne regardent
+que l'objet : dans un graphe RDF, un littéral ou un terme-triplet n'entre que par là.
 
-Deux écarts de forme avec la norme, sans effet sur le résultat :
+Trois écarts de forme avec la norme, sans effet sur le résultat :
 
 - **rdfD2-t** rend explicite ce que la norme dit par « the triple *appears in* S » : le prédicat d'un
   terme-triplet qui dénote est une propriété, puisque IT est définie sur IR × IP × IR.
 - **Grdfs14** est énoncée par la norme pour tout triplet `<<( x a y )>>` *constructible* (`a` propriété, `x`
   et `y` ressources), ce qui crée de l'ordre de |termes|³ termes nouveaux. Elle n'est appliquée ici qu'aux
-  termes-triplets **présents** — pour lesquels les trois prémisses sont acquises par rdfD2-t et rdfs4. Les
+  termes-triplets **présents** — pour lesquels les trois prémisses sont acquises par rdfD2-t et rdfs4b. Les
   autres sont représentés par un témoin (ci-dessous) : ils ont tous exactement les mêmes propriétés que lui.
+- **inclusion** traduit la condition « l'extension d'un type reconnu est son espace de valeurs » quand
+  plusieurs types reconnus s'emboîtent (`xsd:int` dans `xsd:integer`). Elle est sans objet pour les trois
+  types de base, deux à deux disjoints : la table de `rdfs` n'en contient alors aucune.
 
 ### Témoins
 
@@ -185,19 +197,22 @@ Conséquences :
 ### Cohérence
 
 Avec les types reconnus de base (`xsd:string`, `rdf:langString`, `rdf:dirLangString`), dont les espaces de
-valeurs sont infinis et deux à deux disjoints, un graphe est incohérent exactement dans deux cas :
+valeurs sont infinis et deux à deux disjoints, un graphe est incohérent exactement dans trois cas :
 
 - **(K1)** il contient un littéral `xsd:string` mal formé : une chaîne comportant U+0000, U+FFFE ou U+FFFF,
   seuls points de code hors de la production `Char` de XML 1.1 (*RDF 1.2 Semantics*, § 7.1) ;
 - **(K2)** la fermeture range un même terme — témoins compris — dans deux types reconnus : `x rdf:type d` et
   `x rdf:type d'`, `d ≠ d'`. Un littéral d'un type reconnu est rangé dans son type par GrdfD1 ; le cas
-  « littéral dont la valeur n'est pas dans le type » est donc couvert.
+  « littéral dont la valeur n'est pas dans le type » est donc couvert ;
+- **(K3)** la fermeture range un **type reconnu** parmi les valeurs d'un type reconnu : `d rdf:type d'`.
+  L'IRI d'un type reconnu désigne ce type de données lui-même, qui n'est ni une chaîne ni un couple (chaîne,
+  langue). C'est ce qui rend incohérent, par exemple, `rdf:type rdfs:range xsd:string`.
 
 Les témoins de types font détecter les contradictions de schéma : `xsd:string rdfs:subClassOf
 rdf:langString` range le témoin des chaînes dans les deux types.
 
-*Réciproquement*, sans K1 ni K2 la fermeture décrit un modèle ([I4.10](#i410-vérification)) : le graphe est
-cohérent.
+*Réciproquement*, sans K1, K2 ni K3 la fermeture décrit un modèle ([I4.10](#i410-vérification)) : le graphe
+est cohérent.
 
 ### Procédure
 
@@ -257,12 +272,16 @@ de valeurs.
 |---|---|---|---|
 | chaînes | `xsd:string` | la chaîne | littéral simple |
 | chaînes avec langue | `rdf:langString`, `rdf:dirLangString` | (chaîne, langue en minuscules[, direction]) | lui-même |
-| décimaux | `xsd:decimal`, `xsd:integer`, `xsd:long`, `xsd:int`, `xsd:short`, `xsd:byte`, `xsd:nonNegativeInteger`, `xsd:positiveInteger`, `xsd:nonPositiveInteger`, `xsd:negativeInteger`, `xsd:unsignedLong`, `xsd:unsignedInt`, `xsd:unsignedShort`, `xsd:unsignedByte` | le nombre, exact, sans limite de taille | `xsd:decimal`, forme canonique XSD 1.1 (`"10"`, `"2.5"`) |
-| flottants | `xsd:float` | la valeur IEEE simple précision ; +0 ≠ −0 ; NaN égal à lui-même | `xsd:float` |
-| doubles | `xsd:double` | la valeur IEEE double précision ; idem | `xsd:double` |
-| booléens | `xsd:boolean` | vrai, faux | `xsd:boolean` |
+| décimaux | `xsd:decimal`, `xsd:integer`, `xsd:long`, `xsd:int`, `xsd:short`, `xsd:byte`, `xsd:nonNegativeInteger`, `xsd:positiveInteger`, `xsd:nonPositiveInteger`, `xsd:negativeInteger`, `xsd:unsignedLong`, `xsd:unsignedInt`, `xsd:unsignedShort`, `xsd:unsignedByte` | le nombre, exact, sans limite de taille | forme canonique XSD 1.1 ; type `xsd:integer` si la valeur est entière (`"10"`), `xsd:decimal` sinon (`"2.5"`) |
+| flottants | `xsd:float` | la valeur IEEE simple précision ; +0 ≠ −0 ; NaN égal à lui-même | `xsd:float` (`"1.0E0"`) |
+| doubles | `xsd:double` | la valeur IEEE double précision ; idem | `xsd:double` (`"1.0E0"`) |
+| booléens | `xsd:boolean` | vrai, faux | `xsd:boolean` (`"true"`, `"false"`) |
 | JSON | `rdf:JSON` | la valeur JSON : objets sans ordre, tableaux ordonnés, nombres comme doubles | — |
-| XML | `rdf:XMLLiteral` | le texte, s'il est un contenu XML bien formé | — |
+| XML | `rdf:XMLLiteral` | le contenu, s'il est bien formé, en forme canonique exclusive | — |
+
+Le littéral canonique d'une valeur ne dépend que d'elle : c'est ce que *Entailment Regimes* (§ 5.1) appelle
+une application canonique vers les types. Rendre les entiers en `xsd:integer` plutôt qu'en `xsd:decimal`,
+type primitif que la norme cite en exemple, accorde les réponses avec l'écriture habituelle des entiers.
 
 - Les espaces de valeurs des familles sont **disjoints** (XSD 1.1 distingue le 2 décimal du 2 flottant). Dans
   la famille des décimaux, l'espace d'un type est une partie de celui de `xsd:decimal`, définie par
@@ -277,11 +296,11 @@ Quand des types au-delà des trois de base sont reconnus :
 
 - **(D1) identité** : deux littéraux de même valeur sont un seul terme — celui de la valeur ;
 - **(D2) typage** : une valeur est rangée dans chaque type reconnu dont l'espace la contient (`"10"^^xsd:int`
-  est de type `xsd:int`, `xsd:integer`, `xsd:decimal`… s'ils sont reconnus) ;
-- **(D3) témoins** : un témoin par type reconnu, rangé aussi dans les types reconnus qui contiennent tout son
-  espace ;
+  est de type `xsd:int`, `xsd:integer`, `xsd:decimal`… s'ils sont reconnus) ; et tout terme rangé dans un
+  type l'est dans les types reconnus qui le contiennent (règle « inclusion ») ;
+- **(D3) témoins** : un témoin par type reconnu ;
 - **(D4) contradictions** : littéral mal formé ; valeur rangée dans un type dont l'espace ne la contient
-  pas ; terme rangé dans deux types d'espaces disjoints.
+  pas ; terme rangé dans deux types d'espaces disjoints ; type reconnu rangé parmi des valeurs.
 
 D1 à D4 sont **corrects**. Ils ne sont **pas complets** : la norme le dit impossible en général. Ne sont pas
 faits, notamment, les raisonnements par cas sur un espace fini (`xsd:boolean`), ni la détection d'une
@@ -291,48 +310,65 @@ xsd:integer`).
 ## I4.6 « S entraîne E »
 
 ```rust
-pub fn entails(premises: &Graph, conclusion: &Graph, regime: Regime, recognized: &[&str]) -> Verdict;
-pub enum Verdict { Entailed, NotEntailed, Inconsistent(Contradiction) }
+pub fn entails(premises: &[Triple], conclusion: &[Triple], regime: Regime, recognized: &Recognized) -> Verdict;
+pub enum Verdict { Entailed, NotEntailed, Inconsistent(String) }
 ```
 
 1. Les termes des deux graphes sont rangés dans une même table ; les littéraux des types reconnus y sont
    remplacés par leur valeur (D1). Un littéral mal formé de S rend S incohérent ; un littéral mal formé de E
    rend E impossible à satisfaire.
-2. Fermeture de S **vers E**, à la lettre de la norme : axiomes ; axiomes des `rdf:_n` de S **et de E** ;
-   témoins ; `c rdf:type rdfs:Resource` pour chaque IRI `c` de E (sous RDFS) ; `l rdf:type d` pour chaque
-   littéral bien formé de E ; point fixe. Sous le régime `simple`, la fermeture est S.
-3. Contradictions (K2, D4) : si S est incohérent, il entraîne tout.
+2. Fermeture de S **vers E**, selon la procédure de la norme : axiomes ; axiomes des `rdf:_n` de S **et de
+   E** ; témoins ; `c rdf:type rdfs:Resource` pour chaque IRI `c` de E (sous RDFS) ; `l rdf:type d` pour
+   chaque littéral bien formé de E ; point fixe ; puis Grdfs14 pour les termes-triplets de E. Sous le régime
+   `simple`, la fermeture est S.
+3. Contradictions (K1 à K3, D4) : si S est incohérent, il entraîne tout.
 4. Recherche d'une **instance** de E dans la fermeture : une affectation des nœuds anonymes de E — y compris
    ceux qui figurent dans des termes-triplets — à des termes de la fermeture, telle que chaque triplet de E
    y figure. Recherche par retour arrière, le triplet le plus contraint d'abord.
 
-Ce chemin n'emploie pas le témoin des ressources ni celui des `rdf:_n` : il suit la procédure de la norme
-avec les termes de E eux-mêmes. Il sert de **référence** au chemin de SPARQL (I4.7), qui emploie les témoins :
-les deux doivent s'accorder sur tout triplet ([I4.10](#i410-vérification)).
+Deux points où la procédure de la norme est suivie de plus près que sa lettre :
+
+- La norme range d'office dans `rdfs:Resource` tout terme de E. Pour un **terme-triplet** que S ne
+  mentionne pas, ce serait affirmer qu'il dénote ; or il ne dénote que si son prédicat est une propriété. Il
+  n'est donc rangé parmi les propositions (et, de là, les ressources) que si la fermeture établit que son
+  prédicat est une propriété et que son sujet et son objet sont des ressources — les prémisses de Grdfs14.
+- Un **littéral d'un type non reconnu** que seule E mentionne n'est pas supposé dénoter : l'application IL
+  est partielle. Aucun triplet qui le contient n'est entraîné.
+
+Limite connue : pour un terme-triplet de E qui contient un nœud anonyme et qui n'a pas d'instance parmi les
+termes-triplets de la fermeture, l'instance est cherchée en vain, alors que la norme la construirait
+(EF-INF-LIM-01).
+
+Ce chemin n'emploie pas le témoin des ressources ni celui des `rdf:_n` pour les termes de E : il suit la
+procédure de la norme avec ces termes eux-mêmes. Il sert de **référence** au chemin de SPARQL (I4.7), qui
+emploie les témoins : les deux doivent s'accorder sur tout triplet ([I4.10](#i410-vérification)).
 
 ## I4.7 Jonction avec SPARQL
 
 ### La vue d'un graphe actif
 
-`rusted-sparql` gagne un module `entailment`. Pour chaque graphe actif rencontré par une requête — le
-graphe par défaut, fusion éventuelle de plusieurs graphes, ou un graphe nommé —, il tient une **vue** :
+Le module `entailment` de `rusted-sparql` tient, pour chaque graphe actif rencontré par une requête — le
+graphe par défaut, fusion éventuelle de plusieurs graphes, ou un graphe nommé —, une **vue** :
 
 ```
 vue(graphe actif) = { fermeture : Arc<Closure>,          // partageable entre requêtes
                       liaison   : termes privés ↔ identifiants de la requête }
 ```
 
-Une `Closure` contient les triplets déduits propres au graphe (`TripleSet`), une référence à la base du
-régime, la liste des triplets de la base déjà explicites dans le graphe (pour ne pas les rendre deux fois),
-la table de ses **termes privés** et le verdict de cohérence.
+Une `Closure` contient les triplets déduits propres au graphe (`TripleSet`), une référence à la **base** du
+régime, la liste des triplets de la base déjà explicites dans le graphe (pour ne pas les rendre deux fois) et
+le verdict de cohérence. Les vues d'une requête (`Views`) sont créées avant sa planification : l'optimiseur y
+lit le nombre de triplets déduits, sans quoi un motif dont toutes les réponses sont déduites passerait pour
+vide et fausserait l'ordre des jointures.
 
 **Termes privés.** Le calcul a besoin de termes que le dictionnaire du magasin peut ne pas contenir : le
 vocabulaire RDFS, les témoins. Les y écrire violerait CI-C3. Ils reçoivent donc des identifiants **privés à
 la fermeture**, pris dans la plage que le stockage réserve aux identifiants locaux (aucun identifiant du
 magasin ne s'y trouve). À sa première utilisation par une requête, la fermeture est **liée** : chaque terme
 privé non témoin est traduit dans le dictionnaire de la requête, dans les deux sens. À l'entrée d'une
-recherche, un identifiant local de la requête qui n'a pas de correspondant est, par construction, un terme
-absent de la fermeture.
+recherche, une IRI locale à la requête qui n'a pas de correspondant est, par construction, absente de la
+fermeture. La base d'un régime est recalculée si une IRI du vocabulaire est entrée entre-temps au
+dictionnaire : les triplets explicites l'emploient alors sous son identifiant du magasin.
 
 ### Recherche d'un motif
 
@@ -342,9 +378,14 @@ absent de la fermeture.
 2. **triplets déduits** de la vue (base, puis propres), filtrés :
    - **bien formés** : sujet IRI ou nœud anonyme, prédicat IRI ;
    - **sans témoin** à une position libre du motif ;
-3. si une constante du motif est une IRI **absente** de la fermeture : elle est remplacée par le témoin des
-   ressources (ou des `rdf:_n` si c'en est un), le motif est recherché parmi les déduits, et le témoin est
-   remplacé en retour par la constante. D'après (P1), seul un sujet absent peut donner des solutions.
+3. si le sujet est une IRI **écrite dans le motif** et absente du graphe — même connue du dictionnaire,
+   parce qu'elle sert dans un autre graphe — : elle est remplacée par le témoin des ressources (ou des
+   `rdf:_n` si c'en est un), le motif est recherché parmi les déduits, et le témoin est remplacé en retour
+   par l'IRI. D'après (P1), seul un sujet absent peut donner des solutions. L'absence se lit dans la
+   fermeture : sous RDFS, tout terme du graphe y est rangé dans `rdfs:Resource`.
+
+Une variable déjà liée — par un autre motif, par `VALUES`, par `BIND` — n'est pas un terme écrit : si sa
+valeur est absente du graphe, le motif n'a pas de solution (condition C2).
 
 Les ensembles 1 et 2 sont disjoints par construction ; un triplet n'est donc rendu qu'une fois
 (EF-INF-REP-06).
@@ -363,21 +404,22 @@ affectations, comme le demande la norme.
 | Lecteur | Sous inférence |
 |---|---|
 | Motif de triplet d'un motif de base | vue |
-| Chemin réduit à une propriété (`p`), inverse (`^p`), séquence (`p/q`) | vue (ce sont des motifs de triplets) |
+| Chemin réduit à une propriété (`p`), inverse (`^p`), séquence (`p/q`) | vue : l'analyseur les traduit en motifs de triplets, comme le prescrit l'algèbre de SPARQL |
 | Chemins `*`, `+`, `?`, alternative, ensemble nié — et tout ce qu'ils contiennent | triplets explicites |
 | `GRAPH ?g { … }` | une vue par graphe nommé du jeu de données |
 | `DESCRIBE` : clause `WHERE` | comme ci-dessus |
 | `DESCRIBE` : triplets de la description | triplets explicites |
-| Estimations du planificateur | triplets explicites (elles n'influent que sur l'ordre des jointures) |
+| Estimations du planificateur | triplets explicites, plus le nombre de triplets déduits de la vue |
 | `COPY`, `MOVE`, `ADD`, `dump`, Graph Store | triplets explicites |
 
 ### Régime `d`
 
 Sous `d`, deux littéraux de même valeur sont un même terme, et les réponses rendent la forme canonique.
 Les triplets explicites ne peuvent donc pas être lus tels quels : la fermeture **recopie** le graphe en
-mémoire, littéraux remplacés par leur valeur, et la vue ne lit que la mémoire. Les littéraux constants du
-motif sont ramenés à leur valeur à l'entrée. Cette fermeture n'est pas partagée entre requêtes
-(EF-INF-LIM-05).
+mémoire, littéraux remplacés par leur forme canonique, et la vue ne lit que la mémoire. Les littéraux écrits
+dans les motifs de la requête sont ramenés à leur forme canonique par le planificateur. Les formes
+canoniques absentes du dictionnaire sont des termes locaux à la requête : cette fermeture n'est donc pas
+partagée entre requêtes (EF-INF-LIM-05).
 
 ### Mises à jour
 
@@ -389,52 +431,64 @@ ses fermetures sont donc calculées pour l'opération et abandonnées avec elle.
 ## I4.8 Cache, mémoire, concurrence
 
 - **Clé** : (liste triée des graphes fusionnés, régime). **Validité** : une fermeture vaut pour **un état**
-  du magasin. Chaque validation de transaction publie un nouvel `Arc<State>` ; le cache garde une référence
-  faible vers l'état pour lequel il a été rempli et se vide dès que l'état interrogé n'est plus celui-là.
-  Aucune fermeture périmée ne peut donc être servie, quel que soit le chemin d'écriture. Seul ajout à
-  `rusted-storage` : l'accès à l'`Arc<State>` d'un instantané.
+  du magasin. Chaque validation de transaction publie un nouvel `Arc<State>` ; le dépôt (dans
+  `rusted-store`) garde une référence faible vers l'état pour lequel il a été rempli et se vide dès qu'on
+  l'interroge pour un autre. Aucune fermeture périmée ne peut donc être servie, quel que soit le chemin
+  d'écriture. Seul ajout à `rusted-storage` : `Snapshot::shared_state`, l'accès à l'`Arc<State>` d'un
+  instantané.
 - **Budget** : un compteur par magasin (`--entailment-memory`, 1 Gio par défaut) ; chaque fermeture y impute
-  ses octets (72 par triplet déduit, plus ses tables) pendant sa construction et les rend à sa destruction.
-  En cas de dépassement, le cache est vidé une fois ; si cela ne suffit pas, la requête échoue
+  ses octets (72 par triplet déduit) pendant sa construction et les rend à sa destruction. En cas de
+  dépassement, le dépôt est vidé une fois ; si cela ne suffit pas, la requête échoue
   (`EvalError::EntailmentMemory`). La mémoire transitoire du calcul (tampon des nouveaux triplets d'un tour,
   ensemble des termes inspectés) est imputée au même compteur.
-- **Échéance** : le calcul consulte l'échéance de la requête ; interrompu, il ne laisse rien dans le cache.
-- **Concurrence** : calcul dans le fil de la requête, hors de tout verrou ; le cache n'est verrouillé que le
+- **Échéance** : le calcul consulte l'échéance de la requête ; interrompu, il ne laisse rien dans le dépôt.
+- **Concurrence** : calcul dans le fil de la requête, hors de tout verrou ; le dépôt n'est verrouillé que le
   temps d'y lire ou d'y déposer une référence. Deux requêtes peuvent calculer la même fermeture ; la
   première déposée est gardée.
 - **Mode disque** : une lecture en échec arme le verrou d'erreur du stockage, que la façade consulte en fin
-  de requête comme aujourd'hui ; une fermeture calculée alors que le verrou est armé n'est pas déposée.
+  de requête comme aujourd'hui.
 
 ## I4.9 Façade, ligne de commande, serveur
 
 ```rust
 pub enum Entailment { Simple, Rdf, Rdfs, RhoDf, D }            // rusted_store::Entailment
+pub enum OnInconsistent { Refuse, Ignore }
 
 StoreOptions  { entailment: Entailment,                         // défaut : Simple
                 entailment_memory: u64,                         // défaut : 1 Gio
-                entailment_inconsistent: OnInconsistent, … }    // Refuse (défaut) | Ignore
-QueryOptions  { entailment: Option<Entailment>, … }             // None : celui du magasin
-UpdateOptions { entailment: Option<Entailment>, … }
+                entailment_inconsistent: OnInconsistent, … }    // défaut : Refuse
+QueryOptions  { entailment: Option<Entailment>,                 // None : celui du magasin
+                entailment_inconsistent: Option<OnInconsistent>, … }
+UpdateOptions { entailment: Option<Entailment>, entailment_inconsistent: Option<OnInconsistent>, … }
 
-Store::check_consistency(graph, entailment) -> Result<(), Contradiction>
-rusted_inference::entails(premises, conclusion, regime, recognized) -> Verdict
+Store::check_consistency(&graph, entailment) -> Result<Option<String>, Error>   // Some : la contradiction
+Store::dump_entailed(out, format, graph, entailment) -> Result<(), Error>
+Store::entailment_stats() -> Vec<EntailmentStats>               // triplets déduits, tours, durée, mémoire
+Store::entailment_memory() -> (u64, u64)                        // octets imputés, plafond
+rusted_store::inference::entails(premises, conclusion, regime, &recognized) -> Verdict
 ```
 
 | Commande | Effet |
 |---|---|
-| `rusted query --entailment rdfs …`, `rusted update --entailment rdfs …` | régime de la requête |
+| `rusted query --entailment rdfs …`, `rusted update --entailment rdfs …` | régime de la requête ; `--entailment-stats` affiche le coût de l'inférence |
 | `rusted serve --entailment rdfs [--entailment-memory 2G] [--entailment-inconsistent ignore]` | régime par défaut du service |
 | `rusted dump --entailment rdfs …` | export des triplets explicites et déduits |
-| `rusted entail --regime rdfs [--recognize IRI]… PRÉMISSES CONCLUSION` | « S entraîne E » entre deux fichiers ; code de sortie 0 (entraîné), 1 (non), 3 (prémisses incohérentes) |
+| `rusted entail [--regime rdfs] [--recognize IRI]… PRÉMISSES CONCLUSION` | « S entraîne E » entre deux fichiers |
 | `rusted entail --location RÉP --entailment rdfs --check [--graph IRI]` | cohérence d'un graphe du magasin |
+| `rusted help entailment` | présentation des régimes et des options |
 
-Protocole HTTP : paramètre `entailment=simple|rdf|rdfs|rhodf|d` sur les requêtes et les mises à jour ; une
-requête refusée pour incohérence répond 500 avec le message (c'est la faute `QueryRequestRefused` du
-protocole). La description de service annonce le régime par défaut (`sd:defaultEntailmentRegime`).
+Codes de retour de `rusted entail` : 0 — entraîné, ou cohérent ; 3 — non entraîné ; 4 — incohérent ; 1 et 2,
+comme pour les autres commandes, échec et mauvais usage.
+
+Protocole HTTP : paramètre `entailment=simple|rdf|rdfs|rhodf|d` (ou l'IRI du régime) sur les requêtes et les
+mises à jour ; une requête refusée pour incohérence répond 500 avec le message (c'est la faute
+`QueryRequestRefused` du protocole) ; le dépassement du plafond de mémoire répond 503. La description de
+service annonce le régime par défaut (`sd:defaultEntailmentRegime`).
 
 ## I4.10 Vérification
 
-Correspondance avec [I3.7](03-contraintes-techniques.md#i37-vérification).
+Correspondance avec [I3.7](03-contraintes-techniques.md#i37-vérification) ; résultats en
+[I5.5](05-planification.md#i55-mesures).
 
 **Contrôle par le modèle (CI-V2).** Le module `semantics` prend une fermeture C et vérifie, sans connaître
 les règles, les conditions normatives de *RDF 1.2 Semantics* sur la structure « univers = termes de C,
@@ -442,39 +496,50 @@ IEXT(p) = couples (s, o) tels que `s p o` ∈ C » :
 
 | Condition normative | Vérification sur C |
 |---|---|
-| un triplet vrai a son prédicat dans IP ; IP = extension de `rdf:Property` | tout prédicat `p` de C a `p rdf:type rdf:Property` |
+| un triplet vrai a son prédicat dans IP ; IP = extension de `rdf:Property` | tout prédicat `p` de C, et de tout terme-triplet de C, a `p rdf:type rdf:Property` |
 | ICEXT(`rdfs:Resource`) = IR | tout terme `x` de C, à toute profondeur, a `x rdf:type rdfs:Resource` |
-| extension d'un type reconnu = son espace de valeurs | `x rdf:type d` pour chaque littéral `x` de type `d` et pour le témoin ; aucun terme dans deux types ; `d rdf:type rdfs:Datatype` |
+| extension d'un type reconnu = son espace de valeurs | une valeur est rangée exactement dans les types qui la contiennent ; le témoin est dans son type ; aucun autre terme dans deux types disjoints ; aucun type reconnu parmi des valeurs ; `d rdf:type rdfs:Datatype` |
 | domaine, co-domaine | `x rdfs:domain y`, `u x v` ⟹ `u rdf:type y` ; de même pour l'objet |
 | `rdfs:subPropertyOf` transitive, réflexive sur IP, entre propriétés, inclusion des extensions | les quatre, à la lettre |
 | toute classe est sous-classe de `rdfs:Resource` | `x rdf:type rdfs:Class` ⟹ `x rdfs:subClassOf rdfs:Resource` |
 | `rdfs:subClassOf` transitive, réflexive sur IC, entre classes, inclusion des extensions | les quatre |
 | propriétés d'appartenance, types de données | ⟹ `x rdfs:subPropertyOf rdfs:member` ; ⟹ `x rdfs:subClassOf rdfs:Literal` |
-| toute dénotation de terme-triplet est une proposition | tout terme-triplet `t` de C a `t rdf:type rdfs:Proposition` |
-| triplets axiomatiques | présents, pour les `rdf:_n` de C et le témoin |
+| toute dénotation de terme-triplet est une proposition | tout terme-triplet `t` de C, et le témoin, a `t rdf:type rdfs:Proposition` |
+| triplets axiomatiques des `rdf:_n` | présents, pour les `rdf:_n` de C et le témoin |
 
 Si toutes tiennent et que C est sans contradiction, C décrit une interprétation RDFS de G — on complète
 l'univers par les valeurs, les `rdf:_n`, les IRI et les propositions non nommés, copies des témoins — qui ne
 rend vrai aucun triplet hors de C. Tout ce que G entraîne est donc dans C : **la fermeture est complète**
-pour ce graphe. Le contrôle est exécuté sur chaque graphe des tests W3C et sur des graphes aléatoires.
+pour ce graphe. Le contrôle est exécuté sur les graphes des tests du W3C et sur des graphes aléatoires ; et
+retirer n'importe laquelle des dix-sept règles de la table `rdfs` le fait échouer.
+
+**Triplets axiomatiques.** Les tables d'axiomes sont recopiées de la norme une seconde fois, dans les tests,
+sous forme de texte Turtle : chaque triplet doit être entraîné par le graphe vide, et la table ne doit en
+compter ni plus ni moins.
 
 **Second calcul (CI-V3).** Les tables de règles sont traduites mécaniquement en mises à jour `INSERT { tête }
 WHERE { corps }`, exécutées en boucle par le moteur SPARQL existant, sans inférence, sur un magasin où
 l'amorce a été insérée, jusqu'à ce qu'un tour n'ajoute rien. Un magasin ne stocke que des triplets
-ordinaires ; le moteur de règles a donc un mode « triplets ordinaires », où toute conclusion mal formée est
-écartée, et c'est dans ce mode que sa fermeture doit **égaler** celle du magasin, sur tout graphe. Ce test
-confronte deux moteurs d'appariement indépendants sur une même table ; il ne dit rien de la table elle-même,
-que jugent le contrôle par le modèle et les suites du W3C.
+ordinaires ; c'est donc dans le mode « triplets ordinaires » du moteur de règles que sa fermeture doit
+**égaler** celle du magasin, sur tout graphe. Ce test confronte deux moteurs d'appariement indépendants sur
+une même table ; il ne dit rien de la table elle-même, que jugent le contrôle par le modèle et les suites du
+W3C.
 
-**Témoins face à la norme.** Pour des graphes aléatoires et des triplets tirés avec des constantes absentes
-du graphe, la réponse de la vue SPARQL (témoins) doit être celle de `entails` (procédure de la norme).
+**Moteur de requêtes contre procédure de la norme.** Sur des graphes aléatoires : `SELECT ?s ?p ?o` sous
+chaque régime rend exactement la partie visible de la fermeture calculée hors du magasin, chaque triplet une
+fois ; un graphe est refusé par l'un exactement quand l'autre le dit incohérent ; et `ASK { s p o }`, pour
+des triplets tirés avec des IRI et des `rdf:_n` absents du graphe, répond comme `entails` — les témoins d'un
+côté, les termes eux-mêmes de l'autre.
 
-**Propriétés.** Idempotence, monotonie, indépendance à l'ordre d'insertion, au renommage des nœuds anonymes,
-au mode de stockage ; `rdf` ⊆ `rdfs` ; `rhodf` face à `rdfs` (I4.4).
+**Propriétés.** Idempotence, monotonie, indépendance à l'ordre des triplets et au nom des nœuds anonymes ;
+`rdf` ⊆ `rdfs` ; `rhodf` face à `rdfs` (I4.4).
 
-**Mutations.** Une liste de mutations des tables (règle retirée, prémisse retirée, constante changée, axiome
-retiré, témoin retiré) et de la vue (filtre retiré) est tenue dans [I5](05-planification.md) ; chacune doit
-faire échouer un test.
+**Mutations.** `crates/rusted-inference/src/mutation.rs` tient un catalogue d'altérations : des tables
+(règle retirée, prémisse retirée, tête tronquée ou inversée, constante remplacée par sa voisine, amorce
+retirée — pour chaque règle et chaque triplet d'amorce de chaque régime) et du code (filtres de la vue,
+contrôles de cohérence, fermeture vers la conclusion, traduction des termes privés, dépôt…). Elles ne sont
+compilées que sous la fonctionnalité `mutation`, réservée aux essais ; `scripts/inference-mutations.sh`
+rejoue les tests sous chacune et signale celles qu'aucun test ne fait échouer.
 
 ## I4.11 Évolutions prévues
 

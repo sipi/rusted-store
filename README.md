@@ -6,6 +6,8 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 - Modèle RDF 1.2 complet : termes-triplets, triplets réifiés, annotations, direction de base des littéraux.
 - Lecture de N-Triples, N-Quads, Turtle, TriG et RDF/XML ; écriture de N-Triples, N-Quads, Turtle et TriG.
 - SPARQL 1.2 : requêtes, mises à jour, chemins de propriétés, agrégats, sous-requêtes, `SERVICE`.
+- **Inférence**, sur option : RDF, RDFS (la sémantique du W3C), ρdf (RDFS minimal) et les types de données
+  XSD, exposés aux requêtes selon *SPARQL 1.1 Entailment Regimes*. Les triplets déduits ne sont jamais stockés.
 - Deux modes de stockage, tous deux durables (journal des transactions, reprise après arrêt brutal) :
   **en mémoire**, le plus rapide, pour des données qui tiennent en mémoire vive ; **sur disque**, où les
   données sont dans des fichiers lus à la demande et la mémoire du stockage **bornée par un budget**, quelle
@@ -17,10 +19,11 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 
 | | |
 |---|---|
-| Conformité | **2683 tests W3C réussis sur 2683 exécutés** (RDF 1.1 et 1.2, SPARQL 1.0, 1.1 et 1.2, protocoles HTTP), dans chacun des deux modes de stockage ; 147 tests ignorés, tous relatifs à l'inférence, hors périmètre. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
+| Conformité | **2800 tests W3C réussis sur 2800 exécutés** (RDF 1.1 et 1.2 — syntaxe et sémantique —, SPARQL 1.0, 1.1 et 1.2, régimes d'inférence RDF, RDFS et D, protocoles HTTP), dans chacun des deux modes de stockage ; 30 tests ignorés : ils demandent un régime OWL ou RIF. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
 | Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Le mode mémoire a gardé ses performances à quelques pour cent près : requêtes ponctuelles plus lentes de 3 % environ ; parcours brut de l'index mesuré de 2 à 7 % plus lent sur une machine, sans écart sur une autre. Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
-| Tests | 334 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. Tests et suites du W3C sont rejoués à chaque pull request par l'[intégration continue](#intégration-continue). |
+| Inférence | Version **simple** : la fermeture de chaque graphe interrogé est calculée par un point fixe naïf, puis gardée en mémoire jusqu'à la prochaine écriture. Vérifiée par les 117 tests d'inférence du W3C, par un contrôle des fermetures contre les conditions sémantiques de la norme, par un second calcul confié au moteur SPARQL et par une campagne de mutations. Sur un jeu de type LUBM de 2,6 millions de triplets : 1,8 million de triplets déduits en 15 s, 121 Mio. Conception, limites et mesures : [`docs/inference/`](docs/inference/01-specifications-fonctionnelles.md). |
+| Tests | 427 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. Tests et suites du W3C sont rejoués à chaque pull request par l'[intégration continue](#intégration-continue). |
 | Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
@@ -66,9 +69,62 @@ rusted query --data personnes.ttl 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
 rusted convert personnes.ttl personnes.nt
 ```
 
-`rusted help` liste les commandes (`load`, `query`, `update`, `dump`, `serve`, `convert`, `stats`,
+`rusted help` liste les commandes (`load`, `query`, `update`, `dump`, `serve`, `entail`, `convert`, `stats`,
 `checkpoint`, `optimize`, `bench`) ; `rusted help <commande>` en détaille les options. Codes de retour :
 0 succès, 1 échec de l'opération, 2 erreur d'usage.
+
+### Inférence
+
+Sans option, une requête ne trouve que les triplets écrits. Sous un régime d'inférence, elle trouve aussi
+ceux qui en découlent :
+
+```sh
+cat > livres.ttl <<'FIN'
+@prefix : <http://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Article rdfs:subClassOf :Publication .
+:publie rdfs:range :Publication .
+:livre1 a :Publication .   :livre2 a :Article .   :editeur :publie :livre3 .
+FIN
+
+Q='SELECT ?p WHERE { ?p a <http://example.org/Publication> }'
+rusted query --data livres.ttl "$Q"                        # :livre1
+rusted query --data livres.ttl --entailment rdfs "$Q"      # :livre1, :livre2, :livre3
+rusted serve --location data --entailment rdfs             # régime par défaut d'un service
+rusted dump --location data --entailment rdfs              # export avec les triplets déduits
+rusted entail --regime rdfs premisses.ttl conclusion.ttl   # un graphe en entraîne-t-il un autre ?
+```
+
+| Régime | Ce qui est déduit |
+|---|---|
+| `simple` | rien : c'est le régime par défaut |
+| `rdf` | le prédicat d'un triplet est une `rdf:Property` ; triplets axiomatiques RDF |
+| `rdfs` | toute l'inférence RDFS du W3C : sous-classes, sous-propriétés, domaines, co-domaines, triplets axiomatiques |
+| `rhodf` | le fragment ρdf — `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`, `rdf:type` — sans triplets axiomatiques : trois fois moins de triplets déduits, mêmes réponses tant que le vocabulaire RDFS ne sert que de prédicat |
+| `d` | `rdfs`, plus les types numériques et booléen de XSD : deux littéraux de même valeur sont un même terme |
+
+Ce qu'il faut savoir :
+
+- L'inférence s'applique **graphe par graphe** : le graphe par défaut et chaque graphe nommé sont complétés
+  séparément ; plusieurs clauses `FROM` se fusionnent d'abord. Un schéma rangé dans un graphe ne s'applique
+  pas aux données d'un autre.
+- Les triplets déduits **ne sont jamais stockés**. Ils sont calculés à la première requête qui suit une
+  modification — données ou schéma, ajout ou retrait —, puis gardés en mémoire (72 octets par triplet, sous
+  le plafond `--entailment-memory`, 1 Gio par défaut) jusqu'à la modification suivante. `dump` et le Graph
+  Store rendent les triplets explicites.
+- Les réponses sont celles de la norme : une variable ne prend que des termes du graphe ou du vocabulaire
+  RDFS (les réponses sont donc finies), jamais un littéral en sujet. Un motif sans variable est jugé tel
+  quel : `ASK { rdf:_7 a rdf:Property }` répond vrai.
+- Les chemins `*`, `+`, `?`, `|` et `!` parcourent les triplets **explicites** ; `p`, `^p` et `p/q` voient les
+  triplets déduits.
+- Un graphe **incohérent** (un littéral mal formé, une ressource rangée dans deux types de données
+  disjoints) fait refuser la requête, avec un message qui désigne la contradiction ;
+  `--entailment-inconsistent ignore` la laisse passer.
+- La clause `WHERE` d'une mise à jour voit les triplets déduits ; `INSERT` et `DELETE` n'écrivent et ne
+  retirent que des triplets explicites.
+
+Par HTTP, le paramètre `entailment=rdfs` choisit le régime d'une requête. En Rust : `StoreOptions::entailment`
+pour le magasin, `QueryOptions::entailment` pour une requête. `rusted help entailment` résume ces règles.
 
 ### Modes de stockage
 
@@ -206,14 +262,15 @@ crates/
   rusted-model      termes RDF 1.2, IRI, étiquettes de langue, types XSD
   rusted-io         N-Triples, N-Quads, Turtle, TriG, RDF/XML ; XML et JSON
   rusted-storage    dictionnaire, index, instantanés, transactions ; persistance des deux modes de stockage
-  rusted-sparql     analyse, planification, évaluation, mises à jour, formats de résultats
+  rusted-inference  moteur de règles, régimes RDF, RDFS et ρdf, types de données, test d'entraînement
+  rusted-sparql     analyse, planification, évaluation, mises à jour, formats de résultats ; inférence dans les requêtes
   rusted-store      API publique ; client HTTP de LOAD et SERVICE
   rusted-server     serveur HTTP
   rusted-cli        exécutable « rusted », banc de mesure
   rusted-testsuite  harnais des suites de tests du W3C
 bench/              banc comparatif face à un moteur de référence (Python, bibliothèque standard)
-docs/               conception, conformité, performances ; docs/disque/ : le mode disque
-scripts/            mise en place de la chaîne d'outils et des suites de tests, lancement du banc comparatif
+docs/               conception, conformité, performances ; docs/disque/ : le mode disque ; docs/inference/ : l'inférence
+scripts/            mise en place de la chaîne d'outils et des suites de tests, banc comparatif, campagne de mutations
 ```
 
 Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
@@ -221,14 +278,16 @@ Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
 ## Tests et conformité
 
 ```sh
-cargo test --workspace                                     # 334 tests
+cargo test --workspace                                     # 427 tests
 scripts/fetch-w3c-tests.sh                                 # télécharge w3c/rdf-tests à la révision épinglée
-cargo run -p rusted-testsuite -- all                       # 2683 réussis, 0 échec, 147 ignorés
+cargo run -p rusted-testsuite -- all                       # 2800 réussis, 0 échec, 30 ignorés
 cargo run -p rusted-testsuite -- --storage disk all        # les mêmes suites, magasins en mode disque : même décompte
 cargo run --release -p rusted-cli -- bench                 # banc de mesure, mode mémoire
 cargo run --release -p rusted-cli -- bench --storage disk  # banc de mesure, mode disque
 python3 bench/disk_memory.py --budget 16M                  # mode disque : mémoire résidente contre la borne annoncée
 scripts/benchmark.sh --quick                               # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
+python3 bench/inference.py --universities 1                # coût de l'inférence sur un jeu de type LUBM
+scripts/inference-mutations.sh                             # altérations de l'inférence, que les tests doivent détecter (15 minutes)
 ```
 
 Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Un test de
@@ -248,7 +307,7 @@ Deux workflows GitHub Actions, sous Linux x86-64 ([`.github/workflows/`](.github
 | Workflow | Quand | Ce qu'il vérifie |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | chaque pull request, chaque poussée sur `main` | compilation `release` sans avertissement ; `cargo test --workspace`, suites du W3C présentes ; les suites du W3C par le harnais, dans les deux modes de stockage ; compilation avec la version minimale de Rust que déclare `Cargo.toml` (`rust-version`) |
-| [`campagnes.yml`](.github/workflows/campagnes.yml) | chaque lundi, à la demande, et sur les pull requests qui touchent au banc ou au workflow | la campagne de reprise que `cargo test` ignore ; les essais du banc ; rusted-store, dans ses deux modes de stockage, face à Oxigraph sur 10 000 requêtes et 2 000 mises à jour tirées au hasard, avec une graine nouvelle à chaque exécution (passe rapide et graine fixe sur une pull request) |
+| [`campagnes.yml`](.github/workflows/campagnes.yml) | chaque lundi, à la demande, et sur les pull requests qui touchent au banc, à l'inférence ou au workflow | la campagne de reprise que `cargo test` ignore ; les essais du banc ; rusted-store, dans ses deux modes de stockage, face à Oxigraph sur 10 000 requêtes et 2 000 mises à jour tirées au hasard, avec une graine nouvelle à chaque exécution (passe rapide et graine fixe sur une pull request) ; les mutations de l'inférence, que les tests doivent toutes détecter |
 
 La version de Rust employée est celle qu'épingle `scripts/bootstrap-toolchain.sh` : la changer là la change
 aussi ici. Une comparaison en échec publie son rapport, le texte de chaque écart et sa graine, avec laquelle
@@ -299,7 +358,18 @@ passé ; les performances, trop variables d'une machine partagée à l'autre ; d
   - Non réalisés : filtres de Bloom, chargement par tri externe, compression, fusions partielles ou en
     arrière-plan, conversion en place d'un mode à l'autre, exposition des compteurs du cache par le serveur.
 - **Pas de TLS**, ni côté serveur ni pour `SERVICE` et `LOAD` (`https://` est refusé) ; pas d'authentification.
-- **Pas d'inférence** (RDFS, OWL, régimes d'inférence de SPARQL).
+- **L'inférence est dans sa version simple** ([`docs/inference/`](docs/inference/01-specifications-fonctionnelles.md)).
+  - *Recalcul complet* : la première requête qui suit une écriture recalcule tous les triplets déduits du
+    graphe interrogé (6 µs par triplet explicite sous `rdfs`, 2 µs sous `rhodf`, sur la machine de mesure) ;
+    il n'y a ni maintenance incrémentale, ni chaînage arrière, ni réécriture de requêtes.
+  - *En mémoire* : les triplets déduits tiennent en mémoire vive, 72 octets chacun, en mode disque aussi ;
+    au-delà du plafond `--entailment-memory`, la requête échoue.
+  - *Graphe par graphe* : pas de schéma partagé entre graphes, sinon par des clauses `FROM`.
+  - *Complétude* : établie pour `rdf`, `rdfs` et `rhodf` sur des graphes sans terme-triplet ; pour les
+    termes-triplets, la norme ne fait que la postuler. Le régime `d` est correct, sans être complet : aucune
+    procédure générale n'existe pour les types de données.
+  - *Régime `d`* : le graphe est recopié en mémoire à chaque requête.
+  - Non réalisés : OWL, RIF, règles de l'utilisateur (Datalog, règles `CONSTRUCT`), SWRL.
 - **RDF/XML en lecture seulement** ; ni JSON-LD, ni RDFa, ni N3.
 - **Le plafond de mémoire d'une requête est une estimation, non une mesure.**
   - *Ce qu'il compte* : la requête elle-même (texte, analyse, planification) ; ce que l'évaluation conserve
@@ -352,6 +422,7 @@ passé ; les performances, trop variables d'une machine partagée à l'autre ; d
 | [`docs/conformite.md`](docs/conformite.md) | rapport de conformité |
 | [`docs/performances.md`](docs/performances.md) | mesures de performance |
 | [`docs/banc-comparatif.md`](docs/banc-comparatif.md) | rapport du banc comparatif face à Oxigraph |
+| [`docs/inference/`](docs/inference/01-specifications-fonctionnelles.md) | inférence : spécifications (I1), état de l'art (I2), contraintes (I3), architecture et raisons de la justesse (I4), avancement et mesures (I5) ; sorties des mesures dans `docs/inference/mesures/` |
 | [`docs/disque/`](docs/disque/01-specifications-fonctionnelles.md) | mode disque : spécifications (D1), état de l'art (D2), contraintes et objectifs (D3), architecture et formats de fichiers (D4), état d'avancement et mesures (D5) ; sorties des outils de mesure dans `docs/disque/mesures/` |
 | [`bench/README.md`](bench/README.md) | méthode et mode d'emploi du banc comparatif |
 

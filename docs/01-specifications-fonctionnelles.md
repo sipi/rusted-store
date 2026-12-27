@@ -203,7 +203,7 @@ modèle RDF 1.2 ; toutes les opérations faillibles retournent un `Result` typé
 
 | Sujet | Justification |
 |---|---|
-| Régimes d'inférence (RDFS, OWL, SPARQL Entailment) | Extension orthogonale ; le store applique l'appariement de graphe simple. |
+| Régimes d'inférence (RDFS, OWL, SPARQL Entailment) | Extension orthogonale ; le store applique l'appariement de graphe simple. *Levé depuis pour RDF, RDFS, ρdf et les types de données (régime D), par un chantier spécifié à part : [`inference/`](inference/01-specifications-fonctionnelles.md). OWL et RIF restent hors périmètre.* |
 | JSON-LD, RDFa | Pas de version alignée sur RDF 1.2 dans le lot de documents du groupe de travail. |
 | Canonicalisation RDF (RDFC-1.0) | Non requise par RDF 1.2 / SPARQL 1.2. |
 | Recherche plein texte, GeoSPARQL | Extensions hors standard visé. |
@@ -247,4 +247,4 @@ couvertes par des tests ; les résultats de conformité et de performance sont p
 | EF-CLI | Réalisé | Commandes du § 1.3.8. |
 | EF-API Instantané explicite | Partiel | Chaque appel de l'API publique travaille sur son propre instantané ; l'instantané explicite n'est exposé que par l'API de bas niveau (`Store::storage`). |
 | § 1.5 TLS | Hors périmètre, confirmé | Ni HTTPS serveur, ni `SERVICE`/`LOAD` vers `https://`. |
-| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence). Non-régression : 240 tests au terme de ces lots, 334 depuis l'ajout du mode disque. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |
+| § 1.6 Critères d'acceptation | Atteints | Conformité : 2683 tests W3C réussis sur 2683 exécutés, 147 ignorés (inférence) au terme de ces lots ; 2800 réussis et 30 ignorés (régimes OWL et RIF) depuis l'ajout de l'inférence. Non-régression : 240 tests au terme de ces lots, 334 depuis l'ajout du mode disque, 427 depuis celui de l'inférence. Performance : banc et résultats publiés (sept objectifs sur huit atteints). Documentation : README, rapport de conformité, présents documents. |
