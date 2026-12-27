@@ -287,7 +287,7 @@ cargo run --release -p rusted-cli -- bench --storage disk  # banc de mesure, mod
 python3 bench/disk_memory.py --budget 16M                  # mode disque : mémoire résidente contre la borne annoncée
 scripts/benchmark.sh --quick                               # banc comparatif face à Oxigraph (sans --quick : 10 à 20 minutes)
 python3 bench/inference.py --universities 1                # coût de l'inférence sur un jeu de type LUBM
-scripts/inference-mutations.sh                             # altérations de l'inférence, que les tests doivent détecter (15 minutes)
+scripts/inference-mutations.sh                             # altérations de l'inférence, que les tests doivent détecter (5 minutes)
 ```
 
 Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Un test de

@@ -191,12 +191,13 @@ jobs:
         run: scripts/fetch-w3c-tests.sh
 
       # Code de sortie du script : 0 si toutes les mutations sont détectées, 1 s'il y a
-      # des survivantes, 2 si la campagne n'a pas pu avoir lieu.
+      # des survivantes, 2 si la campagne n'a pas pu avoir lieu ou n'a pas pu conclure
+      # (une batterie de tests restée sans verdict ; le journal dit laquelle).
       - name: Campagne
         run: |
           code=0
           scripts/inference-mutations.sh --report "$RUNNER_TEMP/mutations.md" > "$RUNNER_TEMP/mutations.tsv" || code=$?
-          bilan="campagne non exécutée"
+          bilan="campagne non exécutée ou interrompue"
           if [ -s "$RUNNER_TEMP/mutations.md" ]; then
             bilan="$(sed -n '3p' "$RUNNER_TEMP/mutations.md")"
           fi
