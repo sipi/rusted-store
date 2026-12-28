@@ -53,6 +53,7 @@ on:
       - crates/rusted-sparql/src/entailment.rs
       - crates/rusted-sparql/src/update.rs
       - crates/rusted-sparql/tests/entailment.rs
+      - crates/rusted-store/build.rs
       - crates/rusted-store/src/**
       - crates/rusted-store/tests/scenarios/inference.rs
       - crates/rusted-store/tests/scenarios/inference/**

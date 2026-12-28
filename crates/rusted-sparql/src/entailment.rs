@@ -1227,7 +1227,9 @@ impl Closure {
     /// pendant les tris qui suivent).
     ///
     /// Une image altérée peut donner une fermeture fausse : à l'appelant de vérifier sa
-    /// somme de contrôle avant d'employer ce qui est rendu.
+    /// somme de contrôle avant d'employer ce qui est rendu. De même une image écrite par
+    /// un autre code que celui-ci, entre deux versions qui portent le même numéro : à
+    /// l'appelant de ne présenter que ce que ce code a écrit (voir [`IMAGE_FORMAT`]).
     pub fn read(
         input: &mut dyn Read,
         length: u64,
@@ -1405,14 +1407,16 @@ impl Closure {
     }
 }
 
-/// Format de l'image d'une fermeture ([`Closure::write`]).
+/// Format de l'image d'une fermeture ([`Closure::write`]) : à augmenter quand ce que
+/// l'image contient change de forme.
 ///
-/// **À augmenter à chaque changement de ce que l'image contient ou de ce que le moteur
-/// déduit** — une règle corrigée, un calcul corrigé, un champ ajouté. Une image écrite
-/// avant le changement serait sinon relue par le code d'après, avec des triplets qu'il
-/// ne déduirait plus : l'empreinte de la théorie ne voit que les tables de règles, et le
-/// numéro de version ([`SOFTWARE`]) ne change pas d'un commit à l'autre. L'essai
-/// `the_image_of_a_known_closure_is_pinned` rappelle cette règle à qui l'oublierait.
+/// Ce numéro ne dit pas qu'une image vaut pour le code qui la relit. Une règle
+/// corrigée, un calcul corrigé, et l'image d'avant porte des triplets que le code
+/// d'après ne déduirait plus, sans que rien en elle le montre : l'empreinte de la
+/// théorie ne voit que les tables de règles, et le numéro de version ([`SOFTWARE`]) ne
+/// change pas d'un commit à l'autre. C'est à qui range l'image de s'en assurer :
+/// `rusted-store` ne relit un fichier que s'il a été écrit par une construction du
+/// logiciel faite des mêmes sources (`rusted-store/src/sources.rs`).
 const IMAGE_FORMAT: u64 = 1;
 /// Version du logiciel — celle du paquet : une image écrite par une autre version
 /// n'est pas relue. Ce qu'elle contient dépend de la façon dont les fermetures sont
@@ -2309,10 +2313,11 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
     /// l'empreinte de la théorie, que d'autres essais couvrent.
     ///
     /// Si cet essai échoue, ce que le moteur déduit du graphe d'essai, ou la façon dont
-    /// l'image l'écrit, a changé : les fichiers écrits jusqu'ici ne valent plus pour le
-    /// code d'aujourd'hui. Augmenter `IMAGE_FORMAT`, puis seulement mettre à jour les
-    /// valeurs attendues. (Il ne voit pas tout : un changement sans effet sur ce graphe
-    /// lui échappe.)
+    /// l'image l'écrit, a changé. Si c'était voulu, reprendre les valeurs attendues — et
+    /// augmenter `IMAGE_FORMAT` si c'est la forme de l'image qui change ; sinon, c'est
+    /// une régression. Les fichiers écrits avant le changement ne sont pas en cause :
+    /// `rusted-store` écarte ceux d'une autre construction du logiciel. (L'essai ne voit
+    /// pas tout : un changement sans effet sur ce graphe lui échappe.)
     #[test]
     fn the_image_of_a_known_closure_is_pinned() {
         // Régime, nombre de triplets déduits, CRC-32 de l'image hors les deux champs écartés.
@@ -2336,7 +2341,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert_eq!(IMAGE_FORMAT, 1, "format changé : les valeurs attendues ci-dessous sont à reprendre");
         assert_eq!(
             found, pinned,
-            "l'image d'une fermeture connue a changé : augmenter IMAGE_FORMAT si ce qui est déduit ou écrit a changé, puis reprendre ces valeurs"
+            "l'image d'une fermeture connue a changé : si c'est voulu, reprendre ces valeurs, et augmenter IMAGE_FORMAT si sa forme change"
         );
     }
 

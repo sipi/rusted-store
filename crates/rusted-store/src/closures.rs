@@ -1063,6 +1063,51 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert!(read(&damaged).is_none(), "octet en trop");
     }
 
+    /// Un fichier écrit par une autre construction du logiciel n'est pas relu, quand bien
+    /// même tout le reste en lui est valide : ce qu'il porte a été calculé par un autre
+    /// code. L'essai fabrique ce qu'un code fautif aurait laissé — pour l'état courant du
+    /// magasin, une fermeture à laquelle il manque un membre de la classe.
+    #[test]
+    fn a_file_from_another_build_is_set_aside() {
+        let directory = TempDir::new("construction");
+        let file = directory.0.join(saved::file_name(&default_graph()));
+        // La fermeture d'avant le second ajout, et la position de l'état d'après.
+        let (state, incomplete) = {
+            let store = durable(&directory);
+            insert(&store, SCHEMA);
+            assert_eq!(members(&store, None), 1);
+            let incomplete = Arc::clone(&store.inference.lock().closures[&default_graph()].closure);
+            insert(&store, "ex:a1 rdf:type ex:C");
+            assert_eq!(members(&store, None), 2);
+            (position(&store), incomplete)
+        };
+        let reloaded = |store: &Store| store.entailment_activity().reloaded;
+        // Témoin : sous l'empreinte de cette construction, ce fichier est cru — la
+        // réponse est fausse. Rien d'autre en lui ne le distingue d'un fichier juste :
+        // c'est le cas que l'empreinte des sources écarte, et lui seul.
+        saved::write(&directory.0, &default_graph(), &state, &incomplete, false).unwrap();
+        {
+            let store = durable(&directory);
+            assert_eq!(members(&store, None), 1, "un autre contrôle écarte désormais ce fichier : l'essai est à revoir");
+            assert_eq!((activity(&store), reloaded(&store)), ((0, 0, 0), 1));
+        }
+        // Le même, tel qu'une autre construction l'aurait écrit : il est écarté, la
+        // fermeture recalculée, et son fichier remplacé par celui de cette construction.
+        saved::write_as(saved::SOURCES ^ 1, &directory.0, &default_graph(), &state, &incomplete, false).unwrap();
+        let foreign = std::fs::read(&file).unwrap();
+        {
+            let store = durable(&directory);
+            assert_eq!(members(&store, None), 2, "fichier d'une autre construction relu");
+            assert_eq!((activity(&store), reloaded(&store), saved_count(&store)), ((1, 0, 0), 0, 1));
+            assert_eq!(saved_position(&directory), Some(state));
+            assert_ne!(std::fs::read(&file).unwrap(), foreign);
+        }
+        // La réouverture suivante relit ce que cette construction a écrit.
+        let store = durable(&directory);
+        assert_eq!(members(&store, None), 2);
+        assert_eq!((activity(&store), reloaded(&store)), ((0, 0, 0), 1));
+    }
+
     /// Un fichier écrit pour un état plus récent que celui que lit une requête attardée
     /// n'est pas pour elle : elle ne s'en sert pas, et le laisse en place — même quand
     /// la mémoire ne tient plus la fermeture, et qu'elle la calcule pour elle-même.

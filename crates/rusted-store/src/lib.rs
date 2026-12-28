@@ -54,6 +54,8 @@ mod closures;
 mod loader;
 pub mod remote;
 mod saved;
+#[cfg(test)]
+mod sources;
 
 pub use rusted_io::{RdfFormat, SyntaxError};
 pub use rusted_model::{BlankNode, Direction, GraphName, Literal, NamedNode, Quad, Subject, Term, Triple};
