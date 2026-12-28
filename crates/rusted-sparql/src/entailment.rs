@@ -305,6 +305,19 @@ pub trait ClosureCache: Sync {
     /// Dépose la base d'un régime.
     fn insert_base(&self, regime: Entailment, base: Arc<Base>);
 
+    /// Dépose la base d'un régime à la place de `seen` — ce que [`ClosureCache::base`] a
+    /// rendu à la requête avant qu'elle construise la sienne : rien, ou une base
+    /// périmée. Rend la base que le dépôt tient ensuite : celle-ci, ou celle qu'une
+    /// autre requête a déposée entre-temps, que le dépôt garde alors — deux requêtes qui
+    /// construisent ensemble la même base n'en laissent qu'une.
+    ///
+    /// Par défaut, la base est toujours déposée.
+    fn replace_base(&self, regime: Entailment, seen: Option<&Arc<Base>>, base: Arc<Base>) -> Arc<Base> {
+        let _ = seen;
+        self.insert_base(regime, Arc::clone(&base));
+        base
+    }
+
     /// Abandonne ce que le dépôt retient, pour rendre de la mémoire au budget.
     fn evict(&self);
 
@@ -478,16 +491,18 @@ impl Base {
         // Sous le régime D, la fermeture emploie des littéraux propres à la requête :
         // rien n'est partagé.
         let cache = options.cache.filter(|_| options.regime != Entailment::D);
-        if let Some(base) = cache.and_then(|cache| cache.base(options.regime)) {
-            if base.matches(dict) {
-                return base;
-            }
+        let seen = cache.and_then(|cache| cache.base(options.regime));
+        if let Some(base) = seen.as_ref().filter(|base| base.matches(dict)) {
+            return Arc::clone(base);
         }
         let base = Arc::new(Base::build(dict, options));
-        if let Some(cache) = cache {
-            cache.insert_base(options.regime, Arc::clone(&base));
-        }
-        base
+        let Some(cache) = cache else { return base };
+        // Une autre requête a pu déposer la sienne pendant la construction : le dépôt la
+        // garde, et c'est elle que les fermetures partagent (CI-L6) — pourvu qu'elle
+        // vaille pour le dictionnaire d'aujourd'hui. Sinon celle-ci sert à cette requête,
+        // sans être déposée.
+        let kept = cache.replace_base(options.regime, seen.as_ref(), Arc::clone(&base));
+        if Arc::ptr_eq(&kept, &base) || kept.matches(dict) { kept } else { base }
     }
 }
 

@@ -702,6 +702,27 @@ impl ClosureCache for SnapshotCache<'_> {
         self.inference.lock().bases.insert(regime, base);
     }
 
+    fn replace_base(
+        &self,
+        regime: Entailment,
+        seen: Option<&Arc<rusted_sparql::entailment::Base>>,
+        base: Arc<rusted_sparql::entailment::Base>,
+    ) -> Arc<rusted_sparql::entailment::Base> {
+        let mut cache = self.inference.lock();
+        let replaces = |held: &Arc<rusted_sparql::entailment::Base>| {
+            seen.is_some_and(|seen| Arc::ptr_eq(held, seen)) || inference::mutation::is("cache:base-always-replaced")
+        };
+        match cache.bases.get(&regime) {
+            // Une autre requête a déposé la sienne depuis que celle-ci a regardé : elle
+            // reste, et toutes les fermetures du régime la partagent.
+            Some(held) if !replaces(held) => Arc::clone(held),
+            _ => {
+                cache.bases.insert(regime, Arc::clone(&base));
+                base
+            }
+        }
+    }
+
     fn evict(&self) {
         if !self.evicts {
             return;
@@ -773,6 +794,48 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
     fn activity(store: &Store) -> (u64, u64, u64) {
         let activity = store.entailment_activity();
         (activity.computed, activity.updated, activity.abandoned)
+    }
+
+    /// CI-L6 : la base d'un régime n'est gardée qu'une fois. Une requête qui a construit
+    /// la sienne pendant qu'une autre déposait la même adopte celle du dépôt ; elle ne
+    /// remplace que la base qu'elle y avait vue, et trouvée périmée.
+    #[test]
+    fn a_base_built_meanwhile_does_not_replace_the_one_held() {
+        let regime = Entailment::RhoDf;
+        let store = store(1000, 100);
+        let snapshot = store.storage.snapshot();
+        let cache = SnapshotCache::new(&store.inference, &store.storage, &snapshot, None);
+        let held = |expected: &Arc<rusted_sparql::entailment::Base>| cache.base(regime).is_some_and(|base| Arc::ptr_eq(&base, expected));
+        assert!(cache.base(regime).is_none());
+        assert_eq!(members(&store, None), 1);
+        let first = cache.base(regime).expect("la première requête dépose la base du régime");
+        // rdfs:domain entre au dictionnaire : la base est périmée. La requête suivante en
+        // construit une autre, et la dépose à la place de celle qu'elle a vue.
+        insert(&store, "ex:p rdfs:domain ex:C . ex:a1 ex:p ex:b");
+        assert_eq!(members(&store, None), 2);
+        let second = cache.base(regime).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        // Une requête qui n'avait rien vu au dépôt, ou une autre base que celle qu'il
+        // tient maintenant : quelqu'un a déposé entre-temps, et c'est sa base qui reste.
+        for seen in [None, Some(&first)] {
+            let kept = cache.replace_base(regime, seen, Arc::clone(&first));
+            assert!(Arc::ptr_eq(&kept, &second) && held(&second), "la base déposée entre-temps est gardée");
+        }
+        // Une requête qui a vu la base que le dépôt tient encore la remplace.
+        let kept = cache.replace_base(regime, Some(&second), Arc::clone(&first));
+        assert!(Arc::ptr_eq(&kept, &first) && held(&first));
+        // Le dépôt ne juge pas de ce qu'on lui donne : la première requête qui a besoin de
+        // la base — pour un graphe dont rien n'est encore déduit — trouve celle-ci
+        // périmée, construit la sienne, et répond juste.
+        insert(&store, "GRAPH ex:g { ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C }");
+        assert_eq!((members(&store, Some("g")), members(&store, None)), (1, 2));
+        assert!(!held(&first));
+        // Un dépôt vidé prend la base qu'on lui apporte.
+        cache.evict();
+        assert!(cache.base(regime).is_none());
+        let kept = cache.replace_base(regime, Some(&first), Arc::clone(&second));
+        assert!(Arc::ptr_eq(&kept, &second) && held(&second));
+        assert_eq!(members(&store, None), 2);
     }
 
     #[test]

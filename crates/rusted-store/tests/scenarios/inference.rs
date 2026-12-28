@@ -680,6 +680,43 @@ fn the_deadline_covers_the_computation() {
     assert!(store.entailment_memory().0 > 100 * kept);
 }
 
+/// CI-P2 : des requêtes qui demandent ensemble, sur le même état, des triplets déduits
+/// que personne ne tient encore peuvent les calculer chacune de son côté. Elles rendent
+/// la même réponse, et le magasin n'en garde qu'un exemplaire : sa mémoire est celle
+/// d'un magasin où une seule requête a calculé.
+#[test]
+fn concurrent_computations_of_the_same_closure_leave_one() {
+    const READERS: usize = 4;
+    let data: String = (0..150).map(|i| format!("ex:c{i} rdfs:subClassOf ex:c{} .\n", i + 1)).collect();
+    let pattern = "?c rdfs:subClassOf ex:c150";
+    // Témoin : une seule requête. Les 151 classes de la chaîne, la dernière comprise.
+    let alone = store_with(&data);
+    assert_eq!(count(&alone, Entailment::Rdfs, pattern), 151);
+    let kept = alone.entailment_memory();
+    assert_eq!((alone.entailment_stats().len(), alone.entailment_activity().computed), (1, 1));
+    let mut overlapped = false;
+    for _attempt in 0..5 {
+        let store = store_with(&data);
+        let barrier = std::sync::Barrier::new(READERS);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(count(&store, Entailment::Rdfs, pattern), 151);
+                });
+            }
+        });
+        // Un seul exemplaire gardé, quel que soit le nombre de calculs : les autres ont
+        // rendu leur part du plafond.
+        assert_eq!(store.entailment_stats().len(), 1);
+        assert_eq!(store.entailment_memory(), kept);
+        let computed = store.entailment_activity().computed;
+        assert!((1..=READERS as u64).contains(&computed), "{computed} calculs");
+        overlapped |= computed > 1;
+    }
+    assert!(overlapped, "aucun calcul concurrent en cinq essais : l'essai n'a rien montré");
+}
+
 /// Un écrivain fait entrer le vocabulaire RDFS, terme après terme, dans un graphe que
 /// les lecteurs n'interrogent pas. Ni l'état qu'ils lisent ni les triplets déduits des
 /// graphes qu'ils interrogent n'en dépendent : leurs réponses ne doivent pas changer,
