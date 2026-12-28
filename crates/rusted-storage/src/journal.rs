@@ -332,7 +332,9 @@ mod tests {
             let same_place = |a: &JournalPosition, b: &JournalPosition| (a.file, a.offset) == (b.file, b.offset);
             for from in 0..=last {
                 let position = self.states[from].position;
-                match storage.journal_changes(&position, &current, usize::MAX) {
+                let answer = storage.journal_changes(&position, &current, usize::MAX);
+                assert_eq!(storage.journal_distance(&position, &current).is_some(), current.covers(&position));
+                match answer {
                     JournalChanges::Changes(slices) => {
                         assert!(current.covers(&position), "de l'état {from} à l'état courant");
                         let read: Vec<Change> = slices.into_iter().flatten().collect();
@@ -419,6 +421,14 @@ mod tests {
         let weight: usize = history.between(0, 40).unwrap().iter().map(Change::weight).sum();
         assert!(matches!(storage.journal_changes(&first, &last, weight), JournalChanges::Changes(_)));
         assert_eq!(storage.journal_changes(&first, &last, weight - 1), JournalChanges::Lost);
+        // La distance d'une position à l'autre est ce que le journal a reçu entre-temps.
+        assert_eq!(storage.journal_distance(&first, &last), Some(last.position.offset - WAL_HEADER_LEN));
+        assert_eq!(storage.journal_distance(&last.position, &last), Some(0));
+        let middle = history.states[20].position;
+        assert_eq!(storage.journal_distance(&middle, &last), Some(last.position.offset - middle.offset));
+        // Une position qui ne tombe pas entre deux enregistrements n'en est pas une.
+        let inside = JournalPosition { offset: middle.offset + 1, ..middle };
+        assert_eq!(storage.journal_changes(&inside, &last, usize::MAX), JournalChanges::Lost);
 
         // À la réouverture, l'état retrouvé est à la même position.
         let before = content(&storage);
@@ -441,6 +451,7 @@ mod tests {
         assert_eq!(storage.journal_changes(&after.position, &after, 0), JournalChanges::Changes(Vec::new()));
         for state in &history.states {
             assert_eq!(storage.journal_changes(&state.position, &after, usize::MAX), JournalChanges::Lost);
+            assert_eq!(storage.journal_distance(&state.position, &after), None);
         }
         // Le journal reprend à partir du point de contrôle, et à travers une réouverture.
         let mut history = History::from(after);
@@ -509,6 +520,16 @@ mod tests {
                 }
             }
             assert!(matches!(storage.journal_changes(&last.position, &reopened, usize::MAX), JournalChanges::Changes(_)));
+            // D'un segment à l'autre, la distance compte la fin du premier, les segments
+            // intermédiaires en entier, et le début du dernier.
+            let covered: Vec<&JournalState> = history.states.iter().filter(|state| reopened.covers(&state.position)).collect();
+            for pair in covered.windows(2) {
+                let (near, far) = (storage.journal_distance(&pair[1].position, &reopened), storage.journal_distance(&pair[0].position, &reopened));
+                assert!(far >= near, "la distance décroît d'un état au suivant");
+                if pair[0].position.file == pair[1].position.file {
+                    assert_eq!(far.unwrap() - near.unwrap(), pair[1].position.offset - pair[0].position.offset);
+                }
+            }
 
             // Un point de contrôle écrit tout dans les fichiers : le journal repart de zéro.
             assert!(storage.checkpoint().unwrap());
@@ -659,6 +680,7 @@ mod tests {
         let anywhere = JournalPosition { file: 0, offset: WAL_HEADER_LEN, digest: 0 };
         let state = JournalState { position: anywhere, origin: 0, seed: 0 };
         assert_eq!(storage.journal_changes(&anywhere, &state, usize::MAX), JournalChanges::Lost);
+        assert_eq!(storage.journal_distance(&anywhere, &state), None);
         assert!(storage.sync_journal(&anywhere).is_ok());
     }
 
@@ -677,6 +699,107 @@ mod tests {
         // Un fichier de journal qui n'existe pas ne peut pas être rendu durable.
         let elsewhere = JournalPosition { file: state.position.file + 7, ..state.position };
         assert!(storage.sync_journal(&elsewhere).is_err());
+    }
+
+    /// Ce sur quoi compte qui range un fichier à côté du magasin, dans les deux modes : un
+    /// journal qui se rend durable à la demande ; un journal abîmé ou amputé, qui ne
+    /// relie plus rien ; une troncature annoncée, et qui périme les positions antérieures.
+    #[test]
+    fn what_the_journal_no_longer_holds_is_reported_lost() {
+        let commit = |storage: &Storage, n: usize| {
+            let mut tx = storage.transaction();
+            let ids = encode(&mut tx, &quad(n), &mut BlankNodeMap::default());
+            tx.insert(ids);
+            tx.commit().unwrap();
+            state_of(storage)
+        };
+        let links = |storage: &Storage, from: &JournalState, to: &JournalState| match storage.journal_changes(&from.position, to, usize::MAX) {
+            JournalChanges::Changes(slices) => Some(slices.len()),
+            JournalChanges::Lost => None,
+            JournalChanges::Later => panic!("positions dans le désordre"),
+        };
+        let on_disk = |directory: &Path| crate::disk::store::open(directory, &disk_options(1, 4096)).unwrap();
+        let modes: [(&str, &dyn Fn(&Path) -> Storage); 2] = [("mémoire", &memory), ("disque", &on_disk)];
+        for (mode, open) in modes {
+            let dir = TempDir::new("positions-perdues");
+            let storage = open(&dir.0);
+            let recorder = Arc::new(Recorder::default());
+            storage.set_commit_observer(Some(Arc::clone(&recorder) as Arc<dyn CommitObserver>));
+            let states: Vec<JournalState> = (1..=4).map(|n| commit(&storage, n)).collect();
+            let last = states[3];
+            assert_eq!(states[0].position.file, last.position.file, "{mode} : un seul fichier de journal");
+            assert_eq!(links(&storage, &states[0], &last), Some(3), "{mode}");
+            // Le fichier du journal se synchronise à la demande ; pas celui qui n'existe pas.
+            storage.sync_journal(&last.position).unwrap();
+            assert!(storage.sync_journal(&JournalPosition { file: last.position.file + 7, ..last.position }).is_err(), "{mode}");
+
+            // Un octet altéré dans l'enregistrement qui mène du deuxième état au troisième :
+            // le journal ne relie plus ce qui le précède à ce qui le suit.
+            let path = dir.0.join(crate::persist::wal_name(last.position.file));
+            let intact = std::fs::read(&path).unwrap();
+            let mut damaged = intact.clone();
+            damaged[(states[1].position.offset + states[2].position.offset) as usize / 2] ^= 0x40;
+            std::fs::write(&path, &damaged).unwrap();
+            assert_eq!(links(&storage, &states[0], &last), None, "{mode}");
+            assert_eq!(links(&storage, &states[1], &last), None, "{mode}");
+            assert_eq!(links(&storage, &states[0], &states[1]), Some(1), "{mode}");
+            assert_eq!(links(&storage, &states[2], &last), Some(1), "{mode}");
+            std::fs::write(&path, &intact).unwrap();
+            assert_eq!(links(&storage, &states[0], &last), Some(3), "{mode}");
+            // Un journal tronqué, puis retiré.
+            std::fs::write(&path, &intact[..states[2].position.offset as usize + 3]).unwrap();
+            assert_eq!(links(&storage, &states[0], &last), None, "{mode}");
+            assert_eq!(links(&storage, &states[0], &states[2]), Some(2), "{mode}");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(links(&storage, &states[0], &states[2]), None, "{mode}");
+            assert_eq!(links(&storage, &last, &last), Some(0), "{mode} : même position, rien à lire");
+            assert!(storage.sync_journal(&last.position).is_err(), "{mode}");
+            std::fs::write(&path, &intact).unwrap();
+            assert_eq!(links(&storage, &states[0], &last), Some(3), "{mode}");
+
+            // Un point de contrôle demandé est annoncé, et périme toutes les positions.
+            let announced = recorder.published.load(Ordering::Relaxed);
+            assert_eq!(announced, 4, "{mode}");
+            assert!(storage.checkpoint().unwrap());
+            assert_eq!(recorder.published.load(Ordering::Relaxed), announced + 1, "{mode} : point de contrôle annoncé");
+            let after = state_of(&storage);
+            assert!(after.position.file > last.position.file, "{mode}");
+            for state in &states {
+                assert!(!after.covers(&state.position), "{mode}");
+                assert_eq!(links(&storage, state, &after), None, "{mode}");
+                assert_eq!(storage.journal_distance(&state.position, &after), None, "{mode}");
+            }
+        }
+
+        // Mode mémoire : le point de contrôle qu'une validation entraîne d'elle-même, quand
+        // le journal a assez grossi, périme les positions de la même façon — la validation
+        // n'est annoncée qu'une fois.
+        let dir = TempDir::new("positions-perdues-seul");
+        let storage = crate::persist::open(&dir.0, PersistOptions { sync: false, checkpoint_wal_bytes: 200 }).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        storage.set_commit_observer(Some(Arc::clone(&recorder) as Arc<dyn CommitObserver>));
+        let mut states = vec![state_of(&storage)];
+        while states[states.len() - 1].position.file == states[0].position.file {
+            assert!(states.len() < 50, "aucun point de contrôle en cinquante validations");
+            // Jusque-là, le journal relie tous les états.
+            assert_eq!(links(&storage, &states[0], &states[states.len() - 1]), Some(states.len() - 1));
+            states.push(commit(&storage, states.len()));
+        }
+        let commits = states.len() - 1;
+        assert!(commits > 2, "point de contrôle dès la validation {commits}");
+        assert_eq!(recorder.published.load(Ordering::Relaxed), commits);
+        let after = states[commits];
+        assert_eq!((after.position.offset, after.origin), (WAL_HEADER_LEN, after.position.file));
+        for state in &states[..commits] {
+            assert!(!after.covers(&state.position));
+            assert_eq!(links(&storage, state, &after), None);
+            assert_eq!(storage.journal_distance(&state.position, &after), None);
+        }
+        // La transaction qui l'a entraîné est dans le point de contrôle.
+        assert_eq!(storage.snapshot().state().len(), commits);
+        drop(storage);
+        let storage = memory(&dir.0);
+        assert_eq!((storage.snapshot().state().len(), state_of(&storage)), (commits, after));
     }
 
     #[test]

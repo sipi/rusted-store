@@ -89,8 +89,9 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 
 static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
-/// Poursuit le calcul d'un CRC (valeur interne, initialisée à `!0`).
-pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+/// Poursuit le calcul d'un CRC (valeur interne, initialisée à `!0`) : le CRC de ce qui a
+/// été présenté par morceaux est le complément de la valeur finale ([`crc32`]).
+pub fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;

@@ -446,6 +446,22 @@ impl Storage {
         JournalChanges::Changes(changes)
     }
 
+    /// Nombre d'octets que le journal a reçus de la position `from` à l'état `to` : la
+    /// mesure de ce qu'il faudrait relire pour passer de l'une à l'autre. `None` si le
+    /// journal ne couvre plus la position. Les positions ne sont pas vérifiées.
+    pub fn journal_distance(&self, from: &JournalPosition, to: &JournalState) -> Option<u64> {
+        let files = self.journal_files.as_ref()?;
+        if !to.covers(from) {
+            return None;
+        }
+        let mut distance = to.position.offset;
+        for file in from.file..to.position.file {
+            let path = files.directory.join(crate::persist::wal_name(file));
+            distance += std::fs::metadata(path).ok()?.len();
+        }
+        distance.checked_sub(from.offset)
+    }
+
     /// Installe l'observateur des transactions validées (un seul à la fois). Attend la
     /// fin de la transaction en cours : il observe toutes celles qui s'ouvrent ensuite.
     pub fn set_commit_observer(&self, observer: Option<Arc<dyn CommitObserver>>) {
