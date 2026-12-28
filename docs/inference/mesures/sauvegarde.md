@@ -36,11 +36,11 @@ celui qui les a recalculés — triplets explicites et déduits —, par une emp
 Ces mesures ont été relevées sur le code du commit `1be03df`, en une campagne ; les deux commits de code qui
 l'ont suivi dans cette étape ajoutent un essai, et un contrôle avant l'écriture d'un fichier — la lecture
 d'un booléen. La mesure « 1 université, mode disque » a été relevée à part, après les autres : sa première
-exécution a échoué — « le serveur ne répond pas » —, à un moment où la machine de mesure avait été suspendue
-une demi-heure ; la cause n'a pas été établie autrement. Rejouée cinq fois de suite, la mesure a abouti cinq
-fois, avec les mêmes triplets et des durées voisines ; le rapport est celui de la première de ces cinq
-exécutions. Aucune mesure n'a sollicité un disque lent : le jeu de données et ses fichiers tiennent dans la
-mémoire de la machine.
+exécution a échoué — « le serveur ne répond pas » —, à un moment où la machine de mesure avait été
+suspendue ; la cause n'a pas été établie autrement. Rejouée cinq fois de suite, la mesure a abouti cinq fois,
+avec les mêmes triplets et des durées voisines ; le rapport est celui de la première de ces cinq exécutions.
+Aucune mesure n'a sollicité un disque lent : le jeu de données et ses fichiers tiennent dans la mémoire de la
+machine.
 
 ## 1 université(s), mode memory
 

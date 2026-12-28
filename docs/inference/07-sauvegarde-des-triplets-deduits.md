@@ -621,19 +621,31 @@ mêmes 420 953 triplets sous `rdfs` et 359 270 sous `rhodf` à une université, 
 ### Sans inférence
 
 `bench/compare_bench.py`, l'exécutable de `main` avant cette étape (`6a3c8c6`) contre celui de la branche,
-sans inférence, 25 exécutions de chacun : chaque mode de stockage est comparé deux fois. Rapport :
+sans inférence, 25 exécutions de chacun : chaque mode de stockage est comparé deux fois. Puis, parce que
+25 exécutions ne départagent pas des écarts de quelques pour cent, le banc entier repris sur 100 exécutions de
+chacun, dans chaque mode, avec un intervalle de confiance à 95 % pour chaque rapport. Rapport :
 [`mesures/sans-inference-sauvegarde.md`](mesures/sans-inference-sauvegarde.md).
 
 - **Une comparaison sur quatre dépasse le seuil de 10 %**, sur une mesure : l'ouverture d'un magasin en mode
   disque après optimisation, 345 µs contre 309 (+12 %, étendues recouvrantes), pour un objectif de 200 ms. La
-  seconde comparaison du même mode la donne à 300 µs contre 298. Reprise à part, sur 200 exécutions de chaque
-  exécutable : 328,7 µs contre 324,6, soit un rapport de 1,013, dans un intervalle de confiance à 95 % de
-  0,957 à 1,054. Le dépassement n'est pas confirmé ; il est tenu pour du bruit.
+  seconde comparaison du même mode la donne à 300 µs contre 298 ; une reprise à part, sur 200 exécutions de
+  chaque exécutable, à un rapport de 1,013 (de 0,957 à 1,054) ; la reprise du banc entier, à 0,951 (de 0,898
+  à 0,998). Le dépassement n'est pas confirmé ; il est tenu pour du bruit.
 - Les autres mesures porteuses d'un objectif restent à moins de 5 % dans les quatre comparaisons. Le parcours
-  de tous les triplets en mode mémoire est mesuré 4 à 5 % plus lent les deux fois, étendues recouvrantes,
-  dans un code que cette étape ne modifie pas ; la cause n'a pas été recherchée.
-- La transaction d'un triplet, que l'observateur des validations aurait pu ralentir, est égale à 3 % près —
-  en mémoire, journalisée sans synchronisation, ou synchronisée en mode disque.
+  de tous les triplets en mode mémoire y est mesuré 4 à 5 % plus lent les deux fois ; la reprise ne le
+  confirme pas (0,985, de 0,955 à 1,045).
+- **Sur 100 exécutions, rien n'est plus lent en mode mémoire** — aucun rapport au-dessus de 1,015 — ; **en
+  mode disque, deux mesures le sont de 2 à 3 %**, intervalle excluant l'égalité : le chargement N-Triples, de
+  2,3 % (de 1,011 à 1,036), et un tri, de 2,6 % (de 1,011 à 1,040). Le parcours de tous les triplets y est 9 %
+  plus rapide (de 0,888 à 0,941). La cause de ces écarts n'a pas été identifiée : le tri et le parcours ne
+  passent par aucun code que cette étape modifie, et le chargement n'y gagne que des opérations en temps
+  constant par transaction. Des écarts dans les deux sens, jusqu'à 9 % dans un code inchangé, font penser au
+  placement du code dans l'exécutable ; cette hypothèse n'a pas été vérifiée.
+- La prise d'un instantané, qui porte désormais la position du journal, coûte une demi-nanoseconde à une
+  nanoseconde de plus : 33,5 ns contre 33,0 en mode mémoire, 34 contre 33 en mode disque.
+- La transaction d'un triplet, que l'observateur des validations aurait pu ralentir, est inchangée — en
+  mémoire, journalisée sans synchronisation, ou synchronisée en mode disque : égale à 3 % près dans les
+  quatre comparaisons, rapports de 0,981 à 1,004 dans la reprise.
 
 Les 483 tests d'avant cette étape passent toujours, parmi les 544 d'aujourd'hui — un seul a été retouché
 ([I7.8](#i78-bilan-des-critères-dacceptation)) —, et les suites du W3C donnent le même décompte (2800 réussis,
@@ -648,7 +660,7 @@ Les 483 tests d'avant cette étape passent toujours, parmi les 544 d'aujourd'hui
 | CA-INF-19 | Fichiers douteux jamais crus | ✅ dix façons d'abîmer ou de substituer un fichier, appliquées aux fichiers des trois régimes ; fichier en avance sur le journal ; fichier que le journal ne relie plus ; un octet altéré à chaque place d'un fichier, tour à tour : chaque fois la réponse du recalcul, puis des fichiers refaits |
 | CA-INF-20 | Tests du W3C et scénarios de l'étape précédente, sous les deux moteurs | ✅ 2800 réussis, 0 échec, 30 ignorés dans chaque mode de stockage ; les 25 scénarios de l'étape précédente, deux modes, deux moteurs : 100 réussis. **Un scénario a été retouché**, `ordinary_writes_never_recompute`, en deux endroits. Il affirmait qu'avant la requête qui suit une écriture, les triplets déduits datent encore de l'état précédent : en mode disque, sous les réglages d'essai, l'écriture tronque le journal et les met à jour aussitôt (I7.4), et l'affirmation admet désormais les deux cas. Il comparait d'un bloc tous les compteurs d'activité : celui des fichiers écrits bouge à chaque troncature, et la comparaison porte désormais sur les fermetures calculées, mises à jour et abandonnées — plus une affirmation nouvelle, que rien n'est relu. Ce qu'il vérifie des réponses et de l'absence de recalcul n'a pas changé |
 | CA-INF-21 | Mutations | ✅ 265 mutations, toutes détectées, dont les 11 de cette étape |
-| CA-INF-22 | Sans inférence, rien ne change | ✅ aucun des 483 tests d'avant n'a été retiré, un seul retouché (CA-INF-20), tous passent ; même décompte du W3C ; au banc, une mesure du mode disque dépasse le seuil de 10 % dans une comparaison sur quatre (+12 %, étendues recouvrantes), ce que ni la seconde comparaison ni une reprise sur 200 exécutions ne confirment (rapport 1,013, de 0,957 à 1,054) ; les autres mesures porteuses d'un objectif restent à moins de 5 % ([I7.7](#sans-inférence)) |
+| CA-INF-22 | Sans inférence, rien ne change | ✅ aucun des 483 tests d'avant n'a été retiré, un seul retouché (CA-INF-20), tous passent ; même décompte du W3C ; au banc, une mesure du mode disque dépasse le seuil de 10 % dans une comparaison sur quatre (+12 %, étendues recouvrantes), ce que ni la seconde comparaison ni deux reprises, sur 200 puis 100 exécutions, ne confirment (rapports de 1,013 et de 0,951) ; les autres mesures porteuses d'un objectif restent à moins de 5 %. Sur 100 exécutions : rien de plus lent en mode mémoire ; en mode disque, le chargement et un tri plus lents de 2 à 3 %, le parcours de tous les triplets plus rapide de 9 %, sans cause identifiée ([I7.7](#sans-inférence)) |
 | CA-INF-23 | Gain mesuré et publié, avec les cas sans gain ; mêmes triplets à l'échelle | ✅ [I7.7](#i77-mesures), [`mesures/sauvegarde.md`](mesures/sauvegarde.md) ; à vingt universités, mêmes 3 911 654 triplets sous `rdfs` et 3 437 689 sous `rhodf`, relus ou recalculés, dans les deux modes |
 
 ## I7.9 Ce qui reste
@@ -680,3 +692,9 @@ Les 483 tests d'avant cette étape passent toujours, parmi les 544 d'aujourd'hui
 - Les compteurs (`Store::entailment_activity` : fermetures calculées, mises à jour, relues, fichiers écrits)
   ne sont toujours pas exposés par le serveur.
 - Aucune mesure n'a sollicité un disque lent, ni un jeu de données plus grand que la mémoire.
+- **Le seuil du banc comparatif se franchit par hasard.** `bench/compare_bench.py` compare des médianes de
+  25 exécutions à un seuil de 10 % : une mesure d'un tiers de milliseconde, relevée une fois par exécution,
+  l'a franchi dans une comparaison sur quatre sans que rien l'explique, et des écarts de 5 % n'y sont pas
+  départagés (I7.7). L'outil gagnerait à donner un intervalle de confiance, comme la reprise sur
+  100 exécutions de cette étape, dont le script n'est pas versé au dépôt ; et les écarts de 2 à 3 % que cette
+  reprise laisse sans cause, en mode disque, restent à expliquer.
