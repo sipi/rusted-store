@@ -96,8 +96,10 @@ def measure(options, log):
             raise SystemExit(f"chargement impossible : {done.stderr}")
         log(f"chargé en {load_seconds:.1f} s")
 
-        # Calcul de la fermeture, à froid, dans un processus par régime.
-        engine = ["--entailment-engine", options.engine] if options.engine else []
+        # Calcul de la fermeture, à froid, dans un processus par régime. Les triplets
+        # déduits ne sont pas sauvegardés : c'est leur calcul qui est mesuré ici, non leur
+        # relecture (voir `restart.py`).
+        engine = ["--entailment-save", "off"] + (["--entailment-engine", options.engine] if options.engine else [])
         closures = {}
         for regime in REGIMES[1:]:
             done, seconds = run(

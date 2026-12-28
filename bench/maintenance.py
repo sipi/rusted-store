@@ -12,8 +12,12 @@ Sont relevés, par moteur et par régime : la durée du premier calcul, puis, po
 écriture, sa durée et celle de la requête qui la suit. À la fin de la suite, les deux
 serveurs doivent rendre les mêmes triplets : le script le vérifie, et échoue sinon.
 
-    python3 bench/maintenance.py --universities 1 [--storage memory|disk] [--runs 3]
+    python3 bench/maintenance.py --universities 1 [--storage memory|disk] [--runs 3] [--save on|off]
                                  [--report fichier.md] [--binary target/release/rusted]
+
+Sous le moteur incrémental, le serveur sauvegarde ses triplets déduits dans le dossier du
+magasin, comme il le fait par défaut ; `--save off` l'en empêche, pour mesurer la tenue à
+jour seule (la sauvegarde elle-même se mesure avec `restart.py`).
 
 Bibliothèque standard seulement. Les durées dépendent de la machine : le rapport la décrit.
 """
@@ -105,14 +109,15 @@ def digest(port, regime, timeout=3600):
 class Server:
     """Un serveur rusted sur une copie du magasin, sous un moteur d'inférence."""
 
-    def __init__(self, binary, source, engine, memory):
+    def __init__(self, binary, source, engine, memory, save="on"):
         self.directory = tempfile.mkdtemp(prefix="rusted-maintenance-")
         self.store = os.path.join(self.directory, "store")
         shutil.copytree(source, self.store)
         self.port = inference.free_port()
         self.process = subprocess.Popen(
             [binary, "serve", "--location", self.store, "--bind", f"127.0.0.1:{self.port}", "--timeout", "0",
-             "--memory-limit", "0", "--entailment-memory", memory, "--entailment-engine", engine, "--no-sync"],
+             "--memory-limit", "0", "--entailment-memory", memory, "--entailment-engine", engine,
+             "--entailment-save", save, "--no-sync"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         deadline = time.time() + 120
@@ -133,11 +138,11 @@ class Server:
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
-def series(binary, source, engine, regime, memory):
+def series(binary, source, engine, regime, memory, save="on"):
     """Joue la suite d'écritures sous un moteur et un régime. Renvoie la durée de la première
     requête, puis, par écriture, (durée de l'écriture, durée de la requête suivante), la durée
     de la requête sans écriture, l'empreinte finale et la mémoire résidente du serveur."""
-    server = Server(binary, source, engine, memory)
+    server = Server(binary, source, engine, memory, save)
     try:
         _, first = inference.query(server.port, PERSONS, regime, 3600)
         steady = statistics.median(inference.query(server.port, PERSONS, regime, 3600)[1] for _ in range(5))
@@ -172,7 +177,7 @@ def measure(options, log):
         results = {}
         for regime in REGIMES:
             for engine in ENGINES:
-                runs = [series(binary, store, engine, regime, options.memory) for _ in range(options.runs)]
+                runs = [series(binary, store, engine, regime, options.memory, options.save) for _ in range(options.runs)]
                 digests = {run["digest"] for run in runs}
                 if len(digests) != 1:
                     raise SystemExit(f"{engine}, {regime} : les exécutions ne rendent pas les mêmes triplets")
@@ -214,7 +219,8 @@ def report(options, measures):
         f"## {options.universities} université(s), mode {options.storage}",
         "",
         f"Machine : {inference.machine()}. {inference.spaced(measures['triples'])} triplets explicites. "
-        f"Durées médianes sur {options.runs} exécution(s) de la suite, chacune sur une copie neuve du magasin.",
+        f"Durées médianes sur {options.runs} exécution(s) de la suite, chacune sur une copie neuve du magasin."
+        + ("" if options.save == "on" else " Triplets déduits non sauvegardés (`--entailment-save off`)."),
         "",
         "### Premier calcul, et requête sans écriture",
         "",
@@ -260,6 +266,10 @@ def main(argv=None):
     parser.add_argument("--storage", choices=["memory", "disk"], default="memory")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--memory", default="3G", help="plafond de la mémoire des triplets déduits")
+    parser.add_argument(
+        "--save", choices=["on", "off"], default="on",
+        help="sauvegarde des triplets déduits dans le dossier du magasin (par défaut : on, comme l'exécutable)",
+    )
     parser.add_argument("--binary", default="target/release/rusted")
     parser.add_argument("--report", help="fichier Markdown à compléter (par défaut : la sortie standard)")
     options = parser.parse_args(argv)

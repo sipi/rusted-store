@@ -321,7 +321,7 @@ brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise 
 
 ## Mesurer l'inférence
 
-Deux scripts, hors du banc comparatif — Oxigraph, la référence, n'a pas d'inférence (voir
+Trois scripts de mesure et un générateur, hors du banc comparatif — Oxigraph, la référence, n'a pas d'inférence (voir
 [`docs/inference/`](../docs/inference/05-planification.md#i55-mesures)).
 
 **Jeu de type LUBM** (`lubm.py`). Des universités synthétiques à la manière du *Lehigh University
@@ -337,7 +337,8 @@ python3 bench/lubm.py --universities 5 --output lubm.nt
 
 **Coût de l'inférence** (`inference.py`). Charge le jeu, puis relève : sous chaque régime, le nombre de
 triplets déduits, les tours du point fixe, la durée du calcul et sa mémoire (par `rusted query
---entailment-stats`, dans un processus neuf) ; puis, par un serveur qui garde les fermetures, le nombre de
+--entailment-stats --entailment-save off`, dans un processus neuf : c'est le calcul qui est mesuré, non la
+relecture d'une sauvegarde) ; puis, par un serveur qui garde les fermetures, le nombre de
 réponses et la durée médiane de chaque requête sans inférence, sous `rdfs` et sous `rhodf`.
 
 ```sh
@@ -366,7 +367,30 @@ python3 bench/maintenance.py --universities 1
 python3 bench/maintenance.py --universities 5 --runs 3 --storage disk --report rapport.md
 ```
 
-Rapport versionné : [`docs/inference/mesures/maintenance.md`](../docs/inference/mesures/maintenance.md).
+Rapport versionné : [`docs/inference/mesures/maintenance.md`](../docs/inference/mesures/maintenance.md). Le
+serveur du moteur incrémental sauvegarde ses triplets déduits, comme il le fait par défaut ; `--save off` l'en
+empêche, pour mesurer la tenue à jour seule.
+
+**Sauvegarde des triplets déduits** (`restart.py`). Deux volets, sous `rdfs` et sous `rhodf`. *Commandes* :
+`rusted query` dans un processus neuf — sans inférence ; premier calcul, sauvegarde désactivée puis active ;
+relecture — puis `rusted checkpoint`, sans et avec fichiers de triplets déduits. *Serveur* : vingt écritures
+de 6 000 triplets qu'aucune requête sous inférence ne sépare, un arrêt brutal (SIGKILL), un redémarrage ;
+sauvegarde désactivée, puis active. Le rapport donne la durée des écritures et le nombre de réécritures du
+fichier, le délai avant que le serveur redémarré réponde, la part de la relecture, et la durée de sa première
+requête sous inférence.
+
+C'est aussi un contrôle de justesse : après le redémarrage, tout ce que rendent le serveur qui a relu ses
+triplets déduits et celui qui les a recalculés est comparé, par la même empreinte que ci-dessus, et le script
+échoue au premier écart. Le travail `tenue` des campagnes de l'intégration continue le joue ainsi, dans les
+deux modes de stockage.
+
+```sh
+python3 bench/restart.py --universities 1
+python3 bench/restart.py --universities 20 --runs 3 --storage disk --storage-memory 16M --report rapport.md
+```
+
+Rapport versionné : [`docs/inference/mesures/sauvegarde.md`](../docs/inference/mesures/sauvegarde.md). Les
+durées n'ont de sens que si la machine n'est pas suspendue pendant la mesure.
 
 ## Vérifier le banc lui-même
 
