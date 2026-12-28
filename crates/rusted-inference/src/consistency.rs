@@ -17,7 +17,7 @@ use crate::datatype::Datatype;
 use crate::graph::Values;
 use crate::regime::Theory;
 use crate::vocab::V;
-use crate::{Source, Term};
+use crate::{Source, Term, Triple};
 
 /// Contradiction constatée.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,6 +104,37 @@ pub fn check(theory: &Theory, sources: &[&dyn Source], values: &dyn Values) -> O
     None
 }
 
+/// Vrai si l'un des faits `new` entre dans une contradiction de typage de la fermeture
+/// formée par `sources`, qui les contient.
+///
+/// Sert quand une fermeture cohérente vient de gagner des faits : si, privée d'eux, elle
+/// n'avait aucune contradiction, [`check`] lui en trouve une si et seulement si cette
+/// fonction répond vrai — toute contradiction tient à un ou deux triplets
+/// `x rdf:type d`, dont l'un au moins est alors nouveau. Elle n'examine que les faits
+/// donnés, au lieu de tous les triplets de typage de la fermeture ; elle ne dit pas
+/// quelle est la contradiction, ce que `check` fait.
+pub fn involves_contradiction(theory: &Theory, sources: &[&dyn Source], values: &dyn Values, new: &[Triple]) -> bool {
+    let rdf_type = theory.vocabulary.get(V::Type);
+    new.iter().any(|&[term, predicate, object]| {
+        if predicate != rdf_type {
+            return false;
+        }
+        let Some(datatype) = theory.datatype_of(object) else { return false };
+        // Un type reconnu rangé parmi les valeurs d'un type reconnu.
+        if theory.datatype_of(term).is_some() {
+            return true;
+        }
+        match values.value_in(term, datatype) {
+            Some(inside) => !inside,
+            // Un terme dont on ne sait pas ce qu'il désigne : il ne peut pas être dans
+            // deux types sans valeur commune. L'autre triplet peut être ancien.
+            None => theory.datatypes.iter().any(|&(other, iri)| {
+                other != datatype && datatype.disjoint(other) && sources.iter().any(|source| source.contains(&[term, rdf_type, iri]))
+            }),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +189,54 @@ mod tests {
         let message = Contradiction::DisjointTypes { term: a, first: Datatype::Integer, second: Datatype::Boolean }
             .message(&|term| table.describe(term));
         assert!(message.contains("<http://example.org/a>") && message.contains("XMLSchema#boolean"), "{message}");
+    }
+
+    /// Sur une fermeture cohérente qui gagne des faits, l'examen des seuls faits
+    /// nouveaux conclut comme l'examen de tout.
+    #[test]
+    fn new_facts_alone_tell_whether_a_closure_became_inconsistent() {
+        let (mut table, theory) = setup(Recognized::base().with(&[Datatype::Integer, Datatype::Boolean]));
+        let ty = theory.vocabulary.get(V::Type);
+        let datatype = |datatype: Datatype| theory.datatype_term(datatype).unwrap();
+        let terms = [
+            table.iri("http://example.org/a"),
+            table.iri("http://example.org/b"),
+            table.literal(&Literal::new_simple("texte")),
+            table.literal(&Literal::new_typed("10", NamedNode::new_unchecked(Datatype::Integer.iri()))),
+            datatype(Datatype::Integer),
+            datatype(Datatype::String),
+        ];
+        let objects = [
+            datatype(Datatype::Integer),
+            datatype(Datatype::Boolean),
+            datatype(Datatype::String),
+            datatype(Datatype::LangString),
+            table.iri("http://example.org/C"),
+        ];
+        let predicates = [ty, table.iri("http://example.org/p")];
+        let mut random = crate::testing::Random::new(2026);
+        let (mut consistent, mut broken) = (0, 0);
+        for _ in 0..4000 {
+            let mut triple = || [*random.pick(&terms), *random.pick(&predicates), *random.pick(&objects)];
+            let old: Vec<Triple> = (0..3).map(|_| triple()).collect();
+            let new: Vec<Triple> = (0..2).map(|_| triple()).collect();
+            let old = TripleSet::from_triples(old);
+            if check(&theory, &[&old], &table).is_some() {
+                continue;
+            }
+            let added = TripleSet::from_triples(new.clone());
+            let sources: [&dyn Source; 2] = [&old, &added];
+            let expected = check(&theory, &sources, &table).is_some();
+            assert_eq!(involves_contradiction(&theory, &sources, &table, &new), expected, "{old:?} + {new:?}");
+            // Les faits anciens, eux, n'entrent dans aucune contradiction entre eux.
+            assert!(!involves_contradiction(&theory, &[&old], &table, &old.iter().collect::<Vec<_>>()));
+            if expected {
+                broken += 1;
+            } else {
+                consistent += 1;
+            }
+        }
+        assert!(consistent > 500 && broken > 500, "{consistent} cohérentes, {broken} incohérentes");
     }
 
     #[test]
