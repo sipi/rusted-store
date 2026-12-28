@@ -19,7 +19,7 @@
 //! magasin synchronise son journal, puis renommé. Ce n'est jamais qu'une copie de ce qui
 //! se recalcule : un fichier absent, altéré, périmé ou étranger est ignoré, et la
 //! fermeture est recalculée. Les règles qui décident d'écrire et de relire sont dans
-//! [`crate::Inference`].
+//! [`crate::closures::Inference`].
 
 use rusted_sparql::{Closure, ClosureKey, Entailment};
 use rusted_storage::persist::crc32_update;
