@@ -516,6 +516,14 @@ impl InferenceCache {
     fn journal_end(&self) -> u64 {
         self.journal_start + self.journal.len() as u64
     }
+
+    /// Retire du journal sa transaction la plus ancienne : il part de l'état suivant.
+    fn forget_oldest_commit(&mut self) {
+        if let Some(oldest) = self.journal.pop_front() {
+            self.journal_weight -= oldest.iter().map(change_weight).sum::<usize>();
+            self.journal_start += 1;
+        }
+    }
 }
 
 impl Inference {
@@ -576,14 +584,21 @@ impl CommitObserver for Inference {
         // Le journal est borné : il oublie d'abord ses transactions les plus anciennes, et
         // avec elles les fermetures qui en auraient eu besoin.
         while cache.journal_weight > self.journal_quads || cache.journal.len() > self.journal_commits {
-            let Some(oldest) = cache.journal.pop_front() else { break };
-            cache.journal_weight -= oldest.iter().map(change_weight).sum::<usize>();
-            cache.journal_start += 1;
+            cache.forget_oldest_commit();
         }
         let start = cache.journal_start;
         cache.closures.retain(|_, (known, _)| *known >= start);
-        if cache.closures.is_empty() {
-            cache.restart_journal(version);
+        // Il ne retient rien non plus de ce qui précède l'état de la plus ancienne
+        // fermeture : une fermeture ne se met à jour que vers des états plus récents.
+        let states = cache.closures.values().map(|(known, _)| *known);
+        let oldest = if inference::mutation::is("cache:journal-trimmed-too-far") { states.max() } else { states.min() };
+        match oldest {
+            Some(oldest) => {
+                while cache.journal_start < oldest && !cache.journal.is_empty() {
+                    cache.forget_oldest_commit();
+                }
+            }
+            None => cache.restart_journal(version),
         }
     }
 }
@@ -641,11 +656,13 @@ impl ClosureCache for SnapshotCache<'_> {
         let cache = self.inference.lock();
         let (known, closure) = cache.closures.get(key)?;
         // Le journal doit couvrir tout l'intervalle, de l'état de la fermeture à celui
-        // de la requête.
-        if *known >= self.version || *known < cache.journal_start || self.version > cache.journal_end() {
+        // de la requête. Une fermeture peut être plus ancienne que lui : celle qu'une
+        // requête attardée sur un état ancien a déposée depuis la dernière validation.
+        let reached = *known >= cache.journal_start || inference::mutation::is("cache:journal-start-ignored");
+        if *known >= self.version || !reached || self.version > cache.journal_end() {
             return None;
         }
-        let from = (*known - cache.journal_start) as usize;
+        let from = known.saturating_sub(cache.journal_start) as usize;
         let to = (self.version - cache.journal_start) as usize;
         Some(Earlier { closure: Arc::clone(closure), changes: cache.journal.range(from..to).cloned().collect() })
     }
@@ -1544,6 +1561,86 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert!(store.inference.lock().journal.is_empty(), "le journal garde des transactions pour personne");
         assert_eq!(members(&store, None), 8);
         assert_eq!(activity(&store), (2, 1, 0));
+    }
+
+    #[test]
+    fn the_journal_keeps_only_what_a_closure_may_still_need() {
+        let store = store(1000, 100);
+        assert_eq!(members(&store, None), 1);
+        // Une écriture, une requête, et ainsi de suite : la fermeture suit, et le journal
+        // ne retient jamais que la dernière transaction.
+        for round in 1..=6 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+            let cache = store.inference.lock();
+            assert_eq!((cache.journal.len(), cache.journal_weight), (1, 1), "tour {round}");
+            drop(cache);
+            assert_eq!(members(&store, None), 1 + round);
+        }
+        assert_eq!(activity(&store), (1, 6, 0));
+        // Sans requête, il retient tout depuis l'état de la fermeture…
+        for round in 7..=9 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C . ex:b{round} rdf:type ex:C"));
+        }
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_weight), (3, 6));
+        drop(cache);
+        // … et une seconde fermeture, plus récente, n'y change rien.
+        insert(&store, "GRAPH ex:g { ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C }");
+        assert_eq!(members(&store, Some("g")), 1);
+        insert(&store, "ex:a10 rdf:type ex:C");
+        assert_eq!(store.inference.lock().journal.len(), 5);
+        // La plus ancienne rattrape l'autre : le journal repart de la moins avancée des deux.
+        assert_eq!(members(&store, None), 14);
+        insert(&store, "ex:a11 rdf:type ex:C");
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_weight), (2, 2));
+        drop(cache);
+        assert_eq!((members(&store, None), members(&store, Some("g"))), (15, 1));
+        assert_eq!(activity(&store), (2, 8, 0));
+    }
+
+    #[test]
+    fn a_closure_older_than_the_journal_is_computed_again() {
+        let store = store(1000, 100);
+        let named = |text: &str| insert(&store, &format!("GRAPH ex:g {{ {text} }}"));
+        named("ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C");
+        assert_eq!(members(&store, None), 1);
+        let default_graph = store.inference.lock().closures.keys().next().cloned().expect("fermeture du graphe par défaut");
+        assert_eq!(members(&store, Some("g")), 1);
+        // Une requête attardée : elle a calculé la fermeture du graphe nommé pour l'état
+        // qu'elle lit, et ne l'a pas encore déposée.
+        let late = SnapshotCache { inference: &store.inference, version: store.storage.snapshot().version() };
+        let (key, closure) = {
+            let mut cache = store.inference.lock();
+            let key = cache.closures.keys().find(|key| **key != default_graph).cloned().expect("fermeture du graphe nommé");
+            let (known, closure) = cache.closures.remove(&key).unwrap();
+            assert_eq!(known, late.version);
+            (key, closure)
+        };
+        // Pendant ce temps le magasin avance, et la fermeture du graphe par défaut avec
+        // lui : le journal ne retient que ce dont elle a encore besoin.
+        named("ex:g1 rdf:type ex:C");
+        assert_eq!(members(&store, None), 1);
+        insert(&store, "ex:a1 rdf:type ex:C");
+        assert_eq!(members(&store, None), 2);
+        insert(&store, "ex:a2 rdf:type ex:C");
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_start), (1, late.version + 2));
+        drop(cache);
+        // La requête attardée dépose enfin sa fermeture : elle vaut pour son état, que le
+        // journal a quitté.
+        assert!(Arc::ptr_eq(&late.insert(key.clone(), Arc::clone(&closure)), &closure));
+        assert!(late.get(&key).is_some_and(|kept| Arc::ptr_eq(&kept, &closure)));
+        assert!(late.earlier(&key).is_none());
+        // Une requête sur l'état courant ne peut pas la mettre à jour : il y manquerait
+        // ex:g1, que le journal a oublié. Elle la recalcule.
+        let before = activity(&store);
+        assert_eq!(members(&store, Some("g")), 2);
+        assert_eq!(activity(&store), (before.0 + 1, before.1, before.2));
+        // La fermeture périmée a cédé la place ; tout rentre dans l'ordre.
+        named("ex:g2 rdf:type ex:C");
+        assert_eq!((members(&store, Some("g")), members(&store, None)), (3, 3));
+        assert_eq!(activity(&store), (before.0 + 1, before.1 + 2, before.2));
     }
 
     #[test]
