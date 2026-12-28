@@ -9,6 +9,8 @@ use rusted_store::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod saved;
+
 const PREFIXES: &str = "PREFIX ex: <http://example.org/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -1027,28 +1029,40 @@ fn ordinary_writes_never_recompute() {
     ];
     for (round, (text, expected)) in steps.into_iter().enumerate() {
         store.update(&format!("{PREFIXES}{text}")).unwrap();
-        // Avant la requête, les fermetures gardées datent de l'état précédent.
-        let stale = store.entailment_stats();
-        assert!(stale.iter().all(|closure| !closure.current && closure.updates == round), "{text} : {stale:?}");
+        // Avant la requête, les fermetures gardées datent de l'état précédent. Sauf si
+        // l'écriture a tronqué le journal d'un magasin durable — en mode disque, sous les
+        // réglages d'essai, presque toujours — : elles ont alors été portées à l'état
+        // courant dans la foulée, pour que leurs fichiers le soient (voir `saved`).
+        let before = store.entailment_stats();
+        let stale = before.iter().all(|closure| !closure.current && closure.updates == round);
+        let carried = before.iter().all(|closure| closure.current && closure.updates == round + 1);
+        assert!(stale || (carried && super::on_disk()), "{text} : {before:?}");
         assert_eq!(count(&store, Entailment::Rdfs, types), expected, "{text}");
         assert_eq!(count(&store, Entailment::RhoDf, types), expected, "{text}");
         let fresh = store.entailment_stats();
         assert!(fresh.iter().all(|closure| closure.current && closure.updates == round + 1), "{text} : {fresh:?}");
     }
-    let activity = store.entailment_activity();
-    assert_eq!((activity.computed, activity.updated, activity.abandoned), (computed, 12, 0));
+    // Ce que les triplets déduits ont coûté : fermetures calculées, mises à jour,
+    // abandonnées. (Dans un magasin durable, le compte des fichiers écrits bouge, lui,
+    // dès que le journal du magasin est tronqué : voir `saved`.)
+    let effort = || {
+        let activity = store.entailment_activity();
+        (activity.computed, activity.updated, activity.abandoned)
+    };
+    let activity = effort();
+    assert_eq!(activity, (computed, 12, 0));
     // Une écriture qui ne touche pas le graphe interrogé ne coûte rien : la fermeture
     // vaut telle quelle pour le nouvel état.
     store.update(&format!("{PREFIXES}INSERT DATA {{ GRAPH ex:ailleurs {{ ex:a rdf:type ex:C }} }}")).unwrap();
     assert_eq!(count(&store, Entailment::Rdfs, types), 0);
-    assert_eq!(store.entailment_activity(), activity);
+    assert_eq!(effort(), activity);
     // Pas davantage une transaction qui ne change que la forme du stockage.
     let everything = rows(&store, Entailment::RhoDf, "SELECT * WHERE { ?s ?p ?o }");
     store.optimize().unwrap();
     store.checkpoint().unwrap();
     assert_eq!(count(&store, Entailment::Rdfs, types), 0);
     assert_eq!(rows(&store, Entailment::RhoDf, "SELECT * WHERE { ?s ?p ?o }"), everything);
-    assert_eq!(store.entailment_activity(), activity);
+    assert_eq!(effort(), activity);
     assert!(store.entailment_stats().iter().all(|closure| closure.current));
     // Les clauses WHERE des mises à jour lisent les mêmes fermetures, mises à jour pour
     // l'état de travail de la transaction, sans rien recalculer non plus.
@@ -1065,8 +1079,8 @@ fn ordinary_writes_never_recompute() {
         .unwrap();
     assert_eq!(rows(&store, Entailment::Simple, "SELECT ?x WHERE { ?x ex:revu true }"), ["ex:i"]);
     let after = store.entailment_activity();
-    assert_eq!((after.computed, after.abandoned), (computed, 0), "{after:?}");
-    assert!(after.updated > activity.updated);
+    assert_eq!((after.computed, after.abandoned, after.reloaded), (computed, 0, 0), "{after:?}");
+    assert!(after.updated > activity.1);
 }
 
 /// Ce que la mise à jour ne sait pas faire, elle le laisse au calcul complet : un

@@ -32,6 +32,17 @@ fn open_with(path: &Path, options: StoreOptions) -> Result<Store, Error> {
     Ok(Store::from_storage(rusted_storage::open_on_disk(path, &DiskOptions::tiny())?, options))
 }
 
+/// Magasin durable du répertoire `path`, sous les réglages de stockage de l'exécutable
+/// et le plus petit budget : les transactions y sont journalisées, et les fichiers
+/// d'index ne changent qu'après des milliers d'écritures — sous les réglages d'essai,
+/// ils changent presque à chacune.
+fn open_standard(path: &Path, options: StoreOptions) -> Result<Store, Error> {
+    Store::open_with(
+        path,
+        StoreOptions { sync: false, storage: Some(MODE), storage_memory: rusted_store::MIN_STORAGE_MEMORY, ..options },
+    )
+}
+
 /// Les réglages d'essai ne sont pas un vain mot : douze triplets suffisent à créer des
 /// fichiers d'index sur plusieurs niveaux, et les lectures passent par le cache.
 #[test]

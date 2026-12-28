@@ -103,6 +103,17 @@ mod enabled {
         "maintain:stated-axiom-lost",
         "maintain:axioms-not-withdrawn",
         "maintain:axioms-not-added",
+        // Sauvegarde des fermetures.
+        "save:always",
+        "save:never",
+        "save:not-at-checkpoint",
+        "save:lineage-not-checked",
+        "save:later-file-replaced",
+        "save:key-not-checked",
+        "save:theory-not-checked",
+        "save:position-not-checked",
+        "save:journal-not-replayed",
+        "save:checksum-not-checked",
     ];
 
     fn regime_name(regime: Regime) -> &'static str {

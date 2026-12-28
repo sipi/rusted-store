@@ -25,7 +25,10 @@
 //! ## Inférence
 //!
 //! Sur option, une requête trouve aussi les triplets qui découlent du graphe selon RDFS
-//! (voir [`Entailment`] et `docs/inference/`) ; ils ne sont jamais stockés.
+//! (voir [`Entailment`] et `docs/inference/`). Ils ne font pas partie des données : ils
+//! sont calculés à la demande, gardés en mémoire, tenus à jour au fil des écritures et,
+//! dans un magasin durable, sauvegardés à côté de lui pour le redémarrage suivant
+//! ([`StoreOptions::entailment_save`]).
 //!
 //! ```
 //! use rusted_store::{Entailment, QueryOptions, QueryResults, RdfFormat, Store};
@@ -49,6 +52,7 @@
 
 mod loader;
 pub mod remote;
+mod saved;
 
 pub use rusted_io::{RdfFormat, SyntaxError};
 pub use rusted_model::{BlankNode, Direction, GraphName, Literal, NamedNode, Quad, Subject, Term, Triple};
@@ -68,14 +72,17 @@ use rusted_sparql::{
     Budget, Closure, ClosureCache, ClosureKey, CollectSink, Earlier, EntailmentOptions, GraphResultsWriter, ResultsWriter,
 };
 use rusted_storage::{
-    BlankNodeMap, Change, CommitObserver, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, Storage, TermDict,
+    BlankNodeMap, Change, CommitObserver, DiskOptions, GraphSelector, Id, JournalChanges, JournalPosition, JournalState,
+    PersistOptions, Snapshot, Storage, TermDict,
 };
+use saved::Saved;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 /// Erreur d'une opération sur le magasin.
 #[derive(Debug)]
@@ -237,10 +244,11 @@ pub struct StoreOptions {
     /// inférence.
     ///
     /// Sous un autre régime, la recherche d'un motif de triplet rend aussi les
-    /// triplets que le graphe actif entraîne. Ils ne sont jamais stockés : ils sont
-    /// calculés à la première requête qui les demande, gardés en mémoire, puis tenus à
-    /// jour au fil des modifications ([`StoreOptions::entailment_engine`]). Voir
-    /// `docs/inference/`.
+    /// triplets que le graphe actif entraîne. Ils ne font pas partie du magasin : ils
+    /// sont calculés à la première requête qui les demande, gardés en mémoire, tenus à
+    /// jour au fil des modifications ([`StoreOptions::entailment_engine`]) et, dans un
+    /// magasin persistant, sauvegardés pour le redémarrage suivant
+    /// ([`StoreOptions::entailment_save`]). Voir `docs/inference/`.
     pub entailment: Entailment,
     /// Plafond, en octets, de la mémoire des triplets déduits, toutes requêtes
     /// confondues. Au-delà, la requête échoue avec [`EvalError::EntailmentMemory`].
@@ -254,6 +262,14 @@ pub struct StoreOptions {
     /// zéro après chaque modification, par l'algorithme le plus simple : les réponses
     /// sont les mêmes, et c'est à lui que l'autre est comparé.
     pub entailment_engine: EntailmentEngine,
+    /// Magasin durable, moteur incrémental : garde les triplets déduits sur disque,
+    /// dans le répertoire du magasin, pour ne pas les recalculer après un redémarrage
+    /// (vrai par défaut). Chaque graphe complété y occupe un fichier `closure-*.bin`,
+    /// de 24 octets par triplet déduit, écrit à la fin de la requête qui l'a calculé
+    /// puis à chaque point de contrôle. Il est relu à la première requête qui demande
+    /// ces triplets, ou d'avance par [`Store::reload_entailments`]. Désactivé, ces
+    /// fichiers ne sont ni écrits ni lus.
+    pub entailment_save: bool,
 }
 
 /// Plafond par défaut de la mémoire des triplets déduits : 1 Gio.
@@ -275,6 +291,7 @@ impl Default for StoreOptions {
             entailment_memory: DEFAULT_ENTAILMENT_MEMORY,
             entailment_inconsistent: OnInconsistent::Refuse,
             entailment_engine: EntailmentEngine::Incremental,
+            entailment_save: true,
         }
     }
 }
@@ -423,6 +440,10 @@ pub struct EntailmentStats {
     /// Mises à jour appliquées depuis le calcul complet : zéro pour une fermeture qui
     /// vient d'être calculée de zéro.
     pub updates: usize,
+    /// Vrai si la fermeture vient d'être relue du disque, sans avoir été mise à jour
+    /// depuis : `duration` est alors la durée de sa relecture — lecture du fichier et
+    /// rattrapage de ce que le journal du magasin rapporte depuis son écriture.
+    pub reloaded: bool,
     /// Vrai si la fermeture vaut pour l'état courant du magasin ; sinon elle date
     /// d'avant ses dernières modifications, et sera mise à jour à la prochaine requête
     /// qui la demandera.
@@ -461,6 +482,36 @@ fn check_writable(format: RdfFormat) -> Result<(), Error> {
 /// état et celui de la requête. Le dépôt observe toutes les validations du magasin
 /// ([`CommitObserver`]) ; une transaction dont il ignore le contenu fait abandonner les
 /// fermetures qu'il tient.
+///
+/// # Sauvegarde
+///
+/// Dans un magasin durable, toujours sous le moteur incrémental, les fermetures sont en
+/// outre **sauvegardées** ([`StoreOptions::entailment_save`]) : chacune dans un fichier
+/// du répertoire du magasin ([`saved`]), qui dit pour quel état elle vaut par la
+/// position de cet état dans le journal du magasin ([`Snapshot::journal`]). Elles
+/// restent en mémoire ; le fichier n'est lu qu'à défaut.
+///
+/// * **Écriture à la fin d'une évaluation.** Après une requête ou une mise à jour qui a
+///   déposé une fermeture — calculée, mise à jour ou relue —, pour chaque fermeture du
+///   dépôt : si elle n'a pas de fichier, si elle a été recalculée depuis qu'il a été
+///   écrit, si le journal du magasin ne couvre plus la position du fichier, ou s'il est
+///   loin derrière elle ([`saved::rewrite_after`]) — [`Inference::save_due`].
+/// * **Écriture à chaque point de contrôle.** Un point de contrôle tronque le journal
+///   du magasin : aucun fichier écrit avant lui ne pourrait plus être rattrapé. Les
+///   fermetures dont il périme le fichier sont donc portées à l'état courant — mises à
+///   jour, jamais recalculées — et réécrites dans la foulée
+///   ([`Inference::save_overtaken`]) : après toute validation qui en a entraîné un
+///   ([`CommitObserver::published`]) — en mode mémoire, quand le magasin est réécrit en
+///   entier ; en mode disque, quand tous les niveaux volatils ont rejoint les fichiers
+///   d'index — et autour de celui qu'on demande ([`Store::checkpoint`],
+///   [`Store::optimize`]), qui relit d'abord les fermetures que la mémoire ne tient
+///   pas ([`Inference::recall`]). Un fichier dont la fermeture n'est pas en mémoire
+///   ne traverse pas, lui, un point de contrôle qu'entraîne une validation.
+/// * **Relecture.** À la première requête qui demande une fermeture que la mémoire ne
+///   tient pas : le fichier est relu, puis mis à jour de ce que le journal du magasin
+///   rapporte depuis sa position — [`SnapshotCache::reload`]. Si le journal ne mène pas
+///   de cette position à l'état lu, le fichier est écarté et la fermeture recalculée.
+///   Ou d'avance, pour toutes celles qui valent encore ([`Store::reload_entailments`]).
 struct Inference {
     budget: Arc<Budget>,
     engine: EntailmentEngine,
@@ -468,13 +519,42 @@ struct Inference {
     journal_quads: usize,
     /// Nombre de transactions que le journal retient.
     journal_commits: usize,
+    /// Vrai si les fermetures peuvent être gardées sur disque ([`StoreOptions::entailment_save`]).
+    save: bool,
     cache: Mutex<InferenceCache>,
+    /// Tenu le temps d'une passe de sauvegarde : une seule écrit à la fois.
+    saving: Mutex<Saving>,
+    /// Vrai si une fermeture a été déposée depuis le début de la dernière passe de sauvegarde.
+    unsaved: AtomicBool,
+    /// Écritures de fichiers manquées d'affilée ; à [`SAVE_ATTEMPTS`], le dépôt cesse
+    /// d'écrire (disque plein, répertoire devenu inaccessible).
+    save_failures: AtomicU32,
+}
+
+/// Nombre d'écritures manquées d'affilée après lequel le dépôt cesse de sauvegarder.
+const SAVE_ATTEMPTS: u32 = 3;
+
+/// État des passes de sauvegarde.
+#[derive(Default)]
+struct Saving {
+    /// Vrai une fois le répertoire débarrassé des restes d'un processus précédent.
+    swept: bool,
+}
+
+/// Fermeture tenue par le dépôt.
+struct Held {
+    /// Numéro de l'état pour lequel elle vaut.
+    version: u64,
+    /// Position de cet état dans le journal du magasin, si le magasin est durable :
+    /// c'est elle que porte le fichier de la fermeture.
+    position: Option<JournalPosition>,
+    closure: Arc<Closure>,
 }
 
 #[derive(Default)]
 struct InferenceCache {
-    /// Fermetures, chacune avec le numéro de l'état pour lequel elle vaut.
-    closures: HashMap<ClosureKey, (u64, Arc<Closure>)>,
+    /// Fermetures, chacune avec l'état pour lequel elle vaut.
+    closures: HashMap<ClosureKey, Held>,
     /// Bases des régimes : elles ne dépendent pas de l'état, seulement des identifiants
     /// que le dictionnaire donne au vocabulaire, ce que leur emploi vérifie.
     bases: HashMap<Entailment, Arc<rusted_sparql::entailment::Base>>,
@@ -484,6 +564,10 @@ struct InferenceCache {
     journal_start: u64,
     /// Nombre de quads modifiés que rapporte le journal.
     journal_weight: usize,
+    /// Ce que le dépôt sait du fichier de chaque fermeture : l'état pour lequel il
+    /// vaut, s'il l'a écrit ou relu ; `None` s'il l'a trouvé absent ou inutilisable —
+    /// il n'y retourne pas. Sans entrée, le fichier n'a pas encore été consulté.
+    files: HashMap<ClosureKey, Option<Saved>>,
 }
 
 /// Nombre de quads modifiés au-delà duquel une transaction n'est plus rapportée au
@@ -494,15 +578,6 @@ struct InferenceCache {
 const JOURNAL_QUADS: usize = 1 << 20;
 /// Nombre de transactions que le journal retient.
 const JOURNAL_COMMITS: usize = 1 << 16;
-
-fn change_weight(change: &Change) -> usize {
-    match change {
-        Change::Triples { adds, dels } => adds.len() + dels.len(),
-        Change::Quads { adds, dels } => adds.len() + dels.len(),
-        Change::Graphs { adds, dels } => adds.len() + dels.len(),
-        Change::ClearDefault | Change::ClearNamed => 1,
-    }
-}
 
 impl InferenceCache {
     /// Vide le journal : il repart de l'état `version`.
@@ -520,29 +595,266 @@ impl InferenceCache {
     /// Retire du journal sa transaction la plus ancienne : il part de l'état suivant.
     fn forget_oldest_commit(&mut self) {
         if let Some(oldest) = self.journal.pop_front() {
-            self.journal_weight -= oldest.iter().map(change_weight).sum::<usize>();
+            self.journal_weight -= oldest.iter().map(Change::weight).sum::<usize>();
             self.journal_start += 1;
         }
+    }
+
+    /// Vrai si le dépôt connaît un fichier de fermeture qui vaut pour un état.
+    fn has_files(&self) -> bool {
+        self.files.values().any(Option::is_some)
     }
 }
 
 impl Inference {
-    fn new(memory: u64, engine: EntailmentEngine) -> Arc<Self> {
-        Self::with_journal(memory, engine, JOURNAL_QUADS, JOURNAL_COMMITS)
+    fn new(options: &StoreOptions) -> Arc<Self> {
+        Self::with_journal(options, JOURNAL_QUADS, JOURNAL_COMMITS)
     }
 
-    fn with_journal(memory: u64, engine: EntailmentEngine, journal_quads: usize, journal_commits: usize) -> Arc<Self> {
+    fn with_journal(options: &StoreOptions, journal_quads: usize, journal_commits: usize) -> Arc<Self> {
         Arc::new(Inference {
-            budget: Arc::new(Budget::new(memory)),
-            engine,
+            budget: Arc::new(Budget::new(options.entailment_memory)),
+            engine: options.entailment_engine,
             journal_quads,
             journal_commits,
+            save: options.entailment_save,
             cache: Mutex::new(InferenceCache::default()),
+            saving: Mutex::new(Saving::default()),
+            unsaved: AtomicBool::new(false),
+            save_failures: AtomicU32::new(0),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
+    fn lock(&self) -> MutexGuard<'_, InferenceCache> {
         self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Vrai si le dépôt se sert des fichiers de fermetures : sous le moteur incrémental
+    /// seulement — le moteur de référence ne garde rien d'un état à l'autre.
+    fn uses_files(&self) -> bool {
+        self.save && self.engine == EntailmentEngine::Incremental
+    }
+
+    /// Vrai si le dépôt écrit des fichiers de fermetures : tant que les écritures
+    /// aboutissent.
+    fn saves(&self) -> bool {
+        self.uses_files() && self.save_failures.load(Ordering::Relaxed) < SAVE_ATTEMPTS
+    }
+
+    /// Options sous lesquelles le dépôt reprend lui-même une fermeture de régime `regime`.
+    fn options<'a>(&'a self, regime: Entailment, cache: &'a SnapshotCache<'a>) -> EntailmentOptions<'a> {
+        EntailmentOptions {
+            regime,
+            on_inconsistent: OnInconsistent::default(),
+            budget: Some(&self.budget),
+            cache: Some(cache),
+            engine: self.engine,
+        }
+    }
+
+    /// Passe de sauvegarde à la fin d'une évaluation : écrit les fermetures du dépôt
+    /// qui n'ont pas de fichier, celles dont le fichier est périmé, et celles dont le
+    /// fichier est loin derrière. Sans effet si rien n'a été déposé depuis la passe
+    /// précédente : une requête qui trouve ses fermetures à jour ne paie que ce coup
+    /// d'œil.
+    ///
+    /// Elle a lieu une fois les résultats produits, dans le fil qui a évalué. Si une
+    /// autre passe est en cours, elle est remise à la prochaine évaluation.
+    fn save_due(&self, storage: &Storage) {
+        if !self.unsaved.swap(false, Ordering::AcqRel) || !self.saves() {
+            return;
+        }
+        let Some(directory) = storage.directory() else { return };
+        let mut saving = match self.saving.try_lock() {
+            Ok(saving) => saving,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.unsaved.store(true, Ordering::Release);
+                return;
+            }
+        };
+        let snapshot = storage.snapshot();
+        let Some(current) = snapshot.journal() else { return };
+        self.sweep(&mut saving, directory, &current);
+        let candidates: Vec<(ClosureKey, JournalPosition, Arc<Closure>, Option<Saved>)> = {
+            let cache = self.lock();
+            let storable = cache.closures.iter().filter(|(key, held)| saved::storable(key) && held.closure.is_storable());
+            storable
+                .filter_map(|(key, held)| {
+                    // La position d'un état peut changer sans lui — un point de contrôle
+                    // du mode mémoire — : celle de l'état courant est lue à l'instant.
+                    let position = if held.version == snapshot.version() { current.position } else { held.position? };
+                    Some((key.clone(), position, Arc::clone(&held.closure), cache.files.get(key).copied().flatten()))
+                })
+                .collect()
+        };
+        for (key, position, closure, known) in candidates {
+            // L'état de la fermeture doit encore être dans le journal : sinon un point de
+            // contrôle est passé depuis, et un fichier écrit pour cette position ne
+            // servirait à rien. Elle sera sauvegardée quand une requête l'aura mise à jour.
+            if !current.covers(&position) {
+                continue;
+            }
+            let reached = JournalState { position, ..current };
+            let due = match known {
+                None => true,
+                // Le fichier vaut pour cet état, ou pour un état plus récent : une requête
+                // attardée ne remplace pas ce qu'une autre a écrit depuis.
+                Some(saved) if saved.position == position || reached.precedes(&saved.position) => false,
+                // Sans distance, le journal ne mène plus du fichier à la fermeture.
+                Some(saved) => storage
+                    .journal_distance(&saved.position, &reached)
+                    .is_none_or(|distance| distance >= saved::rewrite_after(saved.bytes) || inference::mutation::is("save:always")),
+            };
+            if due && !inference::mutation::is("save:never") {
+                self.write(storage, directory, &key, &closure, &position);
+            }
+        }
+    }
+
+    /// Écrit le fichier de la fermeture `closure`, qui vaut pour l'état de position
+    /// `position`. Vrai si le fichier est en place.
+    fn write(&self, storage: &Storage, directory: &Path, key: &ClosureKey, closure: &Closure, position: &JournalPosition) -> bool {
+        // L'état que le fichier désigne doit être durable avant lui : il ne faut pas
+        // qu'il survive à une panne du système à laquelle cet état ne survivrait pas.
+        match storage.sync_journal(position) {
+            Ok(()) => {}
+            // Le fichier de journal n'existe plus : une validation en cours l'a déjà
+            // remplacé, et la position sera périmée dès qu'elle aura publié son état. Ce
+            // n'est pas une écriture manquée ; la fermeture sera sauvegardée plus tard.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => {
+                self.save_failures.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        match saved::write(directory, key, position, closure, storage.syncs()) {
+            Ok(bytes) => {
+                self.lock().files.insert(key.clone(), Some(Saved { position: *position, bytes }));
+                self.budget.note_saved();
+                self.save_failures.store(0, Ordering::Relaxed);
+                true
+            }
+            // Le fichier précédent, s'il y en avait un, est resté ce qu'il était.
+            Err(_) => {
+                self.save_failures.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Une fois par ouverture, avant la première écriture : retire du répertoire les
+    /// restes d'écritures interrompues, et les fichiers de fermetures qui ne serviront
+    /// plus — illisibles, ou que le journal ne couvre plus, et qu'aucune requête n'a
+    /// redemandés depuis.
+    fn sweep(&self, saving: &mut Saving, directory: &Path, current: &JournalState) {
+        if std::mem::replace(&mut saving.swept, true) {
+            return;
+        }
+        let listing = saved::list(directory);
+        for temporary in listing.temporaries {
+            let _ = std::fs::remove_file(temporary);
+        }
+        for path in listing.files {
+            let dead = match saved::Reader::open(&path) {
+                Some((_, header)) => !saved::is_file_of(&path, &header.key()) || !current.covers(&header.position),
+                None => true,
+            };
+            if dead {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Clés des fichiers connus du dépôt dont le journal, dans l'état `state`, ne couvre
+    /// plus la position : un point de contrôle est passé.
+    fn overtaken(&self, state: &JournalState) -> Vec<ClosureKey> {
+        let cache = self.lock();
+        let overtaken = cache.files.iter().filter(|(_, saved)| saved.is_some_and(|saved| !state.covers(&saved.position)));
+        overtaken.map(|(key, _)| key.clone()).collect()
+    }
+
+    /// Passe de sauvegarde après un point de contrôle : chaque fermeture dont le fichier
+    /// n'est plus couvert par le journal est portée à l'état courant, puis réécrite. Si
+    /// elle n'est plus en mémoire, ou ne peut pas être mise à jour, son fichier est
+    /// supprimé : il ne désigne plus rien.
+    fn save_overtaken(&self, storage: &Storage) {
+        // Sans fichier de fermeture connu, rien à faire : un magasin qui n'emploie pas
+        // l'inférence ne paie que ce coup d'œil.
+        if !self.uses_files() || !self.lock().has_files() || inference::mutation::is("save:not-at-checkpoint") {
+            return;
+        }
+        let _saving = self.saving.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // L'état est pris sous le verrou : une autre passe a pu faire le travail.
+        let snapshot = storage.snapshot();
+        let (Some(state), Some(directory)) = (snapshot.journal(), storage.directory()) else { return };
+        let view = SnapshotCache::new(self, storage, &snapshot, None);
+        for key in self.overtaken(&state) {
+            let current = self.bring_up_to_date(&view, &key).filter(|closure| closure.is_storable() && self.saves());
+            if !current.is_some_and(|closure| self.write(storage, directory, &key, &closure, &state.position)) {
+                saved::remove(directory, &key);
+                self.lock().files.insert(key, None);
+            }
+        }
+    }
+
+    /// La fermeture de clé `key` pour l'état que lit `view`, si le dépôt la tient ou
+    /// peut y porter celle qu'il tient d'un état antérieur. Elle n'est pas recalculée :
+    /// celle qui ne peut pas être mise à jour est abandonnée, et sera recalculée à la
+    /// première requête qui la demandera.
+    fn bring_up_to_date(&self, view: &SnapshotCache<'_>, key: &ClosureKey) -> Option<Arc<Closure>> {
+        let (version, closure) = self.lock().closures.get(key).map(|held| (held.version, Arc::clone(&held.closure)))?;
+        if version == view.version {
+            return Some(closure);
+        }
+        let Earlier { closure: old, changes } = view.earlier(key)?;
+        let steps: Vec<&[Change]> = changes.iter().map(|commit| &**commit).collect();
+        let options = self.options(key.regime, view);
+        let (dictionary, state) = (view.snapshot.dictionary(), view.snapshot.state());
+        match Closure::advance(&old, dictionary, state, &key.graphs, &steps, &options, None) {
+            Ok(Some(updated)) => Some(view.insert(key.clone(), updated)),
+            _ => {
+                view.forget(key);
+                None
+            }
+        }
+    }
+
+    /// Relit en mémoire les fermetures sauvegardées qui valent encore et que le dépôt ne
+    /// tient pas, dans la limite du budget : ce qu'il tient déjà n'est jamais rendu pour
+    /// leur faire de la place. Rend le nombre de fermetures relues.
+    ///
+    /// Sert à l'ouverture, à qui veut les avoir en mémoire avant la première requête
+    /// ([`Store::reload_entailments`]), et avant un point de contrôle demandé : il va
+    /// périmer leurs fichiers, que la passe qui le suit réécrira
+    /// ([`Inference::save_overtaken`]).
+    fn recall(&self, storage: &Storage) -> usize {
+        if !self.uses_files() {
+            return 0;
+        }
+        let snapshot = storage.snapshot();
+        let (Some(_), Some(directory)) = (snapshot.journal(), storage.directory()) else { return 0 };
+        let view = SnapshotCache::new(self, storage, &snapshot, None).without_eviction();
+        let mut reloaded = 0;
+        for path in saved::list(directory).files {
+            let Some((_, header)) = saved::Reader::open(&path) else { continue };
+            let key = header.key();
+            if saved::is_file_of(&path, &key) && !self.lock().closures.contains_key(&key) && view.get(&key).is_some() {
+                reloaded += 1;
+            }
+        }
+        reloaded
+    }
+
+    /// Autour d'une opération qui tronque le journal du magasin — un point de contrôle,
+    /// un compactage — : les fermetures sauvegardées la traversent.
+    fn across<T>(&self, storage: &Storage, operation: impl FnOnce() -> T) -> T {
+        if self.saves() {
+            self.recall(storage);
+        }
+        let outcome = operation();
+        self.save_overtaken(storage);
+        outcome
     }
 }
 
@@ -571,7 +883,7 @@ impl CommitObserver for Inference {
         let follows = cache.journal_end() + 1 == version;
         match changes {
             Some(changes) if follows || inference::mutation::is("cache:journal-gap") => {
-                cache.journal_weight += changes.iter().map(change_weight).sum::<usize>();
+                cache.journal_weight += changes.iter().map(Change::weight).sum::<usize>();
                 cache.journal.push_back(changes.into());
             }
             None if inference::mutation::is("cache:unknown-changes") => cache.journal.push_back(Vec::new().into()),
@@ -587,10 +899,10 @@ impl CommitObserver for Inference {
             cache.forget_oldest_commit();
         }
         let start = cache.journal_start;
-        cache.closures.retain(|_, (known, _)| *known >= start);
+        cache.closures.retain(|_, held| held.version >= start);
         // Il ne retient rien non plus de ce qui précède l'état de la plus ancienne
         // fermeture : une fermeture ne se met à jour que vers des états plus récents.
-        let states = cache.closures.values().map(|(known, _)| *known);
+        let states = cache.closures.values().map(|held| held.version);
         let oldest = if inference::mutation::is("cache:journal-trimmed-too-far") { states.max() } else { states.min() };
         match oldest {
             Some(oldest) => {
@@ -601,29 +913,172 @@ impl CommitObserver for Inference {
             None => cache.restart_journal(version),
         }
     }
+
+    fn published(&self, storage: &Storage, _version: u64) {
+        // Un point de contrôle vient peut-être de passer, qui a tronqué le journal du
+        // magasin : en mode mémoire, le magasin a été réécrit en entier ; en mode disque,
+        // tous les niveaux volatils ont rejoint les fichiers d'index, et aucun segment
+        // antérieur ne sert plus. Les fermetures dont il a périmé le fichier sont portées
+        // à l'état courant et réécrites dans la foulée, par le fil qui a validé : c'est
+        // ce qui les fait retrouver par la réouverture suivante, même si aucune requête
+        // ne les redemande d'ici là.
+        if !self.lock().has_files() {
+            return;
+        }
+        let Some(state) = storage.snapshot().journal() else { return };
+        if !self.overtaken(&state).is_empty() {
+            self.save_overtaken(storage);
+        }
+    }
 }
 
-/// Le dépôt, vu d'une requête qui lit l'état de numéro `version`.
+/// Le dépôt, vu d'une requête qui lit l'état `snapshot`, de numéro `version`.
 struct SnapshotCache<'a> {
     inference: &'a Inference,
+    storage: &'a Storage,
+    snapshot: &'a Snapshot,
     version: u64,
+    /// Échéance de l'évaluation : la mise à jour d'une fermeture relue du disque s'y plie.
+    deadline: Option<Instant>,
+    /// Vrai si ce qui ne tient pas dans le budget peut faire vider le dépôt : c'est le
+    /// cas pour une requête, qui a besoin de ce qu'elle demande ; pas quand le dépôt
+    /// relit de lui-même des fermetures que personne n'attend.
+    evicts: bool,
 }
+
+impl<'a> SnapshotCache<'a> {
+    fn new(inference: &'a Inference, storage: &'a Storage, snapshot: &'a Snapshot, deadline: Option<Instant>) -> Self {
+        SnapshotCache { inference, storage, snapshot, version: snapshot.version(), deadline, evicts: true }
+    }
+
+    /// La même vue, qui ne vide jamais le dépôt pour faire de la place.
+    fn without_eviction(self) -> Self {
+        SnapshotCache { evicts: false, ..self }
+    }
+
+    /// Relit du disque la fermeture de clé `key`, que la mémoire ne tient pas, et la
+    /// porte à l'état lu : le journal du magasin dit ce qui a changé depuis l'état pour
+    /// lequel elle a été écrite. Elle est alors déposée comme si elle venait d'être
+    /// calculée.
+    ///
+    /// Un fichier qui ne servira plus — altéré, étranger, écrit pour un état d'où le
+    /// journal ne mène pas à celui-ci, ou portant une fermeture qui ne peut pas être
+    /// mise à jour — est supprimé, et le dépôt n'y retourne pas. Un empêchement passager
+    /// le laisse en place ([`NotNow`]).
+    fn reload(&self, key: &ClosureKey) -> Option<Arc<Closure>> {
+        let inference = self.inference;
+        if !inference.uses_files() || !saved::storable(key) {
+            return None;
+        }
+        let (state, directory) = (self.snapshot.journal()?, self.storage.directory()?);
+        let path = directory.join(saved::file_name(key));
+        let started = Instant::now();
+        let mutated = inference::mutation::is;
+        // Ce que le dépôt sait du fichier avant de le lire. Si un autre fil l'écrit, le
+        // relit ou l'écarte pendant cette lecture, c'est ce qu'il en a noté qui fait foi :
+        // le fichier lu ici n'est peut-être plus celui qui est en place.
+        let known = inference.lock().files.get(key).copied();
+        // `Ok(None)` : le fichier ne servira plus ; `Err` : il ne sert pas cette fois.
+        let attempt = || -> Result<Option<(Arc<Closure>, Saved)>, NotNow> {
+            let Some((mut reader, header)) = saved::Reader::open(&path) else { return Ok(None) };
+            if header.key() != *key && !mutated("save:key-not-checked") {
+                return Ok(None);
+            }
+            let changes = match self.storage.journal_changes(&header.position, &state, inference.journal_quads) {
+                JournalChanges::Changes(_) if mutated("save:journal-not-replayed") => Vec::new(),
+                JournalChanges::Changes(changes) => changes,
+                // Le fichier vaut pour un état plus récent que celui que lit cette
+                // requête : il n'est pas pour elle, mais il n'est pas périmé.
+                JournalChanges::Later => return Err(NotNow),
+                JournalChanges::Lost if mutated("save:position-not-checked") => Vec::new(),
+                JournalChanges::Lost => return Ok(None),
+            };
+            let (dictionary, options) = (self.snapshot.dictionary(), inference.options(key.regime, self));
+            let read = Closure::read(&mut reader, header.image, dictionary, &options, self.deadline);
+            let Some(closure) = read.map_err(|_| NotNow)? else { return Ok(None) };
+            if !reader.verified() && !mutated("save:checksum-not-checked") {
+                return Ok(None);
+            }
+            let steps: Vec<&[Change]> = changes.iter().map(Vec::as_slice).collect();
+            let resumed = closure
+                .resume(started, dictionary, self.snapshot.state(), &key.graphs, &steps, &options, self.deadline)
+                .map_err(|_| NotNow)?;
+            Ok(resumed.map(|closure| (closure, Saved { position: header.position, bytes: header.bytes })))
+        };
+        match attempt() {
+            Ok(Some((closure, saved))) => {
+                {
+                    let mut cache = inference.lock();
+                    if cache.files.get(key).copied() == known {
+                        cache.files.insert(key.clone(), Some(saved));
+                    }
+                }
+                Some(self.insert(key.clone(), closure))
+            }
+            Ok(None) => {
+                // Les fichiers ne sont écrits que par les passes de sauvegarde : sous leur
+                // verrou, celui qui est en place est bien celui qui vient d'être lu, tant
+                // que le dépôt n'en a rien noté de neuf.
+                let _saving = inference.saving.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut cache = inference.lock();
+                if cache.files.get(key).copied() == known {
+                    let _ = std::fs::remove_file(&path);
+                    cache.files.insert(key.clone(), None);
+                }
+                None
+            }
+            Err(NotNow) => None,
+        }
+    }
+}
+
+impl SnapshotCache<'_> {
+    /// Vrai si le dépôt connaît, pour la fermeture de clé `key`, un fichier écrit pour un
+    /// état plus récent que celui que lit cette requête.
+    fn precedes_file(&self, cache: &InferenceCache, key: &ClosureKey) -> bool {
+        match (self.snapshot.journal(), cache.files.get(key)) {
+            (Some(state), Some(Some(saved))) => {
+                state.precedes(&saved.position) && !inference::mutation::is("save:later-file-replaced")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Un fichier de fermeture n'a pas pu servir cette fois, sans être à écarter : il vaut
+/// pour un état plus récent que celui qui est lu, l'échéance de la requête est passée,
+/// ou le budget mémoire est atteint.
+struct NotNow;
 
 impl ClosureCache for SnapshotCache<'_> {
     fn get(&self, key: &ClosureKey) -> Option<Arc<Closure>> {
-        let cache = self.inference.lock();
-        let (known, closure) = cache.closures.get(key)?;
-        (*known == self.version || inference::mutation::is("cache:stale")).then(|| Arc::clone(closure))
+        {
+            let cache = self.inference.lock();
+            if let Some(held) = cache.closures.get(key) {
+                let current = held.version == self.version || inference::mutation::is("cache:stale");
+                return current.then(|| Arc::clone(&held.closure));
+            }
+            // La mémoire n'a rien sous cette clé : le disque, peut-être — sauf si le
+            // dépôt y est déjà allé pour rien.
+            if matches!(cache.files.get(key), Some(None)) {
+                return None;
+            }
+        }
+        self.reload(key)
     }
 
     fn insert(&self, key: ClosureKey, closure: Arc<Closure>) -> Arc<Closure> {
         let mut cache = self.inference.lock();
         match cache.closures.get(&key) {
             // Une autre requête, sur le même état, l'a déposée entre-temps.
-            Some((known, existing)) if *known == self.version => Arc::clone(existing),
+            Some(held) if held.version == self.version => Arc::clone(&held.closure),
             // Le dépôt tient déjà celle d'un état plus récent : cette requête lit un
             // état ancien, sa fermeture ne servira qu'à elle.
-            Some((known, _)) if *known > self.version => closure,
+            Some(held) if held.version > self.version => closure,
+            // De même s'il en connaît un fichier écrit pour un état plus récent, que la
+            // mémoire ne tient plus : la déposer ferait passer ce fichier pour périmé, et
+            // la passe de sauvegarde le remplacerait par celui d'un état antérieur.
+            _ if self.precedes_file(&cache, &key) => closure,
             _ => {
                 // Le journal mène toujours à l'état courant du magasin : il a été tenu, ou
                 // remis à cet état, à chaque validation. S'il était en retard, il
@@ -632,7 +1087,22 @@ impl ClosureCache for SnapshotCache<'_> {
                     cache.closures.clear();
                     cache.restart_journal(self.version);
                 }
-                cache.closures.insert(key, (self.version, Arc::clone(&closure)));
+                // Une fermeture calculée de zéro ne descend pas de celle que porte son
+                // fichier : c'est qu'aucune mise à jour n'y menait — vocabulaire nouveau,
+                // graphe vidé, retraits trop nombreux —, et aucune n'y mènerait du fichier
+                // à la réouverture. Il ne vaut plus rien : la passe de sauvegarde le remplace.
+                let stats = closure.stats();
+                let computed = stats.updates == 0 && !stats.reloaded;
+                let carried_over = cache.closures.get(&key).is_some_and(|held| Arc::ptr_eq(&held.closure, &closure));
+                if computed && !carried_over && !inference::mutation::is("save:lineage-not-checked") {
+                    if let Some(known @ Some(_)) = cache.files.get_mut(&key) {
+                        *known = None;
+                    }
+                }
+                let position = self.snapshot.journal().map(|state| state.position);
+                cache.closures.insert(key, Held { version: self.version, position, closure: Arc::clone(&closure) });
+                // Ce qui est déposé est à sauvegarder : la passe qui suit l'évaluation en décide.
+                self.inference.unsaved.store(true, Ordering::Release);
                 closure
             }
         }
@@ -647,6 +1117,9 @@ impl ClosureCache for SnapshotCache<'_> {
     }
 
     fn evict(&self) {
+        if !self.evicts {
+            return;
+        }
         let mut cache = self.inference.lock();
         cache.closures.clear();
         cache.bases.clear();
@@ -654,7 +1127,7 @@ impl ClosureCache for SnapshotCache<'_> {
 
     fn earlier(&self, key: &ClosureKey) -> Option<Earlier> {
         let cache = self.inference.lock();
-        let (known, closure) = cache.closures.get(key)?;
+        let Held { version: known, closure, .. } = cache.closures.get(key)?;
         // Le journal doit couvrir tout l'intervalle, de l'état de la fermeture à celui
         // de la requête. Une fermeture peut être plus ancienne que lui : celle qu'une
         // requête attardée sur un état ancien a déposée depuis la dernière validation.
@@ -669,7 +1142,7 @@ impl ClosureCache for SnapshotCache<'_> {
 
     fn forget(&self, key: &ClosureKey) {
         let mut cache = self.inference.lock();
-        if cache.closures.get(key).is_some_and(|(known, _)| *known < self.version) {
+        if cache.closures.get(key).is_some_and(|held| held.version < self.version) {
             cache.closures.remove(key);
         }
     }
@@ -737,7 +1210,7 @@ impl Store {
     /// stockage (`storage`, `storage_memory`, `sync`, `checkpoint_wal_bytes`) sont alors
     /// sans effet.
     pub fn from_storage(storage: Storage, options: StoreOptions) -> Self {
-        let inference = Inference::new(options.entailment_memory, options.entailment_engine);
+        let inference = Inference::new(&options);
         Self::with_inference(storage, options, inference)
     }
 
@@ -997,29 +1470,44 @@ impl Store {
     ) -> Result<(), Error> {
         // Avant de réserver une pile : la requête elle-même tient-elle sous le plafond ?
         query.complexity.check_memory(options.memory_limit.or(self.options.memory_limit))?;
-        rusted_sparql::with_stack(query.complexity.stack_bytes(), || -> Result<(), Error> {
-            let snapshot = self.storage.snapshot();
-            let service = remote::HttpService;
-            let cache = SnapshotCache { inference: &self.inference, version: snapshot.version() };
-            let regime = options.entailment.unwrap_or(self.options.entailment);
-            let sparql_options = rusted_sparql::QueryOptions {
-                timeout: options.timeout.or(self.options.timeout),
-                memory_limit: options.memory_limit.or(self.options.memory_limit),
-                service: self.options.allow_network.then_some(&service as &dyn rusted_sparql::ServiceHandler),
-                dataset: options.dataset.as_ref(),
-                entailment: (regime != Entailment::Simple).then_some(EntailmentOptions {
-                    regime,
-                    on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
-                    budget: Some(&self.inference.budget),
-                    cache: Some(&cache),
-                    engine: self.inference.engine,
-                }),
-            };
-            rusted_sparql::evaluate_query(query, snapshot.dictionary(), snapshot.state(), &sparql_options, sink)?;
-            // Mode disque : une lecture qui a échoué a pu tronquer les résultats.
-            self.storage.health()?;
-            Ok(())
+        rusted_sparql::with_stack(query.complexity.stack_bytes(), || {
+            self.evaluate_query_at(&self.storage.snapshot(), query, options, sink)
         })?
+    }
+
+    /// Évalue une requête sur l'état `snapshot` du magasin.
+    fn evaluate_query_at(
+        &self,
+        snapshot: &Snapshot,
+        query: &Query,
+        options: &QueryOptions,
+        sink: &mut dyn ResultSink,
+    ) -> Result<(), Error> {
+        let service = remote::HttpService;
+        let timeout = options.timeout.or(self.options.timeout);
+        let cache = SnapshotCache::new(&self.inference, &self.storage, snapshot, timeout.map(|timeout| Instant::now() + timeout));
+        let regime = options.entailment.unwrap_or(self.options.entailment);
+        let sparql_options = rusted_sparql::QueryOptions {
+            timeout,
+            memory_limit: options.memory_limit.or(self.options.memory_limit),
+            service: self.options.allow_network.then_some(&service as &dyn rusted_sparql::ServiceHandler),
+            dataset: options.dataset.as_ref(),
+            entailment: (regime != Entailment::Simple).then_some(EntailmentOptions {
+                regime,
+                on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
+                budget: Some(&self.inference.budget),
+                cache: Some(&cache),
+                engine: self.inference.engine,
+            }),
+        };
+        let evaluated = rusted_sparql::evaluate_query(query, snapshot.dictionary(), snapshot.state(), &sparql_options, sink);
+        // Les fermetures que la requête a calculées sont gardées sur disque, qu'elle
+        // ait abouti ou non : la prochaine ouverture les y trouvera.
+        self.inference.save_due(&self.storage);
+        evaluated?;
+        // Mode disque : une lecture qui a échoué a pu tronquer les résultats.
+        self.storage.health()?;
+        Ok(())
     }
 
     /// Évalue un `SELECT` ou un `ASK` et écrit ses résultats, en flux, dans un format
@@ -1099,14 +1587,16 @@ impl Store {
             };
             let mut tx = self.storage.transaction();
             // Il n'y a qu'un écrivain : l'état courant est celui d'où part la transaction.
-            let cache = SnapshotCache { inference: &self.inference, version: self.storage.snapshot().version() };
+            let snapshot = self.storage.snapshot();
+            let timeout = options.timeout.or(self.options.timeout);
+            let cache = SnapshotCache::new(&self.inference, &self.storage, &snapshot, timeout.map(|timeout| Instant::now() + timeout));
             if regime != Entailment::Simple && self.inference.engine == EntailmentEngine::Incremental {
                 // Les clauses WHERE lisent l'état de travail de la transaction : les
                 // fermetures du dépôt y sont mises à jour à partir de ce qu'elle a changé.
                 tx.observe(self.inference.journal_quads);
             }
             let sparql_options = rusted_sparql::UpdateOptions {
-                timeout: options.timeout.or(self.options.timeout),
+                timeout,
                 memory_limit: options.memory_limit.or(self.options.memory_limit),
                 service: self.options.allow_network.then_some(&service as &dyn rusted_sparql::ServiceHandler),
                 loader: Some(&loader),
@@ -1119,9 +1609,12 @@ impl Store {
                     engine: self.inference.engine,
                 }),
             };
-            rusted_sparql::evaluate_update(update, &mut tx, &sparql_options)?;
-            tx.commit()?;
-            Ok(())
+            let evaluated = rusted_sparql::evaluate_update(update, &mut tx, &sparql_options).map_err(Error::from);
+            let committed = evaluated.and_then(|()| Ok(tx.commit()?));
+            // Les fermetures que les clauses WHERE ont déposées valent pour l'état d'où
+            // la transaction est partie : c'est pour lui qu'elles sont gardées sur disque.
+            self.inference.save_due(&self.storage);
+            committed
         })?
     }
 
@@ -1352,6 +1845,19 @@ impl Store {
         self.inference.budget.activity()
     }
 
+    /// Relit dès maintenant les triplets déduits sauvegardés ([`StoreOptions::entailment_save`]),
+    /// sans attendre la première requête qui les demandera, et rend le nombre de graphes
+    /// complétés ainsi relus. Seuls le sont ceux qui valent encore pour l'état du
+    /// magasin — ou que son journal permet d'y porter — et qui tiennent dans le budget
+    /// ([`StoreOptions::entailment_memory`]).
+    ///
+    /// À appeler après l'ouverture quand la première requête ne doit pas attendre cette
+    /// lecture : c'est ce que fait un serveur à son démarrage. Sans cet appel, chaque
+    /// fermeture est relue par la première requête qui la demande.
+    pub fn reload_entailments(&self) -> usize {
+        self.inference.recall(&self.storage)
+    }
+
     /// Mesures des fermetures gardées en mémoire : une par graphe (ou fusion de graphes)
     /// interrogé sous inférence. Sous le moteur de référence, il n'y en a que depuis la
     /// dernière modification du magasin.
@@ -1361,7 +1867,7 @@ impl Store {
         let mut stats: Vec<EntailmentStats> = cache
             .closures
             .iter()
-            .map(|(key, (version, closure))| {
+            .map(|(key, Held { version, closure, .. })| {
                 let measures = closure.stats();
                 EntailmentStats {
                     graphs: key.graphs.iter().filter_map(|&graph| snapshot.dictionary().decode_graph(graph)).collect(),
@@ -1372,6 +1878,7 @@ impl Store {
                     duration: Duration::from_micros(measures.micros),
                     bytes: closure.bytes(),
                     updates: measures.updates,
+                    reloaded: measures.reloaded,
                     current: *version == snapshot.version(),
                 }
             })
@@ -1404,8 +1911,11 @@ impl Store {
     ///
     /// En mode disque, tout ce que seul le journal protégeait est écrit dans les
     /// fichiers d'index.
+    ///
+    /// Les triplets déduits sauvegardés passent le point de contrôle : ceux qui valent
+    /// encore sont relus avant lui, et réécrits après, pour l'état qu'il laisse.
     pub fn checkpoint(&self) -> Result<bool, Error> {
-        Ok(self.storage.checkpoint()?)
+        Ok(self.inference.across(&self.storage, || self.storage.checkpoint())?)
     }
 
     /// Fusionne les niveaux des index : les recherches qui suivent sont plus rapides,
@@ -1416,10 +1926,15 @@ impl Store {
     /// En mode disque, chaque index est réécrit en un seul fichier : l'opération lit et
     /// écrit toutes les données, et demande, le temps de la réécriture, un espace
     /// disque libre égal à celui qu'elles occupent.
+    ///
+    /// Les triplets déduits sauvegardés passent le compactage comme ils passent un point
+    /// de contrôle ([`Store::checkpoint`]).
     pub fn optimize(&self) -> Result<(), Error> {
-        let mut tx = self.storage.transaction();
-        tx.compact();
-        tx.commit()?;
+        self.inference.across(&self.storage, || {
+            let mut tx = self.storage.transaction();
+            tx.compact();
+            tx.commit()
+        })?;
         Ok(())
     }
 }
@@ -1515,7 +2030,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
     /// dictionnaire dès le départ.
     fn store(quads: usize, commits: usize) -> Store {
         let options = StoreOptions::default();
-        let inference = Inference::with_journal(options.entailment_memory, options.entailment_engine, quads, commits);
+        let inference = Inference::with_journal(&options, quads, commits);
         let store = Store::with_inference(Storage::new(), options, inference);
         store.update(&format!("{PREFIXES}INSERT DATA {{ ex:C rdfs:subClassOf ex:D . ex:a0 rdf:type ex:C }}")).unwrap();
         store
@@ -1609,11 +2124,12 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert_eq!(members(&store, Some("g")), 1);
         // Une requête attardée : elle a calculé la fermeture du graphe nommé pour l'état
         // qu'elle lit, et ne l'a pas encore déposée.
-        let late = SnapshotCache { inference: &store.inference, version: store.storage.snapshot().version() };
+        let snapshot = store.storage.snapshot();
+        let late = SnapshotCache::new(&store.inference, &store.storage, &snapshot, None);
         let (key, closure) = {
             let mut cache = store.inference.lock();
             let key = cache.closures.keys().find(|key| **key != default_graph).cloned().expect("fermeture du graphe nommé");
-            let (known, closure) = cache.closures.remove(&key).unwrap();
+            let Held { version: known, closure, .. } = cache.closures.remove(&key).unwrap();
             assert_eq!(known, late.version);
             (key, closure)
         };
@@ -1736,5 +2252,404 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert!(reference.inference.lock().journal.is_empty());
         assert_eq!(members(&reference, None), 2);
         assert_eq!(activity(&reference), (2, 0, 0));
+    }
+
+    // ----- fermetures sauvegardées -------------------------------------------------------
+
+    /// Répertoire temporaire supprimé en fin de test.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rusted-store-depot-{label}-{}-{unique}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Magasin durable, en mode mémoire, du répertoire `directory`.
+    fn durable_with(directory: &TempDir, options: StoreOptions) -> Store {
+        Store::open_with(&directory.0, StoreOptions { sync: false, storage: Some(StorageMode::Memory), ..options }).unwrap()
+    }
+
+    fn durable(directory: &TempDir) -> Store {
+        durable_with(directory, StoreOptions::default())
+    }
+
+    /// Clé de la fermeture du graphe par défaut sous le régime des essais.
+    fn default_graph() -> ClosureKey {
+        ClosureKey { graphs: [rusted_storage::id::NONE].into(), regime: Entailment::RhoDf }
+    }
+
+    /// Position que porte le fichier de la fermeture du graphe par défaut.
+    fn saved_position(directory: &TempDir) -> Option<JournalPosition> {
+        let (_, header) = saved::Reader::open(&directory.0.join(saved::file_name(&default_graph())))?;
+        Some(header.position)
+    }
+
+    fn position(store: &Store) -> JournalPosition {
+        store.storage.snapshot().journal().expect("magasin durable").position
+    }
+
+    fn saved_count(store: &Store) -> u64 {
+        store.entailment_activity().saved
+    }
+
+    const SCHEMA: &str = "ex:C rdfs:subClassOf ex:D . ex:a0 rdf:type ex:C";
+
+    /// Le fichier d'une fermeture dit de quelle fermeture et de quel état il s'agit, et
+    /// se relit ; un seul octet altéré, où que ce soit, et il n'est plus relu.
+    #[test]
+    fn a_closure_file_says_what_it_holds() {
+        let directory = TempDir::new("fichier");
+        let store = durable(&directory);
+        insert(&store, SCHEMA);
+        assert_eq!(members(&store, None), 1);
+        let path = directory.0.join(saved::file_name(&default_graph()));
+        let bytes = std::fs::read(&path).expect("fichier de la fermeture");
+        let snapshot = store.storage.snapshot();
+        let cache = SnapshotCache::new(&store.inference, &store.storage, &snapshot, None);
+        let options = store.inference.options(Entailment::RhoDf, &cache);
+        // Lit le fichier ; rend la fermeture s'il passe tous les contrôles.
+        let read = |path: &Path| -> Option<Closure> {
+            let (mut reader, header) = saved::Reader::open(path)?;
+            assert_eq!((header.key(), header.bytes), (default_graph(), std::fs::metadata(path).unwrap().len()));
+            let closure = Closure::read(&mut reader, header.image, snapshot.dictionary(), &options, None).unwrap()?;
+            (reader.verified() && header.position == position(&store)).then_some(closure)
+        };
+        let closure = read(&path).expect("fichier intact");
+        assert_eq!(closure.stats().derived, store.entailment_stats()[0].derived);
+        drop(closure);
+        let damaged = directory.0.join("altéré");
+        for at in 0..bytes.len() {
+            let mut copy = bytes.clone();
+            copy[at] ^= 0x10;
+            std::fs::write(&damaged, &copy).unwrap();
+            assert!(read(&damaged).is_none(), "octet {at} altéré sur {}", bytes.len());
+        }
+        for length in 0..bytes.len() {
+            std::fs::write(&damaged, &bytes[..length]).unwrap();
+            assert!(read(&damaged).is_none(), "fichier tronqué à {length} octets");
+        }
+        std::fs::write(&damaged, [&bytes[..], &[0u8]].concat()).unwrap();
+        assert!(read(&damaged).is_none(), "octet en trop");
+    }
+
+    /// Un fichier écrit pour un état plus récent que celui que lit une requête attardée
+    /// n'est pas pour elle : elle ne s'en sert pas, et le laisse en place — même quand
+    /// la mémoire ne tient plus la fermeture, et qu'elle la calcule pour elle-même.
+    #[test]
+    fn a_file_from_a_later_state_is_left_alone() {
+        let directory = TempDir::new("posterieur");
+        let store = durable(&directory);
+        insert(&store, SCHEMA);
+        let earlier = store.storage.snapshot();
+        insert(&store, "ex:a1 rdf:type ex:C");
+        assert_eq!(members(&store, None), 2);
+        assert_eq!(saved_position(&directory), Some(position(&store)));
+        let path = directory.0.join(saved::file_name(&default_graph()));
+        let written = std::fs::read(&path).unwrap();
+        // La mémoire rend ce qu'elle tient ; une requête attardée sur l'état d'avant
+        // l'écriture demande la fermeture.
+        store.inference.lock().closures.clear();
+        let late = SnapshotCache::new(&store.inference, &store.storage, &earlier, None);
+        assert!(late.get(&default_graph()).is_none());
+        assert_eq!(saved_position(&directory), Some(position(&store)), "le fichier a été touché");
+        assert_eq!(store.entailment_activity().reloaded, 0);
+        // Elle la calcule donc, et répond pour l'état qu'elle lit. Ce qu'elle a calculé
+        // ne sert qu'à elle : le dépôt ne le garde pas, et le fichier reste celui de
+        // l'état le plus récent.
+        let options = QueryOptions { entailment: Some(Entailment::RhoDf), ..QueryOptions::default() };
+        let query = store.prepare_query(&format!("{PREFIXES}SELECT ?x WHERE {{ ?x rdf:type ex:D }}"), &options).unwrap();
+        let mut sink = CollectSink::new();
+        store.evaluate_query_at(&earlier, &query, &options, &mut sink).unwrap();
+        assert!(matches!(sink.into_results(), Some(QueryResults::Solutions { rows, .. }) if rows.len() == 1));
+        let activity = store.entailment_activity();
+        assert_eq!((activity.computed, activity.reloaded, activity.saved), (2, 0, 1), "{activity:?}");
+        assert!(store.inference.lock().closures.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), written, "le fichier a été remplacé");
+        // Une requête sur l'état courant, elle, le relit.
+        assert_eq!(members(&store, None), 2);
+        let activity = store.entailment_activity();
+        assert_eq!((activity.computed, activity.reloaded, activity.saved), (2, 1, 1), "{activity:?}");
+    }
+
+    /// Un fichier n'est réécrit que lorsqu'il est loin derrière sa fermeture : après
+    /// autant d'octets de journal qu'il en pèse, 64 Kio au moins.
+    #[test]
+    fn a_file_is_rewritten_once_it_lags_far_behind() {
+        let directory = TempDir::new("retard");
+        let store = durable(&directory);
+        insert(&store, SCHEMA);
+        assert_eq!(members(&store, None), 1);
+        let path = directory.0.join(saved::file_name(&default_graph()));
+        let file_bytes = || std::fs::metadata(&path).unwrap().len();
+        // Ce que le fichier porte : la position de son état, et sa taille.
+        let mut file = (position(&store), file_bytes());
+        assert_eq!((saved_count(&store), saved_position(&directory)), (1, Some(file.0)));
+        let (mut writes, mut waits) = (1, Vec::new());
+        for round in 0..100 {
+            let batch: String = (0..100).map(|i| format!("ex:b{round}x{i} rdf:type ex:C . ")).collect();
+            insert(&store, &batch);
+            assert_eq!(members(&store, None), 1 + 100 * (round + 1));
+            let lag = position(&store).offset - file.0.offset;
+            if lag >= saved::rewrite_after(file.1) {
+                writes += 1;
+                waits.push(lag);
+                file = (position(&store), file_bytes());
+            }
+            assert_eq!((saved_count(&store), saved_position(&directory)), (writes, Some(file.0)), "tour {round}, retard de {lag} octets");
+        }
+        // Cent écritures et autant de requêtes, pour une poignée de sauvegardes : les
+        // premières tous les 64 Kio de journal, les suivantes de plus en plus espacées, à
+        // mesure que le fichier grossit.
+        assert!((5..=7).contains(&writes), "{writes} écritures de fichier : {waits:?}");
+        assert!(waits[0] >= 64 << 10 && waits[0] < 80 << 10, "{waits:?}");
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]), "{waits:?}");
+        assert!(waits[waits.len() - 1] > 2 * waits[0] && file.1 > 128 << 10, "{waits:?}, fichier de {} octets", file.1);
+        assert_eq!(activity(&store), (1, 100, 0));
+    }
+
+    /// Un point de contrôle périme les fichiers : les fermetures que le dépôt tient sont
+    /// aussitôt portées à l'état courant et réécrites — au point de contrôle demandé
+    /// comme à celui qu'une validation déclenche d'elle-même.
+    #[test]
+    fn checkpoints_rewrite_the_files_they_overtake() {
+        let directory = TempDir::new("controle");
+        let store = durable_with(&directory, StoreOptions { checkpoint_wal_bytes: 2000, ..StoreOptions::default() });
+        insert(&store, SCHEMA);
+        assert_eq!(members(&store, None), 1);
+        assert_eq!(saved_count(&store), 1);
+        // Demandé : le journal repart d'un fichier neuf, et le fichier de la fermeture suit.
+        let before = position(&store);
+        assert!(store.checkpoint().unwrap());
+        let after = position(&store);
+        assert_eq!(after.file, before.file + 1);
+        assert_eq!((saved_count(&store), saved_position(&directory)), (2, Some(after)));
+        // Déclenché par une validation, quand le journal a assez grossi : la fermeture
+        // datait de quelques écritures, elle est mise à jour d'abord.
+        let mut round = 0;
+        while position(&store).file == after.file {
+            round += 1;
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+            assert!(round < 100, "aucun point de contrôle après cent écritures");
+        }
+        assert!(round > 3, "point de contrôle dès l'écriture {round}");
+        assert_eq!((saved_count(&store), saved_position(&directory)), (3, Some(position(&store))));
+        let stats = store.entailment_stats();
+        assert!(stats.len() == 1 && stats[0].current && stats[0].updates == 1, "{stats:?}");
+        assert_eq!(activity(&store), (1, 1, 0));
+        assert_eq!(members(&store, None), 1 + round);
+        assert_eq!(activity(&store), (1, 1, 0));
+
+        // Une fermeture que la mise à jour ne sait pas porter à l'état courant — le graphe
+        // a été vidé d'un bloc — perd son fichier : il ne désignerait plus rien.
+        store.update("CLEAR DEFAULT").unwrap();
+        assert!(store.checkpoint().unwrap());
+        assert_eq!((saved_count(&store), saved_position(&directory)), (3, None));
+        assert!(store.entailment_stats().is_empty());
+        // La requête suivante la recalcule, et la sauvegarde à nouveau.
+        assert_eq!(members(&store, None), 0);
+        assert_eq!((saved_count(&store), saved_position(&directory)), (4, Some(position(&store))));
+    }
+
+    /// En mode disque, une validation qui écrit tous les niveaux volatils dans les
+    /// fichiers d'index tronque le journal du magasin : c'est un point de contrôle, et
+    /// les fichiers des fermetures le suivent dans la foulée, sans attendre de requête.
+    /// Un arrêt à cet instant ne fait donc rien recalculer.
+    #[test]
+    fn commits_that_truncate_the_journal_rewrite_the_files_on_disk_too() {
+        let directory = TempDir::new("troncature");
+        // Sous ces réglages d'essai, chaque validation ou presque écrit les niveaux volatils.
+        let open = || {
+            let storage = rusted_storage::open_on_disk(&directory.0, &DiskOptions::tiny()).unwrap();
+            Store::from_storage(storage, StoreOptions::default())
+        };
+        let store = open();
+        insert(&store, SCHEMA);
+        assert_eq!(members(&store, None), 1);
+        assert_eq!((saved_count(&store), saved_position(&directory)), (1, Some(position(&store))));
+        // Vrai si le journal du magasin mène encore de la position `from` à l'état courant.
+        let reaches = |store: &Store, from: &JournalPosition| {
+            let state = store.storage.snapshot().journal().unwrap();
+            matches!(store.storage.journal_changes(from, &state, usize::MAX), JournalChanges::Changes(_))
+        };
+        let (mut truncations, mut waits) = (0, 0);
+        for round in 1..=20 {
+            let file = saved_position(&directory).expect("fichier de la fermeture");
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+            let state = store.storage.snapshot().journal().unwrap();
+            let stats = store.entailment_stats();
+            if state.covers(&file) {
+                // Le journal mène encore du fichier à l'état courant : rien n'est fait
+                // avant la requête suivante.
+                waits += 1;
+                assert!(!stats[0].current, "tour {round} : {stats:?}");
+                assert_eq!(saved_position(&directory), Some(file), "tour {round}");
+            } else {
+                // La fermeture a été portée à l'état courant et réécrite par la validation.
+                truncations += 1;
+                assert!(stats[0].current, "tour {round} : {stats:?}");
+                assert_eq!(saved_position(&directory), Some(state.position), "tour {round}");
+            }
+            // Avant comme après la requête, le fichier vaut pour un état d'où le journal
+            // mène à l'état courant.
+            assert!(reaches(&store, &saved_position(&directory).unwrap()), "tour {round}");
+            assert_eq!(members(&store, None), 1 + round);
+            assert!(reaches(&store, &saved_position(&directory).unwrap()), "tour {round}");
+        }
+        assert!(truncations >= 5 && waits >= 1, "{truncations} troncatures et {waits} attentes en vingt écritures");
+        assert_eq!(activity(&store), (1, 20, 0));
+        // Une dernière écriture qui tronque le journal ; puis l'arrêt, sans requête.
+        let mut round = 20;
+        loop {
+            round += 1;
+            let file = saved_position(&directory).unwrap();
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+            if !store.storage.snapshot().journal().unwrap().covers(&file) {
+                break;
+            }
+            assert!(round < 40, "aucune troncature en vingt écritures");
+        }
+        drop(store);
+        let store = open();
+        assert_eq!(members(&store, None), 1 + round);
+        let activity = store.entailment_activity();
+        assert_eq!((activity.computed, activity.reloaded), (0, 1), "{activity:?}");
+    }
+
+    /// Noms des membres de la classe ex:D dans le graphe par défaut, triés.
+    fn member_names(store: &Store) -> Vec<String> {
+        let options = QueryOptions { entailment: Some(Entailment::RhoDf), ..QueryOptions::default() };
+        let query = format!("{PREFIXES}SELECT ?x WHERE {{ ?x rdf:type ex:D }}");
+        let mut names: Vec<String> = match store.query_with(&query, &options).unwrap() {
+            QueryResults::Solutions { rows, .. } => rows.iter().map(|row| format!("{:?}", row[0])).collect(),
+            other => panic!("{other:?}"),
+        };
+        names.sort();
+        names
+    }
+
+    /// Mode disque : un arrêt brutal à n'importe quelle étape d'une validation laisse un
+    /// fichier de fermeture que la réouverture relit à bon escient ou écarte — que la
+    /// transaction interrompue ait survécu ou non, qu'elle ait tronqué le journal ou non.
+    #[test]
+    fn a_crash_during_a_commit_leaves_files_that_are_reloaded_or_set_aside() {
+        use rusted_storage::Tuning;
+        use rusted_storage::disk::store::{Step, open_with_probe};
+        let tiny = DiskOptions::tiny();
+        // Réglages d'essai, où presque chaque validation écrit les niveaux volatils dans
+        // les fichiers d'index ; les mêmes, où les petites transactions sont
+        // journalisées ; ceux de l'exécutable, où celles-ci ne font que s'ajouter au journal.
+        let journaled = DiskOptions { tuning: Some(Tuning { pending_limit: 64, log_limit: 64, level_base: 8, ..tiny.tuning.unwrap() }), ..tiny.clone() };
+        let standard = DiskOptions { memory: rusted_storage::MIN_MEMORY, sync: false, ..DiskOptions::default() };
+        // Cas rencontrés : transaction perdue ; fichier relu tel quel, relu puis rattrapé
+        // par le journal, écarté.
+        let (mut lost, mut as_is, mut caught_up, mut set_aside) = (0, 0, 0, 0);
+        for (label, options) in [("essai", &tiny), ("journalisé", &journaled), ("ordinaire", &standard)] {
+            for step in [Step::Flushed, Step::Journaled, Step::ManifestReady, Step::ManifestInstalled, Step::Done] {
+                for size in [1, 12] {
+                    let context = format!("réglages « {label} », étape {step:?}, {size} ajout(s)");
+                    let directory = TempDir::new("etape");
+                    let (storage, probe) = open_with_probe(&directory.0, options).unwrap();
+                    let store = Store::from_storage(storage, StoreOptions::default());
+                    insert(&store, SCHEMA);
+                    for round in 1..=4 {
+                        insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+                    }
+                    let before = member_names(&store);
+                    assert_eq!(before.len(), 5);
+                    let file = saved_position(&directory).expect("fichier de la fermeture");
+                    // La transaction interrompue : un retrait et `size` ajouts. Le répertoire
+                    // est copié tel qu'il est à l'étape `step` de sa validation.
+                    let copy = TempDir::new("etape-copie");
+                    probe.copy_at(step, &copy.0);
+                    let added: String = (0..size).map(|i| format!("ex:b{i} rdf:type ex:C . ")).collect();
+                    store.update(&format!("{PREFIXES}DELETE DATA {{ ex:a1 rdf:type ex:C }} ; INSERT DATA {{ {added} }}")).unwrap();
+                    let after = member_names(&store);
+                    assert_eq!(after.len(), 4 + size, "{context}");
+                    if probe.is_pending() {
+                        // Une transaction que le journal porte n'écrit pas de manifeste, et
+                        // réciproquement.
+                        continue;
+                    }
+                    let reopen = |engine| {
+                        let storage = rusted_storage::open_on_disk(&copy.0, options).unwrap();
+                        Store::from_storage(storage, StoreOptions { entailment_engine: engine, ..StoreOptions::default() })
+                    };
+                    // Ce que la copie contient, d'après le moteur de référence, qui ne lit
+                    // pas les fichiers : tout de la transaction, ou rien.
+                    let reference = reopen(EntailmentEngine::Reference);
+                    let expected = member_names(&reference);
+                    assert_eq!(reference.entailment_activity().reloaded, 0);
+                    drop(reference);
+                    let durable = expected == after;
+                    assert!(durable || expected == before, "{context} : {expected:?}");
+                    match step {
+                        Step::Flushed | Step::ManifestReady => assert!(!durable, "{context}"),
+                        Step::Journaled | Step::ManifestInstalled | Step::Done => assert!(durable, "{context}"),
+                    }
+                    let reopened = reopen(EntailmentEngine::Incremental);
+                    let state = reopened.storage.snapshot().journal().unwrap();
+                    assert_eq!(member_names(&reopened), expected, "{context}");
+                    let activity = reopened.entailment_activity();
+                    let outcome = (activity.computed, activity.reloaded);
+                    if state.covers(&file) {
+                        // Le journal mène du fichier à l'état retrouvé : la fermeture est
+                        // relue, et rattrapée de la transaction si elle a survécu.
+                        assert_eq!(outcome, (0, 1), "{context} : fichier {file:?}, état {state:?}");
+                        assert_eq!(state.position != file, durable, "{context}");
+                        if durable { caught_up += 1 } else { as_is += 1 }
+                    } else {
+                        // La transaction a tronqué le journal, et l'arrêt a précédé la
+                        // réécriture du fichier : il est écarté, la fermeture recalculée.
+                        assert_eq!(outcome, (1, 0), "{context} : fichier {file:?}, état {state:?}");
+                        assert!(durable, "{context}");
+                        set_aside += 1;
+                    }
+                    lost += usize::from(!durable);
+                    // Le fichier que la réouverture laisse vaut pour l'état retrouvé, ou
+                    // pour un état d'où le journal y mène.
+                    let left = saved_position(&copy).expect("fichier de la fermeture");
+                    assert!(state.covers(&left), "{context} : fichier {left:?}, état {state:?}");
+                }
+            }
+        }
+        assert!(lost >= 6 && as_is >= 6 && caught_up >= 6 && set_aside >= 4, "{lost} {as_is} {caught_up} {set_aside}");
+    }
+
+    /// Après trois écritures de fichier manquées d'affilée, le dépôt cesse d'essayer ;
+    /// les requêtes n'en savent rien.
+    #[test]
+    fn saving_stops_after_repeated_failures() {
+        let directory = TempDir::new("echecs");
+        let store = durable(&directory);
+        insert(&store, SCHEMA);
+        // Un répertoire occupe le nom sous lequel le fichier s'écrit d'abord.
+        let file = saved::file_name(&default_graph());
+        let obstacle = directory.0.join(file.replace(".bin", ".tmp"));
+        std::fs::create_dir(&obstacle).unwrap();
+        for round in 1..=5 {
+            assert_eq!(members(&store, None), round);
+            assert_eq!(store.inference.save_failures.load(Ordering::Relaxed), (round as u32).min(SAVE_ATTEMPTS));
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+        }
+        assert!(!store.inference.saves() && store.inference.uses_files());
+        std::fs::remove_dir(&obstacle).unwrap();
+        assert_eq!(members(&store, None), 6);
+        assert_eq!((saved_count(&store), saved_position(&directory)), (0, None));
+        assert_eq!(activity(&store), (1, 5, 0));
+        // Un point de contrôle n'y change rien.
+        assert!(store.checkpoint().unwrap());
+        assert_eq!((saved_count(&store), saved_position(&directory)), (0, None));
     }
 }
