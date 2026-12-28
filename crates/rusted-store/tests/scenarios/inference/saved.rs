@@ -15,11 +15,11 @@ use rusted_store::EntailmentActivity;
 use std::path::{Path, PathBuf};
 
 /// Régimes dont les fermetures sont gardées d'une requête à l'autre.
-const REGIMES: [Entailment; 3] = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
+pub(super) const REGIMES: [Entailment; 3] = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
 
 /// Réglages de stockage d'un magasin durable.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Profile {
+pub(super) enum Profile {
     /// Ceux de l'exécutable : le journal du magasin retient des milliers d'écritures.
     Standard,
     /// Réglages d'essai : le journal est tronqué à presque chaque écriture — par un point
@@ -31,16 +31,20 @@ fn options() -> StoreOptions {
     StoreOptions { entailment_engine: engine(), ..StoreOptions::default() }
 }
 
-fn saving() -> bool {
+pub(super) fn saving() -> bool {
     engine() == EntailmentEngine::Incremental
 }
 
-fn open_under(profile: Profile, path: &Path, options: StoreOptions) -> Store {
-    let opened = match profile {
+pub(super) fn open_under(profile: Profile, path: &Path, options: StoreOptions) -> Store {
+    try_open_under(profile, path, options).expect("ouverture du magasin durable")
+}
+
+/// Comme [`open_under`] ; l'ouverture peut échouer (répertoire abîmé).
+pub(super) fn try_open_under(profile: Profile, path: &Path, options: StoreOptions) -> Result<Store, Error> {
+    match profile {
         Profile::Standard => crate::open_standard(path, options),
         Profile::Tight => crate::open_with(path, StoreOptions { checkpoint_wal_bytes: 200, ..options }),
-    };
-    opened.expect("ouverture du magasin durable")
+    }
 }
 
 /// Fichiers du répertoire dont le nom commence par `prefix`, triés.
@@ -61,7 +65,7 @@ fn closure_files(directory: &Path) -> Vec<PathBuf> {
 
 /// Copie du répertoire d'un magasin : prise pendant qu'il est ouvert, c'est ce qu'un
 /// arrêt brutal du processus laisserait.
-fn copy_of(directory: &Path, label: &str) -> TempDir {
+pub(super) fn copy_of(directory: &Path, label: &str) -> TempDir {
     let copy = TempDir::new(label);
     for entry in std::fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
@@ -75,16 +79,16 @@ fn copy_of(directory: &Path, label: &str) -> TempDir {
 /// Ce que l'inférence a coûté : fermetures calculées, mises à jour, abandonnées, relues
 /// du disque, écrites sur disque.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Cost {
-    computed: u64,
-    updated: u64,
-    abandoned: u64,
-    reloaded: u64,
-    saved: u64,
+pub(super) struct Cost {
+    pub(super) computed: u64,
+    pub(super) updated: u64,
+    pub(super) abandoned: u64,
+    pub(super) reloaded: u64,
+    pub(super) saved: u64,
 }
 
 impl Cost {
-    fn of(store: &Store) -> Cost {
+    pub(super) fn of(store: &Store) -> Cost {
         let EntailmentActivity { computed, updated, abandoned, reloaded, saved } = store.entailment_activity();
         Cost { computed, updated, abandoned, reloaded, saved }
     }
@@ -199,12 +203,12 @@ fn assert_answers_alike(durable: &Durable, reference: &Store, context: &str) {
     }
 }
 
-const LIBRARY: &str = "ex:Article rdfs:subClassOf ex:Publication . ex:Publication rdfs:subClassOf ex:Document .
+pub(super) const LIBRARY: &str = "ex:Article rdfs:subClassOf ex:Publication . ex:Publication rdfs:subClassOf ex:Document .
 ex:publishes rdfs:range ex:Publication ; rdfs:domain ex:Publisher ; rdfs:subPropertyOf ex:produces .
 ex:book1 rdf:type ex:Publication . ex:book2 rdf:type ex:Article . ex:MITPress ex:publishes ex:book3 .
 ex:book1 ex:title \"Titre\" ; rdf:_1 ex:chapter1 .";
 
-const SHELF: &str = "ex:Novel rdfs:subClassOf ex:Publication . ex:book4 rdf:type ex:Novel . ex:Elsevier ex:publishes ex:book5 .";
+pub(super) const SHELF: &str = "ex:Novel rdfs:subClassOf ex:Publication . ex:book4 rdf:type ex:Novel . ex:Elsevier ex:publishes ex:book5 .";
 
 /// Un magasin, trois graphes : le graphe par défaut et deux graphes nommés.
 fn library(durable: &Durable, reference: &Store) {

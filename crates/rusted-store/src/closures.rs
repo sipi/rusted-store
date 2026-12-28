@@ -1484,4 +1484,95 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         assert_eq!((saved_count(&store), file.exists()), (1, true));
         assert_eq!(activity(&store), (1, 0, 0));
     }
+
+    /// Mode disque : une lecture échoue pendant que le dépôt tient une fermeture, ou
+    /// juste avant qu'il n'en relise une. Tout ce qu'il en ferait désormais — la mettre à
+    /// jour, la réécrire parce que son fichier est loin derrière, la porter à travers un
+    /// point de contrôle — partirait d'un parcours peut-être tronqué. Les réponses sont
+    /// refusées, et plus aucun fichier de fermeture n'est écrit, par aucun chemin : le
+    /// magasin rouvert relit celui d'avant la défaillance, et répond juste.
+    #[test]
+    fn nothing_is_saved_once_a_read_has_failed() {
+        const BATCH: usize = 3000;
+        let directory = TempDir::new("defaillance");
+        let options = || StoreOptions { sync: false, storage: Some(StorageMode::Disk), ..StoreOptions::default() };
+        let file = directory.0.join(saved::file_name(&default_graph()));
+        let rhodf = || QueryOptions { entailment: Some(Entailment::RhoDf), ..QueryOptions::default() };
+        // Nombre de membres déduits de la classe ex:D, ou l'erreur de la requête.
+        let members = |store: &Store| match store.query_with(&format!("{PREFIXES}SELECT ?x WHERE {{ ?x rdf:type ex:D }}"), &rhodf()) {
+            Ok(QueryResults::Solutions { rows, .. }) => Ok(rows.len()),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+        // Une transaction assez grosse pour que le fichier soit à réécrire : elle met au
+        // journal plus d'octets qu'il n'en faut (`saved::rewrite_after`).
+        let batch = |store: &Store, from: usize| {
+            let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+            let data: String = (from..from + BATCH).map(|member| format!("<http://example.org/b{member}> <{rdf}type> <http://example.org/C> .\n")).collect();
+            store.load_str(&data, RdfFormat::NTriples, &LoadOptions::default()).unwrap();
+        };
+        let fail = |store: &Store| {
+            store.storage.disk_context().expect("mode disque").fail(&StorageError::Corrupted("lecture en échec (essai)".into()));
+            assert!(store.health().is_err());
+        };
+        let refused = |outcome: Result<usize, Error>| {
+            let error = outcome.expect_err("réponse refusée");
+            assert!(matches!(error, Error::Storage(StorageError::Corrupted(_))), "{error:?}");
+        };
+        let reloaded = |store: &Store| store.entailment_activity().reloaded;
+
+        // La fermeture est tenue, et la lecture échoue avant sa mise à jour.
+        let before = {
+            let store = Store::open_with(&directory.0, options()).unwrap();
+            insert(&store, SCHEMA);
+            assert_eq!(members(&store).unwrap(), 1);
+            assert_eq!(saved_count(&store), 1);
+            // Témoin : sans défaillance, la mise à jour qui suit une grosse transaction
+            // réécrit le fichier.
+            batch(&store, 0);
+            assert_eq!(members(&store).unwrap(), 1 + BATCH);
+            assert_eq!((activity(&store), saved_count(&store)), ((1, 1, 0), 2), "témoin : fichier loin derrière, réécrit");
+            let before = std::fs::read(&file).unwrap();
+            batch(&store, BATCH);
+            fail(&store);
+            refused(members(&store));
+            // La fermeture a été mise à jour en mémoire, où elle ne sert plus à personne.
+            assert_eq!((activity(&store), saved_count(&store)), ((1, 2, 0), 2), "fermeture sauvegardée après une lecture en échec");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "fichier réécrit après une lecture en échec");
+            // Une mise à jour sous inférence est refusée, elle aussi.
+            let update = format!("{PREFIXES}INSERT {{ ?x ex:seen ex:D }} WHERE {{ ?x rdf:type ex:D }}");
+            assert!(store.update_with(&update, &UpdateOptions { entailment: Some(Entailment::RhoDf), ..UpdateOptions::default() }).is_err());
+            before
+        };
+        // La fermeture n'est pas tenue : la lecture échoue avant qu'elle ne soit relue,
+        // puis mise à jour de ce que le journal rapporte.
+        {
+            let store = Store::open_with(&directory.0, options()).unwrap();
+            fail(&store);
+            refused(members(&store));
+            assert_eq!((reloaded(&store), activity(&store), saved_count(&store)), (1, (0, 1, 0), 0), "fermeture relue, puis sauvegardée après une lecture en échec");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "fichier réécrit après une lecture en échec");
+        }
+        // Un point de contrôle, un compactage, une relecture demandée : le fichier reste
+        // ce qu'il était, ou disparaît — il n'est jamais réécrit.
+        {
+            let store = Store::open_with(&directory.0, options()).unwrap();
+            fail(&store);
+            let _ = store.checkpoint();
+            let _ = store.optimize();
+            store.reload_entailments();
+            refused(members(&store));
+            assert_eq!(saved_count(&store), 0, "fermeture sauvegardée après une lecture en échec");
+            assert!(std::fs::read(&file).map_or(true, |bytes| bytes == before), "fichier réécrit après une lecture en échec");
+        }
+        // Rouvert, le magasin répond juste : rien de ce qui a suivi la défaillance n'a
+        // été validé ni gardé.
+        let store = Store::open_with(&directory.0, options()).unwrap();
+        assert_eq!(members(&store).unwrap(), 1 + 2 * BATCH);
+        let seen = store.query(&format!("{PREFIXES}SELECT ?x WHERE {{ ?x ex:seen ?y }}")).unwrap();
+        assert!(matches!(seen, QueryResults::Solutions { ref rows, .. } if rows.is_empty()), "{seen:?}");
+        store.health().unwrap();
+        // Sain, il sauvegarde de nouveau.
+        assert_eq!(saved_count(&store), 1);
+    }
 }

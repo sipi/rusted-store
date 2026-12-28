@@ -60,9 +60,10 @@ w3c=$(executable w3c test)
 checks=$(executable inference_checks test)
 store_unit=$(executable rusted_store lib)
 scenarios=$(executable store test)
+scenarios_on_disk=$(executable store_on_disk test)
 server=$(executable server test)
 cli=$(executable cli test)
-for binary in "$unit" "$junction_unit" "$junction" "$properties" "$w3c" "$checks" "$store_unit" "$scenarios" "$server" "$cli"; do
+for binary in "$unit" "$junction_unit" "$junction" "$properties" "$w3c" "$checks" "$store_unit" "$scenarios" "$scenarios_on_disk" "$server" "$cli"; do
     if [ -z "$binary" ] || [ ! -x "$binary" ]; then
         echo "exécutable de test introuvable" >&2
         exit 2
@@ -102,6 +103,8 @@ run_batteries() {
     RUSTED_INFERENCE_CASES=20 battery "contrôles croisés" "$checks" -q || return
     battery "serveur" "$server" -q entailment || return
     battery "ligne de commande" "$cli" -q entailment || return
+    # Les mêmes scénarios, en mode disque : là seulement une lecture peut échouer.
+    battery "scénarios (mode disque)" "$scenarios_on_disk" -q inference || return
     echo ""
 }
 

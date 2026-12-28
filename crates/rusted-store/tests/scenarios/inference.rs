@@ -9,6 +9,7 @@ use rusted_store::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod damaged;
 mod saved;
 
 const PREFIXES: &str = "PREFIX ex: <http://example.org/>
