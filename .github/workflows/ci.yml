@@ -93,9 +93,9 @@ jobs:
             code=1
           fi
           if [ "$code" -eq 0 ]; then
-            echo "::notice title=Scénarios d'inférence, moteur de référence::$bilan"
+            echo "::notice title=Scénarios d'inférence sous le moteur de référence::$bilan"
           else
-            echo "::error title=Scénarios d'inférence, moteur de référence::$bilan"
+            echo "::error title=Scénarios d'inférence sous le moteur de référence::$bilan"
           fi
           exit "$code"
 
