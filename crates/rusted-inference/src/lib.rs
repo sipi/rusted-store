@@ -9,7 +9,9 @@
 //!   ([`consistency`]) ;
 //! * le test « un graphe en entraîne un autre » ([`entail`]) ;
 //! * le contrôle d'une fermeture par les conditions sémantiques normatives
-//!   ([`semantics`]).
+//!   ([`semantics`]) ;
+//! * la maintenance d'une fermeture quand le graphe change ([`maintain`]), sans la
+//!   recalculer.
 //!
 //! La conception est décrite dans `docs/inference/`.
 
@@ -21,6 +23,7 @@ pub mod engine;
 pub mod entail;
 pub mod graph;
 pub mod index;
+pub mod maintain;
 pub mod mutation;
 pub mod regime;
 pub mod rule;
@@ -62,6 +65,14 @@ pub trait Terms {
     /// l'espace de valeurs contient la valeur du littéral. Rien pour un littéral d'un
     /// type non reconnu ou mal formé, ni pour un terme qui n'est pas un littéral.
     fn datatypes(&self, literal: Term, visit: &mut dyn FnMut(Term));
+
+    /// Intervalle fermé qui contient tous les termes-triplets et eux seuls, quand la
+    /// table range ses termes ainsi ; `None` sinon. Il permet de trouver sans tout
+    /// parcourir les triplets dont l'objet est un terme-triplet
+    /// ([`Source::scan_objects`]).
+    fn triple_terms(&self) -> Option<(Term, Term)> {
+        None
+    }
 }
 
 /// Ensemble de triplets interrogeable par motif.
@@ -72,6 +83,13 @@ pub trait Source {
 
     /// Vrai si le triplet appartient à l'ensemble.
     fn contains(&self, triple: &Triple) -> bool;
+
+    /// Appelle `visit` pour chaque triplet dont l'objet est dans l'intervalle fermé
+    /// `[low, high]`, comme [`Source::scan`]. Les sources triées par objet le font sans
+    /// tout parcourir.
+    fn scan_objects(&self, low: Term, high: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        self.scan(0, 0, 0, &mut |triple| triple[2] < low || triple[2] > high || visit(triple))
+    }
 }
 
 impl<S: Source + ?Sized> Source for &S {
@@ -81,5 +99,9 @@ impl<S: Source + ?Sized> Source for &S {
 
     fn contains(&self, triple: &Triple) -> bool {
         (**self).contains(triple)
+    }
+
+    fn scan_objects(&self, low: Term, high: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        (**self).scan_objects(low, high, visit)
     }
 }

@@ -6,7 +6,11 @@ régime (triplets déduits, tours, durée, mémoire) ; puis, par requête et par
 nombre de réponses et durée médiane une fois la fermeture acquise.
 
     python3 bench/inference.py --universities 1 [--storage memory|disk] [--runs 7]
+                               [--engine incremental|reference]
                                [--report fichier.md] [--binary target/release/rusted]
+
+`--engine reference` mesure la version simple de l'inférence — point fixe naïf, recalculé
+après chaque écriture ; sans cette option, c'est le moteur par défaut de l'exécutable.
 
 Bibliothèque standard seulement. Les durées dépendent de la machine : le rapport la décrit.
 """
@@ -93,11 +97,12 @@ def measure(options, log):
         log(f"chargé en {load_seconds:.1f} s")
 
         # Calcul de la fermeture, à froid, dans un processus par régime.
+        engine = ["--entailment-engine", options.engine] if options.engine else []
         closures = {}
         for regime in REGIMES[1:]:
             done, seconds = run(
                 [binary, "query", "--location", store, "--entailment", regime, "--entailment-memory", options.memory,
-                 "--entailment-stats", "ASK { ?s ?p ?o }"]
+                 "--entailment-stats"] + engine + ["ASK { ?s ?p ?o }"]
             )
             found = STATS.search(done.stderr)
             if done.returncode != 0 or not found:
@@ -116,7 +121,7 @@ def measure(options, log):
         port = free_port()
         server = subprocess.Popen(
             [binary, "serve", "--location", store, "--bind", f"127.0.0.1:{port}", "--timeout", "0", "--memory-limit", "0",
-             "--entailment-memory", options.memory, "--read-only"],
+             "--entailment-memory", options.memory, "--read-only"] + engine,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -158,7 +163,8 @@ def report(options, measures):
         f"## {options.universities} université(s), mode {options.storage}",
         "",
         f"Machine : {machine()}. {spaced(measures['triples'])} triplets explicites, chargés en "
-        f"{measures['load_seconds']:.1f} s. Durées médianes sur {options.runs} exécutions.",
+        f"{measures['load_seconds']:.1f} s. Durées médianes sur {options.runs} exécutions."
+        + (f" Moteur d'inférence : {options.engine}." if options.engine else ""),
         "",
         "### Calcul des triplets déduits",
         "",
@@ -197,6 +203,7 @@ def main(argv=None):
     parser.add_argument("--storage", choices=["memory", "disk"], default="memory")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--memory", default="3G", help="plafond de la mémoire des triplets déduits")
+    parser.add_argument("--engine", choices=["incremental", "reference"], help="moteur d'inférence (par défaut : celui de l'exécutable)")
     parser.add_argument("--binary", default="target/release/rusted")
     parser.add_argument("--report", help="fichier Markdown à écrire (par défaut : la sortie standard)")
     options = parser.parse_args(argv)

@@ -8,7 +8,10 @@
 #             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md) ;
 #   mutations les altérations délibérées de l'inférence (règle retirée, axiome en moins,
 #             filtre désactivé…) : chacune doit faire échouer un test
-#             (scripts/inference-mutations.sh, docs/inference/).
+#             (scripts/inference-mutations.sh, docs/inference/) ;
+#   tenue     les triplets déduits tenus à jour au fil d'une suite d'écritures, sur un jeu
+#             de type LUBM : le moteur incrémental et le moteur de référence doivent
+#             rendre, à la fin, les mêmes triplets (bench/maintenance.py).
 #
 # Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow », où se
 # choisissent la graine et la conservation des pièces) ; sur les pull requests qui touchent
@@ -46,7 +49,11 @@ on:
       - scripts/inference-mutations.sh
       - crates/rusted-inference/**
       - crates/rusted-sparql/src/entailment.rs
+      - crates/rusted-sparql/src/update.rs
       - crates/rusted-sparql/tests/entailment.rs
+      - crates/rusted-store/src/lib.rs
+      - crates/rusted-store/tests/scenarios/inference.rs
+      - crates/rusted-storage/src/storage.rs
 
 permissions:
   contents: read
@@ -217,4 +224,40 @@ jobs:
               grep SURVIVANTE "$RUNNER_TEMP/mutations.tsv" | cut -f 1 | sed 's/^/- `/; s/$/`/'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+  tenue:
+    name: Triplets déduits tenus à jour (jeu de type LUBM, deux moteurs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust, à la version du projet
+        uses: ./.github/actions/rust
+
+      - name: Compilation (profil release)
+        run: cargo build --release -p rusted-cli --locked
+
+      # Le script joue la même suite d'écritures sous chaque moteur et sous chaque régime,
+      # puis compare tout ce que les deux serveurs rendent : il échoue au premier écart.
+      # Les durées qu'il relève dépendent de la machine ; elles sont publiées, non jugées.
+      - name: Écritures puis requêtes, sous les deux moteurs
+        run: |
+          code=0
+          python3 bench/maintenance.py --universities 1 --runs 1 --report "$RUNNER_TEMP/tenue.md" 2>&1 | tee "$RUNNER_TEMP/tenue.txt" || code=$?
+          bilan="$(grep ' : mêmes ' "$RUNNER_TEMP/tenue.txt" | tr '\n' ';' | sed 's/;$//; s/;/ ; /g' || true)"
+          if [ "$code" -eq 0 ] && [ -n "$bilan" ]; then
+            echo "::notice title=Triplets déduits tenus à jour::$bilan"
+          else
+            derniere="$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/tenue.txt" | tail -n 1 | cut -c 1-300 || true)"
+            echo "::error title=Triplets déduits tenus à jour::${derniere:-comparaison non exécutée}"
+            [ "$code" -ne 0 ] || code=1
+          fi
+          if [ -s "$RUNNER_TEMP/tenue.md" ]; then
+            cat "$RUNNER_TEMP/tenue.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$code"

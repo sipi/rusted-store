@@ -346,7 +346,27 @@ python3 bench/inference.py --universities 20 --runs 3 --storage disk --report ra
 ```
 
 Il demande l'exécutable compilé (`cargo build --release`) et Linux pour la mémoire résidente. Des rapports
-sont versionnés dans [`docs/inference/mesures/`](../docs/inference/mesures/).
+sont versionnés dans [`docs/inference/mesures/`](../docs/inference/mesures/) ; `lubm.md` est celui de la
+version simple, que `--engine reference` reproduit.
+
+**Tenue à jour des triplets déduits** (`maintenance.py`). Un serveur reçoit une suite de douze écritures —
+ajouts et retraits de 3, 3 000 puis 30 000 triplets, retrait et ajout d'une sous-classe puis d'un domaine du
+schéma, `INSERT … WHERE` et `DELETE … WHERE` sur des triplets déduits — et, après chacune, une requête sous
+inférence. La suite est jouée sous le moteur de référence, qui recalcule les triplets déduits après chaque
+écriture, et sous le moteur incrémental, qui les met à jour ; sous `rdfs` et sous `rhodf` ; chaque fois sur
+une copie neuve du magasin. Le rapport donne la durée du premier calcul, celle de la requête qui suit chaque
+écriture, et la mémoire résidente des serveurs.
+
+C'est aussi un contrôle de justesse : à la fin de la suite, tout ce que rendent les deux serveurs est
+comparé, par une empreinte indépendante de l'ordre des lignes, et le script échoue au premier écart. Le
+travail `tenue` des campagnes de l'intégration continue le joue ainsi.
+
+```sh
+python3 bench/maintenance.py --universities 1
+python3 bench/maintenance.py --universities 5 --runs 3 --storage disk --report rapport.md
+```
+
+Rapport versionné : [`docs/inference/mesures/maintenance.md`](../docs/inference/mesures/maintenance.md).
 
 ## Vérifier le banc lui-même
 

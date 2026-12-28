@@ -3,11 +3,15 @@
 //! Les graines sont fixes : un échec se rejoue à l'identique. Le nombre de graphes par
 //! propriété se règle par la variable d'environnement `RUSTED_INFERENCE_CASES`.
 
-use rusted_inference::entail::GraphClosure;
+use rusted_inference::engine::Saturation;
+use rusted_inference::entail::{GraphClosure, effective_recognized};
+use rusted_inference::graph::{Entry, TermTable};
+use rusted_inference::index::{LayeredSet, TripleSet};
+use rusted_inference::maintain::{Delta, Derived, Maintenance, Program};
 use rusted_inference::semantics::violations;
 use rusted_inference::testing::{Profile, Random, random_graph, random_probe};
-use rusted_inference::vocab::{RDF_NS, RDFS_NS};
-use rusted_inference::{Recognized, Regime, Verdict, entails};
+use rusted_inference::vocab::{RDF_NS, RDFS_NS, container_membership_index};
+use rusted_inference::{Recognized, Regime, Source, Theory, Verdict, entails};
 use rusted_model::{BlankNode, Subject, Term, Triple};
 use std::collections::BTreeSet;
 
@@ -209,4 +213,211 @@ fn rho_df_is_weaker_than_rdfs_in_general() {
         }
     }
     assert!(strictly_weaker > 0, "aucun graphe ne sépare les deux régimes");
+}
+
+/// Triplet du moteur : trois termes d'une table.
+type Ids = rusted_inference::Triple;
+
+/// Fermeture d'un graphe qui change, tenue hors du magasin comme le magasin la tient :
+/// une table de termes et une théorie fixées une fois, la fermeture du graphe vide à
+/// part, et les triplets déduits propres au graphe, maintenus à chaque changement.
+struct Maintained {
+    table: TermTable,
+    theory: Theory,
+    program: Program,
+    /// Fermeture du graphe vide.
+    base: TripleSet,
+    explicit: TripleSet,
+    derived: LayeredSet,
+}
+
+impl Maintained {
+    /// Fermeture du graphe vide, pour une table qui connaît déjà les termes de `pool`.
+    fn new(regime: Regime, pool: &[Triple]) -> (Self, Vec<Ids>) {
+        let recognized = effective_recognized(regime, &Recognized::none());
+        let mut table = TermTable::new(recognized.clone());
+        let theory = Theory::new(regime, &recognized, &mut table);
+        let ids = table.intern_graph(pool);
+        let mut base = TripleSet::from_triples(theory.seed.clone());
+        Saturation { rules: &theory.rules, terms: &table, fixed: &[], ordinary: false }.run_to_completion(&mut base);
+        let program = Program::new(&theory.rules);
+        (Maintained { table, theory, program, base, explicit: TripleSet::new(), derived: LayeredSet::new() }, ids)
+    }
+
+    /// Les `rdf:_n` qui apparaissent dans un ensemble de triplets, à toute profondeur.
+    fn membership(&self, triples: &TripleSet) -> BTreeSet<rusted_inference::Term> {
+        let mut found = BTreeSet::new();
+        for triple in triples.iter() {
+            for term in triple {
+                rusted_inference::engine::appearing(&self.table, term, &mut |inner| {
+                    if matches!(self.table.entry(inner), Entry::Iri(iri) if container_membership_index(iri).is_some()) {
+                        found.insert(inner);
+                    }
+                });
+            }
+        }
+        found
+    }
+
+    /// Axiomes propres au graphe : ceux des `rdf:_n` qu'il mentionne.
+    fn axioms(&self, members: &BTreeSet<rusted_inference::Term>) -> BTreeSet<Ids> {
+        members.iter().flat_map(|&member| self.theory.membership_axioms(member)).collect()
+    }
+
+    /// Les triplets déduits que le moteur de référence calcule pour le graphe courant.
+    fn recomputed(&self) -> Vec<Ids> {
+        let seed: Vec<Ids> = self
+            .axioms(&self.membership(&self.explicit))
+            .into_iter()
+            .filter(|triple| !self.explicit.contains(triple) && !self.base.contains(triple))
+            .collect();
+        let mut derived = TripleSet::from_triples(seed);
+        Saturation { rules: &self.theory.rules, terms: &self.table, fixed: &[&self.explicit, &self.base], ordinary: false }
+            .run_to_completion(&mut derived);
+        derived.iter().collect()
+    }
+
+    /// Les mêmes, calculés d'un coup par le moteur de maintenance.
+    fn built(&self) -> Vec<Ids> {
+        let seed: Vec<Ids> = self
+            .axioms(&self.membership(&self.explicit))
+            .into_iter()
+            .filter(|triple| !self.explicit.contains(triple) && !self.base.contains(triple))
+            .collect();
+        let mut derived = TripleSet::from_triples(seed);
+        let maintenance =
+            Maintenance { program: &self.program, terms: &self.table, explicit: &self.explicit, axioms: &self.base, ordinary: false, removal_effort: u64::MAX };
+        let built: Result<_, std::convert::Infallible> = maintenance.build(&mut derived, &mut |_| Ok(()));
+        let stats = built.unwrap_or_else(|never| match never {});
+        assert!(stats.rounds >= 1);
+        derived.iter().collect()
+    }
+
+    /// Applique un changement au graphe et maintient la fermeture. Renvoie le nombre de
+    /// triplets entrés dans l'ensemble déduit et sortis de lui.
+    fn change(&mut self, added: &[Ids], removed: &[Ids]) -> (usize, usize) {
+        let added: Vec<Ids> = added.iter().copied().filter(|triple| !self.explicit.contains(triple)).collect();
+        let removed: Vec<Ids> =
+            removed.iter().copied().filter(|triple| self.explicit.contains(triple) && !added.contains(triple)).collect();
+        let before_members = self.membership(&self.explicit);
+        self.explicit.remove_all(&removed);
+        self.explicit.insert_all(added.clone());
+        let after_members = self.membership(&self.explicit);
+        let after_axioms = self.axioms(&after_members);
+        let seed_added: Vec<Ids> = self.axioms(&after_members.difference(&before_members).copied().collect()).into_iter().collect();
+        let seed_removed: Vec<Ids> = self.axioms(&before_members.difference(&after_members).copied().collect()).into_iter().collect();
+        let before: BTreeSet<Ids> = self.derived.iter().collect();
+        let maintenance =
+            Maintenance { program: &self.program, terms: &self.table, explicit: &self.explicit, axioms: &self.base, ordinary: false, removal_effort: u64::MAX };
+        let delta = Delta { added: &added, removed: &removed, seed_added: &seed_added, seed_removed: &seed_removed };
+        let applied: Result<_, std::convert::Infallible> =
+            maintenance.apply(&mut self.derived, &delta, &|triple| after_axioms.contains(triple), &mut |_| Ok(()));
+        let outcome = applied.unwrap_or_else(|never| match never {}).expect("sans borne, la maintenance aboutit");
+        // Le bilan dit ce qui est entré et ce qui est sorti.
+        let after: BTreeSet<Ids> = self.derived.iter().collect();
+        assert!(after.difference(&before).all(|triple| outcome.inserted.binary_search(triple).is_ok()), "entrées non signalées");
+        assert!(before.difference(&after).all(|triple| outcome.deleted.binary_search(triple).is_ok()), "sorties non signalées");
+        assert_eq!(Derived::len(&self.derived), after.len());
+        (after.difference(&before).count(), before.difference(&after).count())
+    }
+
+    /// Ce qu'une requête voit de la fermeture : ses triplets RDF bien formés, sans témoin.
+    fn visible(&self) -> BTreeSet<Triple> {
+        let witness = |term| self.table.any_appearing(term, &|inner| self.theory.witnesses.contains(inner));
+        self.explicit
+            .iter()
+            .chain(self.base.iter())
+            .chain(self.derived.iter())
+            .filter(|triple| !triple.iter().any(|&term| witness(term)))
+            .filter_map(|[s, p, o]| {
+                let subject = self.table.decode(s)?.into_subject()?;
+                let Term::NamedNode(predicate) = self.table.decode(p)? else { return None };
+                Some(Triple::new(subject, predicate, self.table.decode(o)?))
+            })
+            .collect()
+    }
+
+    fn describe(&self, triples: &[Ids]) -> String {
+        triples.iter().map(|&triple| format!("{}\n", self.table.describe_triple(triple))).collect()
+    }
+}
+
+/// CA-INF-10 : la fermeture maintenue au fil des ajouts et des retraits est, après
+/// chaque changement, celle que le moteur de référence recalcule pour le graphe obtenu —
+/// triplet pour triplet, témoins et triplets généralisés compris.
+#[test]
+fn maintained_closures_are_recomputed_closures() {
+    // Chaque graine vaut quatre-vingt-une étapes — trois formes de graphe, trois régimes,
+    // neuf changements : il en faut moins que pour les autres propriétés.
+    let cases = cases().div_ceil(3);
+    let (mut steps, mut inserted, mut deleted, mut kept) = (0u64, 0usize, 0usize, 0usize);
+    for seed in 0..cases {
+        for (rank, profile) in [Profile::Free, Profile::Rdf11, Profile::RhoDf].into_iter().enumerate() {
+            let mut random = Random::new(seed * 7 + rank as u64 + 0x5EED_0000);
+            let size = 12 + random.below(40);
+            let pool = random_graph(&mut random, profile, size);
+            for regime in [Regime::Rdf, Regime::Rdfs, Regime::RhoDf] {
+                let (mut closure, ids) = Maintained::new(regime, &pool);
+                let context = |closure: &Maintained, step: usize| {
+                    format!(
+                        "graine {seed}, {profile:?}, {regime:?}, étape {step}\ngraphe :\n{}",
+                        closure.describe(&closure.explicit.iter().collect::<Vec<_>>())
+                    )
+                };
+                // Le graphe vide n'a aucun triplet déduit qui lui soit propre.
+                assert!(closure.recomputed().is_empty());
+                for step in 0..9 {
+                    // Tantôt un petit changement, tantôt un grand ; tantôt tout part.
+                    let (mut added, mut removed): (Vec<Ids>, Vec<Ids>) = (Vec::new(), Vec::new());
+                    let present: Vec<Ids> = closure.explicit.iter().collect();
+                    match step {
+                        0 => added = ids.iter().copied().filter(|_| random.chance(60)).collect(),
+                        6 => removed = present.clone(),
+                        7 => added = ids.clone(),
+                        _ => {
+                            let (add_share, remove_share) = *random.pick(&[(4, 4), (25, 0), (0, 25), (15, 15), (50, 50), (2, 0), (0, 2)]);
+                            added = ids.iter().copied().filter(|_| random.chance(add_share)).collect();
+                            removed = present.iter().copied().filter(|_| random.chance(remove_share)).collect();
+                        }
+                    }
+                    let before_explicit = closure.explicit.len();
+                    let (entered, left) = closure.change(&added, &removed);
+                    let expected = closure.recomputed();
+                    let actual: Vec<Ids> = closure.derived.iter().collect();
+                    if actual != expected {
+                        let missing: Vec<Ids> = expected.iter().copied().filter(|triple| !actual.contains(triple)).collect();
+                        let extra: Vec<Ids> = actual.iter().copied().filter(|triple| !expected.contains(triple)).collect();
+                        panic!(
+                            "{}\nmanquent :\n{}en trop :\n{}",
+                            context(&closure, step),
+                            closure.describe(&missing),
+                            closure.describe(&extra)
+                        );
+                    }
+                    // Construire d'un coup donne la même chose.
+                    assert_eq!(closure.built(), expected, "construction : {}", context(&closure, step));
+                    steps += 1;
+                    inserted += entered;
+                    deleted += left;
+                    if closure.explicit.len() < before_explicit {
+                        kept += actual.len();
+                    }
+                    // Les couches sont fondues de temps à autre : rien ne doit en dépendre.
+                    if random.chance(30) {
+                        closure.derived.compact();
+                    }
+                }
+                // Vue de l'extérieur, c'est la fermeture que calcule le chemin habituel,
+                // avec sa propre table de termes.
+                let graph: Vec<Triple> = pool.clone();
+                let reference: BTreeSet<Triple> = GraphClosure::new(&graph, regime, &Recognized::none()).visible().into_iter().collect();
+                closure.change(&ids, &[]);
+                assert_eq!(closure.visible(), reference, "vue : graine {seed}, {profile:?}, {regime:?}");
+            }
+        }
+    }
+    // Le test a bien exercé les deux sens, et des retraits qui laissent des déductions.
+    assert!(steps >= 81 * cases, "{steps} étapes");
+    assert!(inserted as u64 > 50 * cases && deleted as u64 > 50 * cases, "{inserted} entrées, {deleted} sorties");
+    assert!(kept as u64 > 50 * cases, "{kept} triplets déduits gardés après un retrait");
 }

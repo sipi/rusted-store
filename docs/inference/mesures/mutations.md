@@ -1,6 +1,6 @@
 # Campagne de mutations de l'inférence
 
-228 mutations, 228 détectées, 0 survivantes.
+254 mutations, 254 détectées, 0 survivantes.
 
 | Mutation | Détectée par |
 |---|---|
@@ -156,18 +156,18 @@
 | `table:rhodf:rule-drop:2b` | tests unitaires |
 | `table:rhodf:premise-drop:2b:1` | tests unitaires |
 | `table:rhodf:constant-swap:2b` | tests unitaires |
-| `table:rhodf:head-reverse:2b` | propriétés |
+| `table:rhodf:head-reverse:2b` | jonction SPARQL |
 | `table:rhodf:rule-drop:3a` | tests unitaires |
 | `table:rhodf:constant-swap:3a` | propriétés |
-| `table:rhodf:head-reverse:3a` | propriétés |
+| `table:rhodf:head-reverse:3a` | jonction SPARQL |
 | `table:rhodf:rule-drop:3b` | tests unitaires |
 | `table:rhodf:constant-swap:3b` | tests unitaires |
-| `table:rhodf:head-reverse:3b` | propriétés |
+| `table:rhodf:head-reverse:3b` | jonction SPARQL |
 | `table:rhodf:rule-drop:4a` | tests unitaires |
 | `table:rhodf:constant-swap:4a` | propriétés |
-| `table:rhodf:head-reverse:4a` | propriétés |
+| `table:rhodf:head-reverse:4a` | jonction SPARQL |
 | `table:rhodf:rule-drop:4b` | tests unitaires |
-| `table:rhodf:constant-swap:4b` | propriétés |
+| `table:rhodf:constant-swap:4b` | jonction SPARQL |
 | `table:rhodf:head-reverse:4b` | propriétés |
 | `table:rhodf:rule-drop:5a` | tests unitaires |
 | `table:rhodf:premise-drop:5a:1` | tests unitaires |
@@ -178,11 +178,11 @@
 | `table:rhodf:constant-swap:5b` | tests unitaires |
 | `table:rhodf:head-reverse:5b` | tests unitaires |
 | `table:rhodf:rule-drop:6a` | tests unitaires |
-| `table:rhodf:constant-swap:6a` | propriétés |
+| `table:rhodf:constant-swap:6a` | jonction SPARQL |
 | `table:rhodf:rule-drop:6b` | tests unitaires |
 | `table:rhodf:head-drop:6b:0` | propriétés |
 | `table:rhodf:head-drop:6b:1` | propriétés |
-| `table:rhodf:constant-swap:6b` | propriétés |
+| `table:rhodf:constant-swap:6b` | jonction SPARQL |
 | `table:rhodf:rule-drop:6d-dom` | tests unitaires |
 | `table:rhodf:constant-swap:6d-dom` | propriétés |
 | `table:rhodf:rule-drop:6d-range` | tests unitaires |
@@ -190,9 +190,9 @@
 | `table:rhodf:rule-drop:7a` | tests unitaires |
 | `table:rhodf:head-drop:7a:0` | propriétés |
 | `table:rhodf:head-drop:7a:1` | propriétés |
-| `table:rhodf:constant-swap:7a` | propriétés |
+| `table:rhodf:constant-swap:7a` | jonction SPARQL |
 | `table:rhodf:rule-drop:7b-dom` | tests unitaires |
-| `table:rhodf:constant-swap:7b-dom` | propriétés |
+| `table:rhodf:constant-swap:7b-dom` | jonction SPARQL |
 | `table:rhodf:rule-drop:7b-range` | tests unitaires |
 | `table:rhodf:constant-swap:7b-range` | propriétés |
 | `table:rhodf:rule-drop:7b-type` | tests unitaires |
@@ -220,9 +220,9 @@
 | `entail:shared-unknowns` | tests unitaires |
 | `sparql:paths-see-entailed` | scénarios |
 | `sparql:describe-entailed` | scénarios |
-| `sparql:base-not-hidden` | scénarios |
+| `sparql:base-not-hidden` | jonction SPARQL |
 | `sparql:bound-as-written` | scénarios |
-| `sparql:merge-not-closed` | scénarios |
+| `sparql:merge-not-closed` | jonction SPARQL |
 | `sparql:private-not-translated` | jonction SPARQL |
 | `sparql:store-names-not-translated` | jonction SPARQL |
 | `sparql:local-names-not-translated` | jonction SPARQL |
@@ -230,5 +230,31 @@
 | `sparql:inconsistent-accepted` | jonction SPARQL |
 | `sparql:update-explicit` | scénarios |
 | `sparql:literals-not-canonical` | scénarios |
-| `cache:stale` | scénarios |
-| `cache:regime-ignored` | scénarios |
+| `sparql:delta-not-netted` | jonction SPARQL |
+| `sparql:delta-of-any-graph` | jonction SPARQL |
+| `sparql:delta-of-one-graph` | jonction SPARQL |
+| `sparql:delta-ignores-clear` | jonction SPARQL |
+| `sparql:update-from-inconsistent` | jonction SPARQL |
+| `sparql:update-with-stale-base` | jonction SPARQL |
+| `sparql:update-ignores-ill-typed` | jonction SPARQL |
+| `sparql:update-ignores-contradictions` | jonction SPARQL |
+| `sparql:update-keeps-membership` | jonction SPARQL |
+| `sparql:update-keeps-hidden` | jonction SPARQL |
+| `sparql:pending-ignored` | scénarios |
+| `sparql:pending-shared` | scénarios |
+| `cache:stale` | dépôt des fermetures |
+| `cache:regime-ignored` | jonction SPARQL |
+| `cache:journal-gap` | dépôt des fermetures |
+| `cache:unknown-changes` | dépôt des fermetures |
+| `cache:journal-trimmed-too-far` | dépôt des fermetures |
+| `cache:journal-start-ignored` | dépôt des fermetures |
+| `maintain:deletion-not-propagated` | tests unitaires |
+| `maintain:removed-not-rederived` | tests unitaires |
+| `maintain:explicit-kept-derived` | tests unitaires |
+| `maintain:no-proof-search` | tests unitaires |
+| `maintain:circular-proofs` | tests unitaires |
+| `maintain:single-round` | tests unitaires |
+| `maintain:stale-memo` | tests unitaires |
+| `maintain:stated-axiom-lost` | tests unitaires |
+| `maintain:axioms-not-withdrawn` | tests unitaires |
+| `maintain:axioms-not-added` | tests unitaires |

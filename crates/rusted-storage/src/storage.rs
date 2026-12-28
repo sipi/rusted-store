@@ -143,9 +143,43 @@ pub trait CommitHook: Send {
     fn checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError>;
 }
 
+/// Observateur des transactions validées : il apprend ce que chacune a changé, pour
+/// tenir à jour ce qu'il a calculé d'un état (les triplets déduits d'un graphe, par
+/// exemple) au lieu de le recalculer.
+///
+/// Il n'y a qu'un écrivain à la fois : les validations sont observées une à une, dans
+/// l'ordre des versions.
+pub trait CommitObserver: Send + Sync {
+    /// Nombre maximal de quads modifiés que l'observateur veut se voir rapporter par
+    /// transaction ; `0` s'il ne veut rien en savoir pour l'instant. Demandé à
+    /// l'ouverture de chaque transaction : une transaction que personne n'observe ne
+    /// garde rien.
+    fn wanted(&self) -> usize;
+
+    /// Appelé à la validation, juste avant la publication de l'état de numéro
+    /// `version` (voir [`Snapshot::version`]) ; l'état précédent porte le numéro
+    /// `version - 1`.
+    ///
+    /// `changes` est la suite des modifications qui mènent de l'un à l'autre, dans
+    /// l'ordre où elles ont été appliquées — vide si la transaction n'a rien changé ;
+    /// `None` si elle n'a pas été gardée : trop volumineuse, ou non demandée à
+    /// l'ouverture de la transaction.
+    ///
+    /// L'appel a lieu sous le verrou de l'écrivain : il doit être bref, et ne doit pas
+    /// ouvrir de transaction.
+    fn committed(&self, version: u64, changes: Option<Vec<Change>>);
+}
+
 pub(crate) struct WriterState {
     dict_writer: DictWriter,
     hook: Option<Box<dyn CommitHook>>,
+    observer: Option<Arc<dyn CommitObserver>>,
+}
+
+/// État publié, et son numéro : chaque validation en publie un nouveau.
+struct Published {
+    state: Arc<State>,
+    version: u64,
 }
 
 /// Limites d'une transaction, selon le mode de stockage.
@@ -160,7 +194,7 @@ struct Limits {
 /// Magasin de quads : état courant, dictionnaire, écrivain unique.
 pub struct Storage {
     dictionary: Arc<Dictionary>,
-    current: RwLock<Arc<State>>,
+    current: RwLock<Published>,
     writer: Mutex<WriterState>,
     /// Contexte du mode disque ; `None` pour un magasin en mémoire.
     disk: Option<Arc<DiskContext>>,
@@ -191,6 +225,7 @@ pub struct DiskStats {
 pub struct Snapshot {
     state: Arc<State>,
     dictionary: Arc<Dictionary>,
+    version: u64,
 }
 
 impl Snapshot {
@@ -203,6 +238,14 @@ impl Snapshot {
     /// calculé pour un état.
     pub fn shared_state(&self) -> &Arc<State> {
         &self.state
+    }
+
+    /// Numéro de l'état de l'instantané : `0` pour l'état que le magasin avait à son
+    /// ouverture, puis un de plus à chaque transaction validée, qu'elle ait changé
+    /// quelque chose ou non. Deux instantanés de même numéro montrent le même état. Le
+    /// numéro ne vaut que pour ce magasin ouvert : il repart de zéro à chaque ouverture.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn dictionary(&self) -> &Dictionary {
@@ -227,8 +270,8 @@ impl Storage {
     pub fn from_parts(dictionary: Dictionary, dict_writer: DictWriter, state: State) -> Self {
         Self {
             dictionary: Arc::new(dictionary),
-            current: RwLock::new(Arc::new(state)),
-            writer: Mutex::new(WriterState { dict_writer, hook: None }),
+            current: RwLock::new(Published { state: Arc::new(state), version: 0 }),
+            writer: Mutex::new(WriterState { dict_writer, hook: None, observer: None }),
             disk: None,
             limits: Limits { pending: usize::MAX, logged: MAX_LOGGED_CHANGES },
         }
@@ -246,8 +289,8 @@ impl Storage {
         let limits = Limits { pending: tuning.pending_limit.max(1), logged: tuning.log_limit.min(MAX_LOGGED_CHANGES) };
         Self {
             dictionary: Arc::new(dictionary),
-            current: RwLock::new(Arc::new(state)),
-            writer: Mutex::new(WriterState { dict_writer, hook: None }),
+            current: RwLock::new(Published { state: Arc::new(state), version: 0 }),
+            writer: Mutex::new(WriterState { dict_writer, hook: None, observer: None }),
             disk: Some(context),
             limits,
         }
@@ -294,14 +337,20 @@ impl Storage {
         self.lock_writer().hook = hook;
     }
 
+    /// Installe l'observateur des transactions validées (un seul à la fois). Attend la
+    /// fin de la transaction en cours : il observe toutes celles qui s'ouvrent ensuite.
+    pub fn set_commit_observer(&self, observer: Option<Arc<dyn CommitObserver>>) {
+        self.lock_writer().observer = observer;
+    }
+
     pub fn dictionary(&self) -> &Arc<Dictionary> {
         &self.dictionary
     }
 
     /// Instantané de l'état courant.
     pub fn snapshot(&self) -> Snapshot {
-        let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
-        Snapshot { state, dictionary: Arc::clone(&self.dictionary) }
+        let current = self.current.read().unwrap_or_else(|e| e.into_inner());
+        Snapshot { state: Arc::clone(&current.state), dictionary: Arc::clone(&self.dictionary), version: current.version }
     }
 
     /// Écrit un point de contrôle de l'état courant. Renvoie `false` si le magasin
@@ -319,7 +368,7 @@ impl Storage {
         let mut writer = self.lock_writer();
         let writer = &mut *writer;
         self.dictionary.publish(&mut writer.dict_writer);
-        let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()).state);
         match &mut writer.hook {
             Some(hook) => hook.checkpoint(&self.dictionary, &state).map(|()| true),
             None => Ok(false),
@@ -347,8 +396,9 @@ impl Storage {
         let mut writer = self.lock_writer();
         // L'échec d'une transaction précédente ne condamne pas celle-ci.
         writer.dict_writer.clear_failure();
-        let state = State::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()));
+        let state = State::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()).state);
         let record = writer.hook.is_some();
+        let observed_limit = writer.observer.as_ref().map_or(0, |observer| observer.wanted());
         Transaction {
             storage: self,
             writer,
@@ -358,6 +408,9 @@ impl Storage {
             removing: false,
             changes: record.then(Vec::new),
             changes_weight: 0,
+            observed: (observed_limit > 0).then(Vec::new),
+            observed_weight: 0,
+            observed_limit,
             dirty: false,
             failure: None,
             limits: self.limits,
@@ -381,6 +434,12 @@ pub struct Transaction<'a> {
     removing: bool,
     changes: Option<Vec<Change>>,
     changes_weight: usize,
+    /// Modifications gardées pour l'observateur des validations ; `None` s'il n'en veut
+    /// pas, ou dès qu'elles pèsent plus que `observed_limit`. Elles sont tenues à part
+    /// de `changes`, qui sert au journal et obéit à ses propres limites.
+    observed: Option<Vec<Change>>,
+    observed_weight: usize,
+    observed_limit: usize,
     dirty: bool,
     /// Première erreur d'écriture (mode disque) : les opérations suivantes sont
     /// ignorées et la validation rend l'erreur.
@@ -483,6 +542,31 @@ impl<'a> Transaction<'a> {
         self.triples.len() + self.quads.len()
     }
 
+    /// Vrai si la transaction a déjà modifié son état de travail. Les opérations en
+    /// attente n'y comptent pas encore : [`Transaction::state`] les applique.
+    pub fn changed(&self) -> bool {
+        self.dirty
+    }
+
+    /// Fait garder les modifications de cette transaction pour l'observateur des
+    /// validations, même s'il n'en demandait pas à son ouverture ; au-delà de `limit`
+    /// quads modifiés, elles ne sont plus gardées. Sans effet si la transaction a déjà
+    /// écrit quelque chose : il est trop tard pour tout rapporter.
+    pub fn observe(&mut self, limit: usize) {
+        if self.observed.is_none() && !self.dirty && self.pending() == 0 && limit > 0 {
+            self.observed = Some(Vec::new());
+            self.observed_limit = limit;
+        }
+    }
+
+    /// Les modifications que la transaction a appliquées jusqu'ici, dans l'ordre, si
+    /// elles sont gardées pour l'observateur des validations ; `None` sinon. Les
+    /// opérations en attente n'y figurent pas encore : [`Transaction::state`] les
+    /// applique.
+    pub fn observed_changes(&self) -> Option<&[Change]> {
+        self.observed.as_deref()
+    }
+
     fn record(&mut self, change: Change) {
         self.dirty = true;
         if let Some(changes) = &mut self.changes {
@@ -503,6 +587,14 @@ impl<'a> Transaction<'a> {
             self.record(change.clone());
         } else {
             self.dirty = true;
+        }
+        if let Some(observed) = &mut self.observed {
+            self.observed_weight += change.weight();
+            if self.observed_weight > self.observed_limit {
+                self.observed = None;
+            } else {
+                observed.push(change.clone());
+            }
         }
         if let Err(error) = change.apply(&mut self.state) {
             self.failure = Some(error);
@@ -685,7 +777,7 @@ impl<'a> Transaction<'a> {
         // Une lecture a échoué : ce que la transaction a calculé peut être faux.
         storage.health()?;
         if self.dirty {
-            let WriterState { dict_writer, hook } = &mut *self.writer;
+            let WriterState { dict_writer, hook, .. } = &mut *self.writer;
             if let Some(hook) = hook {
                 hook.on_commit(&storage.dictionary, dict_writer, &mut self.state, self.changes.as_deref())?;
                 // Mode disque : la validation a pu changer la forme de l'index du
@@ -694,7 +786,14 @@ impl<'a> Transaction<'a> {
             }
         }
         let state = Arc::new(std::mem::take(&mut self.state));
-        *storage.current.write().unwrap_or_else(|e| e.into_inner()) = state;
+        // Seul l'écrivain, dont cette transaction tient le verrou, change la version.
+        let version = storage.current.read().unwrap_or_else(|e| e.into_inner()).version + 1;
+        // L'observateur est prévenu avant la publication : aucun lecteur ne voit un état
+        // dont il n'aurait pas encore entendu parler.
+        if let Some(observer) = &self.writer.observer {
+            observer.committed(version, self.observed.take());
+        }
+        *storage.current.write().unwrap_or_else(|e| e.into_inner()) = Published { state, version };
         Ok(())
     }
 
@@ -771,6 +870,118 @@ mod tests {
         let snapshot = storage.snapshot();
         assert_eq!(snapshot.state().len(), 2);
         assert!(snapshot.state().contains(&[iri(1), iri(2), iri(3), id::NONE]));
+    }
+
+    /// Observateur d'essai : note ce qu'on lui rapporte.
+    struct Recorder {
+        wanted: AtomicUsize,
+        seen: Mutex<Vec<(u64, Option<Vec<Change>>)>>,
+    }
+
+    impl CommitObserver for Recorder {
+        fn wanted(&self) -> usize {
+            self.wanted.load(Ordering::Relaxed)
+        }
+
+        fn committed(&self, version: u64, changes: Option<Vec<Change>>) {
+            self.seen.lock().unwrap().push((version, changes));
+        }
+    }
+
+    #[test]
+    fn commits_are_observed_in_order_with_their_changes() {
+        let storage = Storage::new();
+        assert_eq!(storage.snapshot().version(), 0);
+        let recorder = Arc::new(Recorder { wanted: AtomicUsize::new(4), seen: Mutex::new(Vec::new()) });
+        storage.set_commit_observer(Some(Arc::clone(&recorder) as Arc<dyn CommitObserver>));
+        let g = iri(9);
+        let (a, b, c) = ([iri(1), iri(2), iri(3)], [iri(1), iri(2), iri(4)], [iri(1), iri(2), iri(5)]);
+
+        // Une transaction : un ajout, un retrait du même triplet, un ajout dans un graphe
+        // nommé, qui se met à exister — quatre modifications, autant que l'observateur
+        // en demande.
+        let mut tx = storage.transaction();
+        tx.insert([a[0], a[1], a[2], id::NONE]);
+        tx.remove([a[0], a[1], a[2], id::NONE]);
+        tx.insert([b[0], b[1], b[2], g]);
+        tx.commit().unwrap();
+        // Abandonnée : rien n'est rapporté, la version ne change pas.
+        let mut tx = storage.transaction();
+        tx.insert([c[0], c[1], c[2], id::NONE]);
+        tx.rollback();
+        assert_eq!(storage.snapshot().version(), 1);
+        // Sans modification : validée, donc rapportée, vide.
+        storage.transaction().commit().unwrap();
+        // Un ajout déjà présent : rien ne change.
+        let mut tx = storage.transaction();
+        tx.insert([b[0], b[1], b[2], g]);
+        tx.commit().unwrap();
+        // Trop volumineuse pour ce que l'observateur demande : rapportée sans son contenu.
+        let mut tx = storage.transaction();
+        for n in 10..15 {
+            tx.insert([iri(n), iri(2), iri(3), id::NONE]);
+        }
+        tx.commit().unwrap();
+        // Un vidage pèse pour un.
+        let mut tx = storage.transaction();
+        tx.clear(GraphSelector::Default);
+        tx.commit().unwrap();
+        // L'observateur ne veut plus rien savoir : la transaction ne garde rien.
+        recorder.wanted.store(0, Ordering::Relaxed);
+        let mut tx = storage.transaction();
+        tx.insert([c[0], c[1], c[2], id::NONE]);
+        tx.commit().unwrap();
+        assert_eq!(storage.snapshot().version(), 6);
+
+        let seen = recorder.seen.lock().unwrap();
+        let expected: Vec<(u64, Option<Vec<Change>>)> = vec![
+            (
+                1,
+                Some(vec![
+                    Change::Triples { adds: vec![a], dels: vec![] },
+                    Change::Triples { adds: vec![], dels: vec![a] },
+                    Change::Quads { adds: vec![[g, b[0], b[1], b[2]]], dels: vec![] },
+                    Change::Graphs { adds: vec![g], dels: vec![] },
+                ]),
+            ),
+            (2, Some(vec![])),
+            (3, Some(vec![])),
+            (4, None),
+            (5, Some(vec![Change::ClearDefault])),
+            (6, None),
+        ];
+        assert_eq!(*seen, expected);
+        drop(seen);
+
+        // Sans observateur, les versions avancent de même.
+        storage.set_commit_observer(None);
+        storage.transaction().commit().unwrap();
+        assert_eq!(storage.snapshot().version(), 7);
+        assert_eq!(recorder.seen.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn objects_are_scanned_by_range() {
+        let storage = Storage::new();
+        let g = iri(9);
+        let mut tx = storage.transaction();
+        for n in 1..=6 {
+            tx.insert([iri(n), iri(2), iri(100 + n), id::NONE]);
+            tx.insert([iri(n), iri(3), iri(100 + n), g]);
+            tx.insert([iri(n), iri(4), iri(100 + n), iri(8)]);
+        }
+        tx.commit().unwrap();
+        let snapshot = storage.snapshot();
+        let state = snapshot.state();
+        let collect = |selector: GraphSelector| -> BTreeSet<QuadIds> { state.scan_objects(selector, iri(102), iri(104)).collect() };
+        let expected = |predicate: u64, graph: Id| -> BTreeSet<QuadIds> {
+            (2..=4).map(|n| [iri(n), iri(predicate), iri(100 + n), graph]).collect()
+        };
+        assert_eq!(collect(GraphSelector::Default), expected(2, id::NONE));
+        assert_eq!(collect(GraphSelector::Named(g)), expected(3, g));
+        let both: BTreeSet<QuadIds> = expected(3, g).into_iter().chain(expected(4, iri(8))).collect();
+        assert_eq!(collect(GraphSelector::AnyNamed), both);
+        assert_eq!(state.scan_objects(GraphSelector::Default, iri(200), iri(300)).count(), 0);
     }
 
     #[test]

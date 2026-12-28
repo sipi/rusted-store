@@ -1,6 +1,6 @@
 # I1. Inférence RDFS — spécifications fonctionnelles
 
-> Chantier « inférence », document 1/5. Il dit **ce que** le magasin doit savoir déduire, pour qui, et à
+> Chantier « inférence », document 1/6. Il dit **ce que** le magasin doit savoir déduire, pour qui, et à
 > quelles conditions le chantier est accepté. L'état de l'art est en [I2](02-etat-de-l-art.md), les
 > contraintes en [I3](03-contraintes-techniques.md), l'architecture en
 > [I4](04-architecture-et-specifications-techniques.md), le plan et les mesures en [I5](05-planification.md).
@@ -147,14 +147,15 @@ La norme laisse ce comportement au système, à charge pour lui de le documenter
 |---|---|
 | EF-INF-LIM-01 | **Complétude garantie** pour `rdf`, `rdfs` et `rhodf` sur des graphes sans terme-triplet. Pour les termes-triplets, *RDF 1.2 Semantics* ne fait que « postuler » la complétude de ses règles : le système les applique, les tests du W3C passent, mais aucun théorème ne couvre ce cas. Une lacune est connue, hors des requêtes : le test « S entraîne E » ne conclut pas quand E contient un nœud anonyme *dans* un terme-triplet que S ne mentionne pas. |
 | EF-INF-LIM-02 | **Régime `d`** : correct, et complet pour les cas énumérés en [I4.5](04-architecture-et-specifications-techniques.md#i45-types-de-données). Il n'existe pas de procédure générale ; en particulier les raisonnements par cas sur un type fini (« une ressource booléenne vaut vrai ou faux ») ne sont pas faits. |
-| EF-INF-LIM-03 | Les triplets déduits sont **recalculés** après chaque modification, puis gardés jusqu'à la suivante. Le premier appel qui suit une modification paie le calcul. |
+| EF-INF-LIM-03 | Version simple : les triplets déduits sont **recalculés** après chaque modification, puis gardés jusqu'à la suivante ; le premier appel qui suit une modification paie le calcul. **Révisée par la première étape de la version optimisée** ([I6](06-maintenance-incrementale.md)) : ils sont désormais **tenus à jour** à partir de ce que chaque modification change, tant que le processus vit ; la version simple reste disponible comme moteur de référence (`--entailment-engine reference`). |
 | EF-INF-LIM-04 | Les triplets déduits tiennent **en mémoire**, sous un plafond réglable (`--entailment-memory`). Au-delà, la requête échoue avec un message explicite — y compris en mode disque, dont la mémoire reste ainsi bornée. |
 | EF-INF-LIM-05 | Le régime `d` ne garde rien d'une requête à l'autre : il recalcule à chaque fois. Ses réponses portent des littéraux canoniques, alors que les chemins `*`, `+`, `?`, `\|`, `!`, `DESCRIBE` et les gabarits `DELETE` portent sur les littéraux tels qu'ils sont écrits. |
 
 ## I1.3 Hors périmètre de cette livraison
 
 - Matérialisation persistante, maintenance incrémentale, chaînage arrière, réécriture de requêtes : version
-  optimisée.
+  optimisée. Sa première étape, la tenue à jour des triplets déduits, est livrée : exigences EF-INF-TAJ-01 à
+  -10 et critères CA-INF-10 à -16, en [I6.2](06-maintenance-incrementale.md#i62-exigences).
 - Règles de l'utilisateur (Datalog, règles SPARQL `CONSTRUCT`), profils OWL 2 (RL, EL, QL), SWRL : chantiers
   suivants, que l'architecture prépare ([I4.11](04-architecture-et-specifications-techniques.md#i411-évolutions-prévues)).
 - Régimes OWL et RIF de SPARQL 1.1 Entailment Regimes : leurs 30 tests du W3C restent ignorés.

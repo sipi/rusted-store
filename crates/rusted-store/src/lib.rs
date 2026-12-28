@@ -57,20 +57,24 @@ pub use rusted_sparql::{
     parse_query, parse_query_within, parse_update, parse_update_within,
 };
 pub use rusted_sparql::algebra::UpdateOperation;
-pub use rusted_sparql::{Entailment, OnInconsistent};
+pub use rusted_sparql::{Activity as EntailmentActivity, Entailment, EntailmentEngine, OnInconsistent};
 /// Inférence entre graphes, hors du magasin : régimes, types de données reconnus,
 /// test « un graphe en entraîne un autre » ([`inference::entails`]).
 pub use rusted_inference as inference;
 pub use rusted_storage::{CacheStats, DiskStats, IoStats, StorageError};
 
 use rusted_io::serializer::QuadWriter;
-use rusted_sparql::{Budget, Closure, ClosureCache, ClosureKey, CollectSink, EntailmentOptions, GraphResultsWriter, ResultsWriter};
-use rusted_storage::{BlankNodeMap, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, State, Storage, TermDict};
-use std::collections::HashMap;
+use rusted_sparql::{
+    Budget, Closure, ClosureCache, ClosureKey, CollectSink, Earlier, EntailmentOptions, GraphResultsWriter, ResultsWriter,
+};
+use rusted_storage::{
+    BlankNodeMap, Change, CommitObserver, DiskOptions, GraphSelector, Id, PersistOptions, Snapshot, Storage, TermDict,
+};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Erreur d'une opération sur le magasin.
@@ -234,8 +238,9 @@ pub struct StoreOptions {
     ///
     /// Sous un autre régime, la recherche d'un motif de triplet rend aussi les
     /// triplets que le graphe actif entraîne. Ils ne sont jamais stockés : ils sont
-    /// calculés à la première requête qui suit une modification, puis gardés en mémoire
-    /// jusqu'à la suivante. Voir `docs/inference/`.
+    /// calculés à la première requête qui les demande, gardés en mémoire, puis tenus à
+    /// jour au fil des modifications ([`StoreOptions::entailment_engine`]). Voir
+    /// `docs/inference/`.
     pub entailment: Entailment,
     /// Plafond, en octets, de la mémoire des triplets déduits, toutes requêtes
     /// confondues. Au-delà, la requête échoue avec [`EvalError::EntailmentMemory`].
@@ -243,6 +248,12 @@ pub struct StoreOptions {
     /// Conduite face à un graphe incohérent sous le régime d'inférence : refuser la
     /// requête (par défaut), ou répondre quand même.
     pub entailment_inconsistent: OnInconsistent,
+    /// Façon de calculer les triplets déduits et de les tenir à jour. Par défaut
+    /// [`EntailmentEngine::Incremental`] : après une modification, ils sont mis à jour à
+    /// partir de ce qu'elle a changé. [`EntailmentEngine::Reference`] les recalcule de
+    /// zéro après chaque modification, par l'algorithme le plus simple : les réponses
+    /// sont les mêmes, et c'est à lui que l'autre est comparé.
+    pub entailment_engine: EntailmentEngine,
 }
 
 /// Plafond par défaut de la mémoire des triplets déduits : 1 Gio.
@@ -263,6 +274,7 @@ impl Default for StoreOptions {
             entailment: Entailment::Simple,
             entailment_memory: DEFAULT_ENTAILMENT_MEMORY,
             entailment_inconsistent: OnInconsistent::Refuse,
+            entailment_engine: EntailmentEngine::Incremental,
         }
     }
 }
@@ -402,12 +414,19 @@ pub struct EntailmentStats {
     pub derived: usize,
     /// Triplets de la base du régime (la fermeture du graphe vide), partagée.
     pub base: usize,
-    /// Tours du point fixe.
+    /// Tours du dernier calcul : le point fixe, ou la dernière mise à jour.
     pub rounds: usize,
-    /// Durée du calcul.
+    /// Durée du dernier calcul : calcul complet, ou dernière mise à jour.
     pub duration: Duration,
     /// Mémoire occupée, en octets (hors base).
     pub bytes: u64,
+    /// Mises à jour appliquées depuis le calcul complet : zéro pour une fermeture qui
+    /// vient d'être calculée de zéro.
+    pub updates: usize,
+    /// Vrai si la fermeture vaut pour l'état courant du magasin ; sinon elle date
+    /// d'avant ses dernières modifications, et sera mise à jour à la prochaine requête
+    /// qui la demandera.
+    pub current: bool,
 }
 
 /// Préfixes proposés par défaut aux sorties Turtle et TriG.
@@ -431,27 +450,95 @@ fn check_writable(format: RdfFormat) -> Result<(), Error> {
 
 /// Triplets déduits gardés d'une requête à l'autre.
 ///
-/// Une fermeture vaut pour un état du magasin. Chaque transaction validée publie un
-/// nouvel état ; le dépôt retient, par une référence faible, l'état pour lequel il a
-/// été rempli, et se vide dès qu'on l'interroge pour un autre. Aucune fermeture périmée
-/// ne peut donc être servie, quel que soit le chemin d'écriture.
+/// Une fermeture vaut pour un état du magasin, que désigne son numéro
+/// ([`Snapshot::version`]) : elle n'est servie qu'à une requête qui lit cet état-là.
+/// Aucune fermeture périmée ne peut donc être servie, quel que soit le chemin
+/// d'écriture.
+///
+/// Sous le moteur incrémental, le dépôt tient en outre le **journal** de ce que chaque
+/// transaction validée a changé : une fermeture d'un état antérieur est mise à jour, à
+/// la première requête qui la demande, à partir de ce que le journal rapporte entre son
+/// état et celui de la requête. Le dépôt observe toutes les validations du magasin
+/// ([`CommitObserver`]) ; une transaction dont il ignore le contenu fait abandonner les
+/// fermetures qu'il tient.
 struct Inference {
     budget: Arc<Budget>,
+    engine: EntailmentEngine,
+    /// Nombre de quads modifiés que le journal retient, par transaction et en tout.
+    journal_quads: usize,
+    /// Nombre de transactions que le journal retient.
+    journal_commits: usize,
     cache: Mutex<InferenceCache>,
 }
 
 #[derive(Default)]
 struct InferenceCache {
-    state: Weak<State>,
-    closures: HashMap<ClosureKey, Arc<Closure>>,
+    /// Fermetures, chacune avec le numéro de l'état pour lequel elle vaut.
+    closures: HashMap<ClosureKey, (u64, Arc<Closure>)>,
     /// Bases des régimes : elles ne dépendent pas de l'état, seulement des identifiants
     /// que le dictionnaire donne au vocabulaire, ce que leur emploi vérifie.
     bases: HashMap<Entailment, Arc<rusted_sparql::entailment::Base>>,
+    /// Ce que chaque transaction validée a changé, depuis l'état `journal_start` : la
+    /// tranche de rang `i` mène de l'état `journal_start + i` au suivant.
+    journal: VecDeque<Arc<[Change]>>,
+    journal_start: u64,
+    /// Nombre de quads modifiés que rapporte le journal.
+    journal_weight: usize,
+}
+
+/// Nombre de quads modifiés au-delà duquel une transaction n'est plus rapportée au
+/// journal, et au-delà duquel le journal oublie ses transactions les plus anciennes :
+/// les fermetures qu'il ne peut plus mettre à jour sont alors abandonnées, et
+/// recalculées si une requête les redemande. Un quad modifié y occupe une trentaine
+/// d'octets.
+const JOURNAL_QUADS: usize = 1 << 20;
+/// Nombre de transactions que le journal retient.
+const JOURNAL_COMMITS: usize = 1 << 16;
+
+fn change_weight(change: &Change) -> usize {
+    match change {
+        Change::Triples { adds, dels } => adds.len() + dels.len(),
+        Change::Quads { adds, dels } => adds.len() + dels.len(),
+        Change::Graphs { adds, dels } => adds.len() + dels.len(),
+        Change::ClearDefault | Change::ClearNamed => 1,
+    }
+}
+
+impl InferenceCache {
+    /// Vide le journal : il repart de l'état `version`.
+    fn restart_journal(&mut self, version: u64) {
+        self.journal.clear();
+        self.journal_start = version;
+        self.journal_weight = 0;
+    }
+
+    /// Numéro de l'état auquel mène le journal.
+    fn journal_end(&self) -> u64 {
+        self.journal_start + self.journal.len() as u64
+    }
+
+    /// Retire du journal sa transaction la plus ancienne : il part de l'état suivant.
+    fn forget_oldest_commit(&mut self) {
+        if let Some(oldest) = self.journal.pop_front() {
+            self.journal_weight -= oldest.iter().map(change_weight).sum::<usize>();
+            self.journal_start += 1;
+        }
+    }
 }
 
 impl Inference {
-    fn new(memory: u64) -> Arc<Self> {
-        Arc::new(Inference { budget: Arc::new(Budget::new(memory)), cache: Mutex::new(InferenceCache::default()) })
+    fn new(memory: u64, engine: EntailmentEngine) -> Arc<Self> {
+        Self::with_journal(memory, engine, JOURNAL_QUADS, JOURNAL_COMMITS)
+    }
+
+    fn with_journal(memory: u64, engine: EntailmentEngine, journal_quads: usize, journal_commits: usize) -> Arc<Self> {
+        Arc::new(Inference {
+            budget: Arc::new(Budget::new(memory)),
+            engine,
+            journal_quads,
+            journal_commits,
+            cache: Mutex::new(InferenceCache::default()),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
@@ -459,32 +546,96 @@ impl Inference {
     }
 }
 
-/// Le dépôt, vu d'une requête qui lit l'état `state`.
-struct SnapshotCache<'a> {
-    inference: &'a Inference,
-    state: &'a Arc<State>,
+impl CommitObserver for Inference {
+    fn wanted(&self) -> usize {
+        // Sans fermeture à tenir à jour, les transactions n'ont rien à rapporter : un
+        // magasin qui n'emploie pas l'inférence ne paie rien.
+        if self.engine == EntailmentEngine::Incremental && !self.lock().closures.is_empty() { self.journal_quads } else { 0 }
+    }
+
+    fn committed(&self, version: u64, changes: Option<Vec<Change>>) {
+        let mut cache = self.lock();
+        if self.engine == EntailmentEngine::Reference {
+            // Moteur de référence : rien n'est gardé d'un état à l'autre.
+            if !inference::mutation::is("cache:stale") {
+                cache.closures.clear();
+            }
+            return;
+        }
+        if cache.closures.is_empty() {
+            cache.restart_journal(version);
+            return;
+        }
+        // Le journal doit mener à l'état que cette transaction quitte, et en connaître
+        // le contenu : sinon rien de ce qu'il tient ne peut plus être mis à jour.
+        let follows = cache.journal_end() + 1 == version;
+        match changes {
+            Some(changes) if follows || inference::mutation::is("cache:journal-gap") => {
+                cache.journal_weight += changes.iter().map(change_weight).sum::<usize>();
+                cache.journal.push_back(changes.into());
+            }
+            None if inference::mutation::is("cache:unknown-changes") => cache.journal.push_back(Vec::new().into()),
+            _ => {
+                cache.closures.clear();
+                cache.restart_journal(version);
+                return;
+            }
+        }
+        // Le journal est borné : il oublie d'abord ses transactions les plus anciennes, et
+        // avec elles les fermetures qui en auraient eu besoin.
+        while cache.journal_weight > self.journal_quads || cache.journal.len() > self.journal_commits {
+            cache.forget_oldest_commit();
+        }
+        let start = cache.journal_start;
+        cache.closures.retain(|_, (known, _)| *known >= start);
+        // Il ne retient rien non plus de ce qui précède l'état de la plus ancienne
+        // fermeture : une fermeture ne se met à jour que vers des états plus récents.
+        let states = cache.closures.values().map(|(known, _)| *known);
+        let oldest = if inference::mutation::is("cache:journal-trimmed-too-far") { states.max() } else { states.min() };
+        match oldest {
+            Some(oldest) => {
+                while cache.journal_start < oldest && !cache.journal.is_empty() {
+                    cache.forget_oldest_commit();
+                }
+            }
+            None => cache.restart_journal(version),
+        }
+    }
 }
 
-impl SnapshotCache<'_> {
-    /// Verrouille le dépôt après l'avoir vidé s'il a été rempli pour un autre état.
-    fn current(&self) -> std::sync::MutexGuard<'_, InferenceCache> {
-        let mut cache = self.inference.lock();
-        let same = cache.state.upgrade().is_some_and(|known| Arc::ptr_eq(&known, self.state));
-        if !same && !inference::mutation::is("cache:stale") {
-            cache.closures.clear();
-            cache.state = Arc::downgrade(self.state);
-        }
-        cache
-    }
+/// Le dépôt, vu d'une requête qui lit l'état de numéro `version`.
+struct SnapshotCache<'a> {
+    inference: &'a Inference,
+    version: u64,
 }
 
 impl ClosureCache for SnapshotCache<'_> {
     fn get(&self, key: &ClosureKey) -> Option<Arc<Closure>> {
-        self.current().closures.get(key).cloned()
+        let cache = self.inference.lock();
+        let (known, closure) = cache.closures.get(key)?;
+        (*known == self.version || inference::mutation::is("cache:stale")).then(|| Arc::clone(closure))
     }
 
     fn insert(&self, key: ClosureKey, closure: Arc<Closure>) -> Arc<Closure> {
-        Arc::clone(self.current().closures.entry(key).or_insert(closure))
+        let mut cache = self.inference.lock();
+        match cache.closures.get(&key) {
+            // Une autre requête, sur le même état, l'a déposée entre-temps.
+            Some((known, existing)) if *known == self.version => Arc::clone(existing),
+            // Le dépôt tient déjà celle d'un état plus récent : cette requête lit un
+            // état ancien, sa fermeture ne servira qu'à elle.
+            Some((known, _)) if *known > self.version => closure,
+            _ => {
+                // Le journal mène toujours à l'état courant du magasin : il a été tenu, ou
+                // remis à cet état, à chaque validation. S'il était en retard, il
+                // repartirait d'ici, et rien d'antérieur ne pourrait plus être mis à jour.
+                if self.version > cache.journal_end() {
+                    cache.closures.clear();
+                    cache.restart_journal(self.version);
+                }
+                cache.closures.insert(key, (self.version, Arc::clone(&closure)));
+                closure
+            }
+        }
     }
 
     fn base(&self, regime: Entailment) -> Option<Arc<rusted_sparql::entailment::Base>> {
@@ -499,6 +650,28 @@ impl ClosureCache for SnapshotCache<'_> {
         let mut cache = self.inference.lock();
         cache.closures.clear();
         cache.bases.clear();
+    }
+
+    fn earlier(&self, key: &ClosureKey) -> Option<Earlier> {
+        let cache = self.inference.lock();
+        let (known, closure) = cache.closures.get(key)?;
+        // Le journal doit couvrir tout l'intervalle, de l'état de la fermeture à celui
+        // de la requête. Une fermeture peut être plus ancienne que lui : celle qu'une
+        // requête attardée sur un état ancien a déposée depuis la dernière validation.
+        let reached = *known >= cache.journal_start || inference::mutation::is("cache:journal-start-ignored");
+        if *known >= self.version || !reached || self.version > cache.journal_end() {
+            return None;
+        }
+        let from = known.saturating_sub(cache.journal_start) as usize;
+        let to = (self.version - cache.journal_start) as usize;
+        Some(Earlier { closure: Arc::clone(closure), changes: cache.journal.range(from..to).cloned().collect() })
+    }
+
+    fn forget(&self, key: &ClosureKey) {
+        let mut cache = self.inference.lock();
+        if cache.closures.get(key).is_some_and(|(known, _)| *known < self.version) {
+            cache.closures.remove(key);
+        }
     }
 }
 
@@ -564,7 +737,13 @@ impl Store {
     /// stockage (`storage`, `storage_memory`, `sync`, `checkpoint_wal_bytes`) sont alors
     /// sans effet.
     pub fn from_storage(storage: Storage, options: StoreOptions) -> Self {
-        let inference = Inference::new(options.entailment_memory);
+        let inference = Inference::new(options.entailment_memory, options.entailment_engine);
+        Self::with_inference(storage, options, inference)
+    }
+
+    fn with_inference(storage: Storage, options: StoreOptions, inference: Arc<Inference>) -> Self {
+        // Le dépôt des fermetures observe toutes les validations, d'où qu'elles viennent.
+        storage.set_commit_observer(Some(Arc::clone(&inference) as Arc<dyn CommitObserver>));
         Self { storage: Arc::new(storage), options: Arc::new(options), inference }
     }
 
@@ -821,7 +1000,7 @@ impl Store {
         rusted_sparql::with_stack(query.complexity.stack_bytes(), || -> Result<(), Error> {
             let snapshot = self.storage.snapshot();
             let service = remote::HttpService;
-            let cache = SnapshotCache { inference: &self.inference, state: snapshot.shared_state() };
+            let cache = SnapshotCache { inference: &self.inference, version: snapshot.version() };
             let regime = options.entailment.unwrap_or(self.options.entailment);
             let sparql_options = rusted_sparql::QueryOptions {
                 timeout: options.timeout.or(self.options.timeout),
@@ -833,6 +1012,7 @@ impl Store {
                     on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
                     budget: Some(&self.inference.budget),
                     cache: Some(&cache),
+                    engine: self.inference.engine,
                 }),
             };
             rusted_sparql::evaluate_query(query, snapshot.dictionary(), snapshot.state(), &sparql_options, sink)?;
@@ -917,6 +1097,14 @@ impl Store {
                 allow_files: self.options.allow_file_load,
                 allow_network: self.options.allow_network,
             };
+            let mut tx = self.storage.transaction();
+            // Il n'y a qu'un écrivain : l'état courant est celui d'où part la transaction.
+            let cache = SnapshotCache { inference: &self.inference, version: self.storage.snapshot().version() };
+            if regime != Entailment::Simple && self.inference.engine == EntailmentEngine::Incremental {
+                // Les clauses WHERE lisent l'état de travail de la transaction : les
+                // fermetures du dépôt y sont mises à jour à partir de ce qu'elle a changé.
+                tx.observe(self.inference.journal_quads);
+            }
             let sparql_options = rusted_sparql::UpdateOptions {
                 timeout: options.timeout.or(self.options.timeout),
                 memory_limit: options.memory_limit.or(self.options.memory_limit),
@@ -927,11 +1115,10 @@ impl Store {
                     regime,
                     on_inconsistent: options.entailment_inconsistent.unwrap_or(self.options.entailment_inconsistent),
                     budget: Some(&self.inference.budget),
-                    // Les clauses WHERE lisent l'état de travail de la transaction.
-                    cache: None,
+                    cache: Some(&cache),
+                    engine: self.inference.engine,
                 }),
             };
-            let mut tx = self.storage.transaction();
             rusted_sparql::evaluate_update(update, &mut tx, &sparql_options)?;
             tx.commit()?;
             Ok(())
@@ -1157,15 +1344,24 @@ impl Store {
         (self.inference.budget.used(), self.inference.budget.limit())
     }
 
+    /// Ce que l'inférence a coûté de calculs depuis l'ouverture du magasin : fermetures
+    /// calculées de zéro, fermetures mises à jour après une modification, mises à jour
+    /// auxquelles il a fallu renoncer. Sous le moteur incrémental, un magasin que l'on
+    /// modifie peu à la fois ne devrait presque jamais recalculer.
+    pub fn entailment_activity(&self) -> EntailmentActivity {
+        self.inference.budget.activity()
+    }
+
     /// Mesures des fermetures gardées en mémoire : une par graphe (ou fusion de graphes)
-    /// interrogé sous inférence depuis la dernière modification du magasin.
+    /// interrogé sous inférence. Sous le moteur de référence, il n'y en a que depuis la
+    /// dernière modification du magasin.
     pub fn entailment_stats(&self) -> Vec<EntailmentStats> {
         let snapshot = self.storage.snapshot();
         let cache = self.inference.lock();
         let mut stats: Vec<EntailmentStats> = cache
             .closures
             .iter()
-            .map(|(key, closure)| {
+            .map(|(key, (version, closure))| {
                 let measures = closure.stats();
                 EntailmentStats {
                     graphs: key.graphs.iter().filter_map(|&graph| snapshot.dictionary().decode_graph(graph)).collect(),
@@ -1175,6 +1371,8 @@ impl Store {
                     rounds: measures.rounds,
                     duration: Duration::from_micros(measures.micros),
                     bytes: closure.bytes(),
+                    updates: measures.updates,
+                    current: *version == snapshot.version(),
                 }
             })
             .collect();
@@ -1301,4 +1499,242 @@ fn decode_quad(snapshot: &Snapshot, [s, p, o, g]: [Id; 4]) -> Option<Quad> {
         object: dictionary.decode(o)?,
         graph_name: dictionary.decode_graph(g)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIXES: &str = "PREFIX ex: <http://example.org/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+";
+
+    /// Magasin en mémoire dont le journal des modifications retient au plus `quads`
+    /// quads modifiés et `commits` transactions. rdf:type et rdfs:subClassOf sont au
+    /// dictionnaire dès le départ.
+    fn store(quads: usize, commits: usize) -> Store {
+        let options = StoreOptions::default();
+        let inference = Inference::with_journal(options.entailment_memory, options.entailment_engine, quads, commits);
+        let store = Store::with_inference(Storage::new(), options, inference);
+        store.update(&format!("{PREFIXES}INSERT DATA {{ ex:C rdfs:subClassOf ex:D . ex:a0 rdf:type ex:C }}")).unwrap();
+        store
+    }
+
+    fn insert(store: &Store, text: &str) {
+        store.update(&format!("{PREFIXES}INSERT DATA {{ {text} }}")).unwrap();
+    }
+
+    /// Nombre de membres de la classe ex:D, dans le graphe par défaut ou dans un graphe nommé.
+    fn members(store: &Store, graph: Option<&str>) -> usize {
+        let pattern = "?x rdf:type ex:D";
+        let pattern = graph.map_or(pattern.to_owned(), |graph| format!("GRAPH ex:{graph} {{ {pattern} }}"));
+        let options = QueryOptions { entailment: Some(Entailment::RhoDf), ..QueryOptions::default() };
+        match store.query_with(&format!("{PREFIXES}SELECT ?x WHERE {{ {pattern} }}"), &options).unwrap() {
+            QueryResults::Solutions { rows, .. } => rows.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn activity(store: &Store) -> (u64, u64, u64) {
+        let activity = store.entailment_activity();
+        (activity.computed, activity.updated, activity.abandoned)
+    }
+
+    #[test]
+    fn the_journal_reaches_back_a_bounded_number_of_commits() {
+        let store = store(1000, 3);
+        assert_eq!(members(&store, None), 1);
+        assert_eq!(activity(&store), (1, 0, 0));
+        // Trois transactions : le journal les tient toutes, la fermeture est mise à jour.
+        for round in 1..=3 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+        }
+        assert_eq!(store.inference.lock().journal.len(), 3);
+        assert_eq!(members(&store, None), 4);
+        assert_eq!(activity(&store), (1, 1, 0));
+        // Quatre : la plus ancienne est oubliée, et avec elle la fermeture qui en dépendait.
+        for round in 4..=7 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+        }
+        assert!(store.entailment_stats().is_empty(), "la fermeture que le journal ne peut plus mettre à jour est gardée");
+        assert!(store.inference.lock().journal.is_empty(), "le journal garde des transactions pour personne");
+        assert_eq!(members(&store, None), 8);
+        assert_eq!(activity(&store), (2, 1, 0));
+    }
+
+    #[test]
+    fn the_journal_keeps_only_what_a_closure_may_still_need() {
+        let store = store(1000, 100);
+        assert_eq!(members(&store, None), 1);
+        // Une écriture, une requête, et ainsi de suite : la fermeture suit, et le journal
+        // ne retient jamais que la dernière transaction.
+        for round in 1..=6 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+            let cache = store.inference.lock();
+            assert_eq!((cache.journal.len(), cache.journal_weight), (1, 1), "tour {round}");
+            drop(cache);
+            assert_eq!(members(&store, None), 1 + round);
+        }
+        assert_eq!(activity(&store), (1, 6, 0));
+        // Sans requête, il retient tout depuis l'état de la fermeture…
+        for round in 7..=9 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C . ex:b{round} rdf:type ex:C"));
+        }
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_weight), (3, 6));
+        drop(cache);
+        // … et une seconde fermeture, plus récente, n'y change rien.
+        insert(&store, "GRAPH ex:g { ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C }");
+        assert_eq!(members(&store, Some("g")), 1);
+        insert(&store, "ex:a10 rdf:type ex:C");
+        assert_eq!(store.inference.lock().journal.len(), 5);
+        // La plus ancienne rattrape l'autre : le journal repart de la moins avancée des deux.
+        assert_eq!(members(&store, None), 14);
+        insert(&store, "ex:a11 rdf:type ex:C");
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_weight), (2, 2));
+        drop(cache);
+        assert_eq!((members(&store, None), members(&store, Some("g"))), (15, 1));
+        assert_eq!(activity(&store), (2, 8, 0));
+    }
+
+    #[test]
+    fn a_closure_older_than_the_journal_is_computed_again() {
+        let store = store(1000, 100);
+        let named = |text: &str| insert(&store, &format!("GRAPH ex:g {{ {text} }}"));
+        named("ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C");
+        assert_eq!(members(&store, None), 1);
+        let default_graph = store.inference.lock().closures.keys().next().cloned().expect("fermeture du graphe par défaut");
+        assert_eq!(members(&store, Some("g")), 1);
+        // Une requête attardée : elle a calculé la fermeture du graphe nommé pour l'état
+        // qu'elle lit, et ne l'a pas encore déposée.
+        let late = SnapshotCache { inference: &store.inference, version: store.storage.snapshot().version() };
+        let (key, closure) = {
+            let mut cache = store.inference.lock();
+            let key = cache.closures.keys().find(|key| **key != default_graph).cloned().expect("fermeture du graphe nommé");
+            let (known, closure) = cache.closures.remove(&key).unwrap();
+            assert_eq!(known, late.version);
+            (key, closure)
+        };
+        // Pendant ce temps le magasin avance, et la fermeture du graphe par défaut avec
+        // lui : le journal ne retient que ce dont elle a encore besoin.
+        named("ex:g1 rdf:type ex:C");
+        assert_eq!(members(&store, None), 1);
+        insert(&store, "ex:a1 rdf:type ex:C");
+        assert_eq!(members(&store, None), 2);
+        insert(&store, "ex:a2 rdf:type ex:C");
+        let cache = store.inference.lock();
+        assert_eq!((cache.journal.len(), cache.journal_start), (1, late.version + 2));
+        drop(cache);
+        // La requête attardée dépose enfin sa fermeture : elle vaut pour son état, que le
+        // journal a quitté.
+        assert!(Arc::ptr_eq(&late.insert(key.clone(), Arc::clone(&closure)), &closure));
+        assert!(late.get(&key).is_some_and(|kept| Arc::ptr_eq(&kept, &closure)));
+        assert!(late.earlier(&key).is_none());
+        // Une requête sur l'état courant ne peut pas la mettre à jour : il y manquerait
+        // ex:g1, que le journal a oublié. Elle la recalcule.
+        let before = activity(&store);
+        assert_eq!(members(&store, Some("g")), 2);
+        assert_eq!(activity(&store), (before.0 + 1, before.1, before.2));
+        // La fermeture périmée a cédé la place ; tout rentre dans l'ordre.
+        named("ex:g2 rdf:type ex:C");
+        assert_eq!((members(&store, Some("g")), members(&store, None)), (3, 3));
+        assert_eq!(activity(&store), (before.0 + 1, before.1 + 2, before.2));
+    }
+
+    #[test]
+    fn the_journal_holds_a_bounded_number_of_quads() {
+        let store = store(10, 100);
+        assert_eq!(members(&store, None), 1);
+        // Deux transactions de quatre triplets tiennent dans le journal ; pas la troisième.
+        let batch = |round: usize| (0..4).map(|i| format!("ex:b{round}x{i} rdf:type ex:C . ")).collect::<String>();
+        insert(&store, &batch(1));
+        insert(&store, &batch(2));
+        assert_eq!(members(&store, None), 9);
+        assert_eq!(activity(&store), (1, 1, 0));
+        for round in 3..=5 {
+            insert(&store, &batch(round));
+        }
+        assert_eq!(members(&store, None), 21);
+        assert_eq!(activity(&store), (2, 1, 0));
+        // Une transaction plus grosse que tout le journal n'y entre pas : elle n'est même
+        // pas rapportée, et ce qui était gardé est abandonné.
+        let large: String = (0..11).map(|i| format!("ex:c{i} rdf:type ex:C . ")).collect();
+        insert(&store, &large);
+        assert!(store.entailment_stats().is_empty());
+        assert_eq!(members(&store, None), 32);
+        assert_eq!(activity(&store), (3, 1, 0));
+    }
+
+    #[test]
+    fn each_closure_is_brought_up_to_date_from_its_own_state() {
+        let store = store(1000, 4);
+        insert(&store, "GRAPH ex:g { ex:C rdfs:subClassOf ex:D . ex:g0 rdf:type ex:C }");
+        assert_eq!(members(&store, None), 1);
+        insert(&store, "ex:a1 rdf:type ex:C");
+        insert(&store, "GRAPH ex:g { ex:g1 rdf:type ex:C }");
+        // La fermeture du graphe nommé est calculée deux transactions après l'autre.
+        assert_eq!(members(&store, Some("g")), 2);
+        assert_eq!(activity(&store), (2, 0, 0));
+        insert(&store, "ex:a2 rdf:type ex:C . GRAPH ex:g { ex:g2 rdf:type ex:C }");
+        insert(&store, "ex:a3 rdf:type ex:C");
+        // Cinq transactions depuis la première fermeture, trois depuis la seconde : le
+        // journal, qui en retient quatre, ne peut plus mettre à jour que la seconde.
+        insert(&store, "GRAPH ex:g { ex:g3 rdf:type ex:C }");
+        let kept = store.entailment_stats();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].graphs, [GraphName::NamedNode(NamedNode::new("http://example.org/g").unwrap())]);
+        assert_eq!(members(&store, Some("g")), 4);
+        assert_eq!(activity(&store), (2, 1, 0));
+        assert_eq!(members(&store, None), 4);
+        assert_eq!(activity(&store), (3, 1, 0));
+    }
+
+    #[test]
+    fn a_missed_commit_makes_everything_computed_again() {
+        let store = store(1000, 100);
+        assert_eq!(members(&store, None), 1);
+        // Le dépôt cesse d'observer le magasin, qui est modifié à son insu, puis reprend.
+        store.storage.set_commit_observer(None);
+        insert(&store, "ex:a1 rdf:type ex:C");
+        // Rien de périmé n'est servi : la fermeture gardée n'est pas celle de cet état,
+        // et le journal n'y mène pas.
+        assert_eq!(members(&store, None), 2);
+        assert_eq!(activity(&store), (2, 0, 0));
+        insert(&store, "ex:a2 rdf:type ex:C");
+        store.storage.set_commit_observer(Some(Arc::clone(&store.inference) as Arc<dyn CommitObserver>));
+        // La transaction suivante est observée, mais le journal ne mène pas à l'état
+        // qu'elle quitte : ce qu'il tient est abandonné.
+        insert(&store, "ex:a3 rdf:type ex:C");
+        assert!(store.entailment_stats().is_empty());
+        assert_eq!(members(&store, None), 4);
+        assert_eq!(activity(&store), (3, 0, 0));
+        // Puis tout rentre dans l'ordre.
+        insert(&store, "ex:a4 rdf:type ex:C");
+        assert_eq!(members(&store, None), 5);
+        assert_eq!(activity(&store), (3, 1, 0));
+    }
+
+    #[test]
+    fn stores_that_do_not_reason_keep_no_journal() {
+        let store = store(1000, 100);
+        for round in 1..=5 {
+            insert(&store, &format!("ex:a{round} rdf:type ex:C"));
+        }
+        let cache = store.inference.lock();
+        assert!(cache.journal.is_empty() && cache.closures.is_empty());
+        drop(cache);
+        // Le moteur de référence n'en tient jamais, et ne garde rien d'un état à l'autre.
+        let options = StoreOptions { entailment_engine: EntailmentEngine::Reference, ..StoreOptions::default() };
+        let reference = Store::with_options(options);
+        insert(&reference, "ex:C rdfs:subClassOf ex:D . ex:a0 rdf:type ex:C");
+        assert_eq!(members(&reference, None), 1);
+        assert_eq!(reference.entailment_stats().len(), 1);
+        insert(&reference, "ex:a1 rdf:type ex:C");
+        assert!(reference.entailment_stats().is_empty());
+        assert!(reference.inference.lock().journal.is_empty());
+        assert_eq!(members(&reference, None), 2);
+        assert_eq!(activity(&reference), (2, 0, 0));
+    }
 }

@@ -1,9 +1,10 @@
 # Intégration continue : ce qui est vérifié à chaque pull request et à chaque poussée
 # sur main.
 #
-#   tests             compilation sans avertissement, tests, suites du W3C dans les deux
-#                     modes de stockage — avec la version de Rust du projet, celle
-#                     qu'épingle scripts/bootstrap-toolchain.sh ;
+#   tests             compilation sans avertissement, tests, scénarios d'inférence rejoués
+#                     sous le moteur de référence, suites du W3C dans les deux modes de
+#                     stockage — avec la version de Rust du projet, celle qu'épingle
+#                     scripts/bootstrap-toolchain.sh ;
 #   version-minimale  le projet se compile avec la version de Rust que Cargo.toml
 #                     déclare comme minimale (rust-version).
 #
@@ -71,6 +72,30 @@ jobs:
             echo "::notice title=Tests::$bilan — $(rustc --version)"
           else
             echo "::error title=Tests::$bilan"
+          fi
+          exit "$code"
+
+      # Les tests qui précèdent jouent les scénarios d'inférence sous le moteur par défaut,
+      # qui tient les triplets déduits à jour. Les voici sous le moteur de référence, qui
+      # les recalcule : les deux doivent passer les mêmes scénarios, dans les deux modes de
+      # stockage.
+      - name: Scénarios d'inférence sous le moteur de référence
+        env:
+          RUSTED_ENTAILMENT_ENGINE: reference
+        run: |
+          code=0
+          cargo test -p rusted-store --test store --test store_on_disk --locked inference 2>&1 | tee "$RUNNER_TEMP/reference.txt" || code=$?
+          bilan="$(awk '/^test result:/ { n += 1; ok += $4; ko += $6 }
+            END { if (n) printf "réussis : %d ; en échec : %d", ok, ko; else printf "aucun scénario exécuté" }' "$RUNNER_TEMP/reference.txt")"
+          reussis="$(awk '/^test result:/ { ok += $4 } END { printf "%d", ok }' "$RUNNER_TEMP/reference.txt")"
+          if [ "$code" -eq 0 ] && [ "$reussis" -eq 0 ]; then
+            bilan="aucun scénario exécuté : le filtre « inference » ne désigne plus rien"
+            code=1
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Scénarios d'inférence sous le moteur de référence::$bilan"
+          else
+            echo "::error title=Scénarios d'inférence sous le moteur de référence::$bilan"
           fi
           exit "$code"
 
