@@ -715,6 +715,15 @@ impl Inference {
     /// Écrit le fichier de la fermeture `closure`, qui vaut pour l'état de position
     /// `position`. Vrai si le fichier est en place.
     fn write(&self, storage: &Storage, directory: &Path, key: &ClosureKey, closure: &Closure, position: &JournalPosition) -> bool {
+        // Mode disque : si une lecture a échoué depuis l'ouverture, cette fermeture a pu
+        // être déduite d'un parcours tronqué. En mémoire elle ne sert à personne — le
+        // magasin refuse tout jusqu'à sa réouverture — ; dans un fichier, elle lui
+        // survivrait, et la réouverture la croirait. Le verrou de défaillance est armé
+        // à l'instant où la lecture échoue, donc avant que la fermeture existe : le
+        // consulter ici suffit.
+        if storage.health().is_err() && !inference::mutation::is("save:after-failed-read") {
+            return false;
+        }
         // L'état que le fichier désigne doit être durable avant lui : il ne faut pas
         // qu'il survive à une panne du système à laquelle cet état ne survivrait pas.
         match storage.sync_journal(position) {
@@ -2651,5 +2660,73 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
         // Un point de contrôle n'y change rien.
         assert!(store.checkpoint().unwrap());
         assert_eq!((saved_count(&store), saved_position(&directory)), (0, None));
+    }
+
+    /// Mode disque : une fermeture calculée pendant qu'une lecture échoue est
+    /// incomplète. Le magasin refuse alors tout jusqu'à sa réouverture ; un fichier
+    /// écrit à ce moment-là y survivrait, et la réouverture le croirait. Il n'est donc
+    /// pas écrit : la lecture rétablie, le magasin rouvert rend ce que rend un magasin
+    /// intact.
+    #[test]
+    fn closures_computed_from_failed_reads_are_not_saved() {
+        const MEMBERS: usize = 20_000;
+        let directory = TempDir::new("lecture");
+        let options = || StoreOptions { sync: false, storage: Some(StorageMode::Disk), ..StoreOptions::default() };
+        // Nombre de membres déduits de la classe ex:D, ou l'erreur de la requête.
+        let members = |store: &Store| {
+            let query = format!("{PREFIXES}SELECT ?x WHERE {{ ?x rdf:type ex:D }}");
+            let options = QueryOptions { entailment: Some(Entailment::RhoDf), ..QueryOptions::default() };
+            match store.query_with(&query, &options) {
+                Ok(QueryResults::Solutions { rows, .. }) => Ok(rows.len()),
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => Err(error),
+            }
+        };
+        let file = directory.0.join(saved::file_name(&default_graph()));
+        {
+            let store = Store::open_with(&directory.0, options()).unwrap();
+            let (rdf, rdfs) = ("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://www.w3.org/2000/01/rdf-schema#");
+            let mut data = format!("<http://example.org/C> <{rdfs}subClassOf> <http://example.org/D> .\n");
+            for member in 0..MEMBERS {
+                data.push_str(&format!("<http://example.org/a{member}> <{rdf}type> <http://example.org/C> .\n"));
+            }
+            store.load_str(&data, RdfFormat::NTriples, &LoadOptions::default()).unwrap();
+            store.optimize().unwrap();
+        }
+        assert!(!file.exists());
+        // Un octet altéré dans le premier bloc de données de chaque fichier d'index.
+        let mut intact = Vec::new();
+        for entry in std::fs::read_dir(&directory.0).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("run-")) && bytes.len() > 4096 {
+                let mut damaged = bytes.clone();
+                damaged[40] ^= 0x10;
+                std::fs::write(&path, damaged).unwrap();
+                intact.push((path, bytes));
+            }
+        }
+        assert!(intact.len() >= 3, "{} fichiers altérés", intact.len());
+        {
+            // Le calcul lit le graphe : la lecture échoue, et la requête avec elle.
+            let store = Store::open_with(&directory.0, options()).unwrap();
+            let error = members(&store).expect_err("lecture refusée");
+            assert!(matches!(error, Error::Storage(StorageError::Corrupted(_))), "{error:?}");
+            assert!(store.health().is_err());
+            assert_eq!((saved_count(&store), file.exists()), (0, false), "fermeture incomplète sauvegardée");
+            // La requête suivante, un point de contrôle : rien n'est écrit non plus.
+            assert!(members(&store).is_err());
+            let _ = store.checkpoint();
+            assert_eq!((saved_count(&store), file.exists()), (0, false), "fermeture incomplète sauvegardée");
+        }
+        // La lecture rétablie, le magasin rouvert calcule, répond juste, et sauvegarde.
+        for (path, bytes) in &intact {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let store = Store::open_with(&directory.0, options()).unwrap();
+        assert_eq!(members(&store).unwrap(), MEMBERS);
+        store.health().unwrap();
+        assert_eq!((saved_count(&store), file.exists()), (1, true));
+        assert_eq!(activity(&store), (1, 0, 0));
     }
 }

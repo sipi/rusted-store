@@ -114,6 +114,7 @@ mod enabled {
         "save:position-not-checked",
         "save:journal-not-replayed",
         "save:checksum-not-checked",
+        "save:after-failed-read",
     ];
 
     fn regime_name(regime: Regime) -> &'static str {
