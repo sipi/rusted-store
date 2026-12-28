@@ -24,9 +24,10 @@
 
 use crate::dict::{DictWriter, Dictionary};
 use crate::id::{self, Id};
+use crate::journal::{self, JournalPosition, JournalState};
 use crate::lsm::Key;
 use crate::state::State;
-use crate::storage::{Change, CommitHook, Storage, StorageError};
+use crate::storage::{Change, CommitHook, JournalFiles, Storage, StorageError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"RSTDCKPT";
 const WAL_MAGIC: &[u8; 8] = b"RSTDWAL\n";
 /// Version du format des fichiers ; toute autre valeur est refusée à l'ouverture.
 const FORMAT_VERSION: u32 = 1;
-const WAL_HEADER_LEN: u64 = 8 + 4 + 8;
+pub(crate) const WAL_HEADER_LEN: u64 = 8 + 4 + 8;
 const CHECKPOINT_FILE: &str = "checkpoint.bin";
 const CHECKPOINT_TMP: &str = "checkpoint.tmp";
 const LOCK_FILE: &str = "LOCK";
@@ -350,6 +351,46 @@ fn read_dictionary(
     Ok(())
 }
 
+/// Passe les entrées de dictionnaire d'un enregistrement sans les interpréter.
+fn skip_dictionary(reader: &mut Reader<'_>) -> Result<(), StorageError> {
+    reader.u64()?;
+    reader.varint()?;
+    for _ in 0..reader.count(1)? {
+        let length = reader.varint()?;
+        let length = usize::try_from(length).map_err(|_| corrupted("longueur de chaîne incohérente"))?;
+        reader.take(length)?;
+    }
+    for _ in 0..2 {
+        reader.varint()?;
+        for _ in 0..reader.count(1)? {
+            reader.varint()?;
+        }
+    }
+    reader.varint()?;
+    let triples = reader.count(24)?;
+    reader.take(triples * 24)?;
+    Ok(())
+}
+
+/// Les modifications que porte la charge d'un enregistrement du journal.
+fn record_changes(payload: &[u8]) -> Result<Vec<Change>, StorageError> {
+    let mut reader = Reader::new(payload);
+    skip_dictionary(&mut reader)?;
+    let changes = read_changes(&mut reader)?;
+    if !reader.is_at_end() {
+        return Err(corrupted("journal : enregistrement trop long"));
+    }
+    for change in &changes {
+        check_change(change)?;
+    }
+    Ok(changes)
+}
+
+/// Format d'un fichier de journal du mode mémoire, pour sa relecture.
+fn journal_format(_files: &JournalFiles, sequence: u64, seed: u64) -> journal::Format {
+    journal::Format { header: wal_header(sequence), seed, changes: record_changes }
+}
+
 // ----- modifications -----------------------------------------------------------------
 
 pub(crate) fn write_changes(out: &mut impl Write, changes: &[Change]) -> io::Result<()> {
@@ -426,7 +467,8 @@ pub(crate) fn check_change(change: &Change) -> Result<(), StorageError> {
 
 // ----- point de contrôle -------------------------------------------------------------
 
-fn write_checkpoint_file(path: &Path, sequence: u64, dictionary: &Dictionary, state: &State) -> io::Result<()> {
+/// Écrit un point de contrôle ; renvoie sa somme de contrôle.
+fn write_checkpoint_file(path: &Path, sequence: u64, dictionary: &Dictionary, state: &State) -> io::Result<u32> {
     let file = File::create(path)?;
     let mut out = BufWriter::with_capacity(1 << 20, CrcWriter { inner: file, crc: !0 });
     out.write_all(CHECKPOINT_MAGIC)?;
@@ -452,21 +494,23 @@ fn write_checkpoint_file(path: &Path, sequence: u64, dictionary: &Dictionary, st
     let mut writer = out.into_inner().map_err(|e| e.into_error())?;
     let crc = !writer.crc;
     writer.inner.write_all(&crc.to_le_bytes())?;
-    writer.inner.sync_all()
+    writer.inner.sync_all()?;
+    Ok(crc)
 }
 
-/// Charge un point de contrôle ; renvoie son numéro.
+/// Charge un point de contrôle ; renvoie son numéro et sa somme de contrôle.
 fn read_checkpoint(
     bytes: &[u8],
     dictionary: &Dictionary,
     writer: &mut DictWriter,
     state: &mut State,
-) -> Result<u64, StorageError> {
+) -> Result<(u64, u32), StorageError> {
     if bytes.len() < 8 + 4 + 8 + 4 || &bytes[..8] != CHECKPOINT_MAGIC {
         return Err(corrupted("point de contrôle : en-tête invalide"));
     }
     let (body, tail) = bytes.split_at(bytes.len() - 4);
-    if crc32(body) != u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) {
+    let crc = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+    if crc32(body) != crc {
         return Err(corrupted("point de contrôle : somme de contrôle invalide"));
     }
     let mut reader = Reader::new(&body[8..]);
@@ -490,7 +534,7 @@ fn read_checkpoint(
     state.apply_triples(triples, Vec::new())?;
     state.apply_quads(quads, Vec::new())?;
     state.apply_graphs(graphs, Vec::new())?;
-    Ok(sequence)
+    Ok((sequence, crc))
 }
 
 // ----- journal -----------------------------------------------------------------------
@@ -508,23 +552,26 @@ fn wal_header(sequence: u64) -> Vec<u8> {
 }
 
 /// Rejoue un journal ; renvoie la longueur de sa partie valide (0 si l'en-tête même
-/// est incomplet).
+/// est incomplet) et le condensé de ses enregistrements, parti de `seed` (voir
+/// [`crate::journal`]).
 fn replay_wal(
     bytes: &[u8],
     sequence: u64,
+    seed: u64,
     dictionary: &Dictionary,
     writer: &mut DictWriter,
     state: &mut State,
-) -> Result<u64, StorageError> {
+) -> Result<(u64, u64), StorageError> {
     let header_len = WAL_HEADER_LEN as usize;
     if bytes.len() < header_len {
         // Création interrompue : rien n'a pu y être validé.
-        return Ok(0);
+        return Ok((0, seed));
     }
     if bytes[..header_len] != wal_header(sequence)[..] {
         return Err(corrupted("journal : en-tête invalide"));
     }
     let mut position = header_len;
+    let mut digest = seed;
     loop {
         let Some(header) = bytes.get(position..position + 8) else { break };
         let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
@@ -547,8 +594,9 @@ fn replay_wal(
             change.apply(state)?;
         }
         position += 8 + length;
+        digest = journal::chain(digest, length as u32, crc);
     }
-    Ok(position as u64)
+    Ok((position as u64, digest))
 }
 
 /// Journal et points de contrôle d'un répertoire de données.
@@ -561,6 +609,10 @@ struct Persistence {
     wal_len: u64,
     sequence: u64,
     watermark: Watermark,
+    /// Condensé de départ du journal courant, et condensé de ses enregistrements (voir
+    /// [`crate::journal`]).
+    seed: u64,
+    digest: u64,
 }
 
 fn sync_directory(directory: &Path) {
@@ -606,6 +658,7 @@ impl Persistence {
         }
         self.wal_len += record.len() as u64;
         self.watermark = to;
+        self.digest = journal::chain(self.digest, length, crc);
         Ok(())
     }
 
@@ -613,7 +666,7 @@ impl Persistence {
         let sequence = self.sequence + 1;
         let watermark = Watermark::of(dictionary);
         let temporary = self.directory.join(CHECKPOINT_TMP);
-        write_checkpoint_file(&temporary, sequence, dictionary, state)?;
+        let crc = write_checkpoint_file(&temporary, sequence, dictionary, state)?;
         fs::rename(&temporary, self.directory.join(CHECKPOINT_FILE))?;
         sync_directory(&self.directory);
         // À partir d'ici le point de contrôle fait foi : l'ancien journal est caduc.
@@ -622,6 +675,10 @@ impl Persistence {
         self.sequence = sequence;
         self.wal_len = WAL_HEADER_LEN;
         self.watermark = watermark;
+        // Les positions prises dans le nouveau journal partent d'un condensé qui désigne
+        // ce point de contrôle.
+        self.seed = journal::memory_seed(sequence, crc);
+        self.digest = self.seed;
         Ok(())
     }
 }
@@ -644,6 +701,15 @@ impl CommitHook for Persistence {
 
     fn checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError> {
         self.write_checkpoint(dictionary, state)
+    }
+
+    fn journal(&self) -> Option<JournalState> {
+        Some(JournalState {
+            position: JournalPosition { file: self.sequence, offset: self.wal_len, digest: self.digest },
+            // Le point de contrôle rend caducs les journaux qui le précèdent.
+            origin: self.sequence,
+            seed: self.seed,
+        })
     }
 }
 
@@ -694,30 +760,32 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
 
     let (dictionary, mut dict_writer) = Dictionary::new();
     let mut state = State::new();
-    let mut sequence = 0;
+    // Sans point de contrôle, le journal de numéro 0 part du magasin vide.
+    let (mut sequence, mut checkpoint_crc) = (0, 0);
     match fs::read(directory.join(CHECKPOINT_FILE)) {
-        Ok(bytes) => sequence = read_checkpoint(&bytes, &dictionary, &mut dict_writer, &mut state)?,
+        Ok(bytes) => (sequence, checkpoint_crc) = read_checkpoint(&bytes, &dictionary, &mut dict_writer, &mut state)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let seed = journal::memory_seed(sequence, checkpoint_crc);
 
     let wal_path = directory.join(wal_name(sequence));
-    let (wal, wal_len) = match fs::read(&wal_path) {
+    let (wal, wal_len, digest) = match fs::read(&wal_path) {
         Ok(bytes) => {
-            let valid = replay_wal(&bytes, sequence, &dictionary, &mut dict_writer, &mut state)?;
+            let (valid, digest) = replay_wal(&bytes, sequence, seed, &dictionary, &mut dict_writer, &mut state)?;
             drop(bytes);
             if valid == 0 {
-                (create_wal(directory, sequence)?, WAL_HEADER_LEN)
+                (create_wal(directory, sequence)?, WAL_HEADER_LEN, seed)
             } else {
                 let mut file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
                 // Coupe la fin incomplète pour que les ajouts suivants se raccordent.
                 file.set_len(valid)?;
                 file.seek(SeekFrom::Start(valid))?;
-                (file, valid)
+                (file, valid, digest)
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            (create_wal(directory, sequence)?, WAL_HEADER_LEN)
+            (create_wal(directory, sequence)?, WAL_HEADER_LEN, seed)
         }
         Err(error) => return Err(error.into()),
     };
@@ -733,7 +801,13 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
 
     dictionary.publish(&mut dict_writer);
     let watermark = Watermark::of(&dictionary);
-    let storage = Storage::from_parts(dictionary, dict_writer, state);
+    let mut storage = Storage::from_parts(dictionary, dict_writer, state);
+    storage.set_journal_files(JournalFiles {
+        directory: directory.to_owned(),
+        sync: options.sync,
+        format: journal_format,
+        store_seed: 0,
+    });
     storage.set_commit_hook(Some(Box::new(Persistence {
         directory: directory.to_owned(),
         options,
@@ -742,6 +816,8 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
         wal_len,
         sequence,
         watermark,
+        seed,
+        digest,
     })));
     Ok(storage)
 }

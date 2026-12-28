@@ -51,13 +51,14 @@ use super::strings;
 use crate::dict::{DictWriter, Dictionary, DiskDictState, dt};
 use crate::hash::FastMap;
 use crate::id::{self, Id};
+use crate::journal::{self, JournalPosition, JournalState};
 use crate::lsm::LsmIndex;
 use crate::persist::{
     Reader, check_change, corrupted, crc32, is_memory_store, lock_directory, put_u64, put_varint, read_changes,
     wal_name, write_changes,
 };
 use crate::state::State;
-use crate::storage::{Change, CommitHook, Family, Storage, StorageError};
+use crate::storage::{Change, CommitHook, Family, JournalFiles, Storage, StorageError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -348,6 +349,46 @@ fn apply_record(
     Ok(())
 }
 
+/// Les modifications que porte la charge d'un enregistrement, sans rien interpréter de
+/// ce qui les précède (voir [`encode_record`]).
+fn record_changes(payload: &[u8]) -> Result<Vec<Change>, StorageError> {
+    let mut reader = Reader::new(payload);
+    // Textes ajoutés au dictionnaire, et nombre de chaînes.
+    reader.varint()?;
+    let length = reader.count(1)?;
+    reader.take(length)?;
+    reader.varint()?;
+    // Types de données, puis étiquettes de langue.
+    for _ in 0..2 {
+        reader.varint()?;
+        for _ in 0..reader.count(1)? {
+            read_text(&mut reader)?;
+        }
+    }
+    // Termes-triplets, puis compteur des nœuds anonymes.
+    reader.varint()?;
+    let triples = reader.count(24)?;
+    reader.take(triples * 24)?;
+    reader.varint()?;
+    let changes = read_changes(&mut reader)?;
+    if !reader.is_at_end() {
+        return Err(corrupted("journal : enregistrement trop long"));
+    }
+    for change in &changes {
+        check_change(change)?;
+    }
+    Ok(changes)
+}
+
+/// Format d'un segment du journal, pour sa relecture (voir [`crate::journal`]).
+fn journal_format(files: &JournalFiles, segment: u64, _seed: u64) -> journal::Format {
+    journal::Format {
+        header: wal_header(segment).to_vec(),
+        seed: journal::disk_seed(files.store_seed, segment),
+        changes: record_changes,
+    }
+}
+
 /// Vrai si la modification s'applique à l'état sans redite : ses ajouts sont absents,
 /// ses suppressions présentes (vérification des essais).
 fn is_normalized(change: &Change, state: &State) -> bool {
@@ -366,20 +407,22 @@ fn is_normalized(change: &Change, state: &State) -> bool {
 }
 
 /// Rejoue le segment `segment` ; renvoie la longueur de sa partie valide (0 si
-/// l'en-tête même est incomplet). Seul le dernier segment peut finir par un
-/// enregistrement incomplet : celui d'une transaction qui n'a pas été acquittée.
+/// l'en-tête même est incomplet) et le condensé de ses enregistrements, parti de `seed`
+/// (voir [`crate::journal`]). Seul le dernier segment peut finir par un enregistrement
+/// incomplet : celui d'une transaction qui n'a pas été acquittée.
 fn replay_segment(
     path: &Path,
     segment: u64,
     last: bool,
+    seed: u64,
     apply: &mut dyn FnMut(&[u8]) -> Result<(), StorageError>,
-) -> Result<u64, StorageError> {
+) -> Result<(u64, u64), StorageError> {
     let damaged = || corrupted(&format!("journal : segment {segment} altéré"));
     let file = File::open(path)?;
     let total = file.metadata()?.len();
     if total < WAL_HEADER_LEN {
         // Création interrompue : rien n'a pu y être validé.
-        return if last { Ok(0) } else { Err(damaged()) };
+        return if last { Ok((0, seed)) } else { Err(damaged()) };
     }
     let mut reader = BufReader::with_capacity(1 << 16, file);
     let mut header = [0u8; WAL_HEADER_LEN as usize];
@@ -388,6 +431,7 @@ fn replay_segment(
         return Err(corrupted(&format!("journal : en-tête du segment {segment} invalide")));
     }
     let mut position = WAL_HEADER_LEN;
+    let mut digest = seed;
     let mut payload = Vec::new();
     while total - position >= 8 {
         let mut head = [0u8; 8];
@@ -407,11 +451,12 @@ fn replay_segment(
         // L'enregistrement est intact : une incohérence serait une vraie corruption.
         apply(&payload)?;
         position += 8 + length;
+        digest = journal::chain(digest, length as u32, crc);
     }
     if position != total && !last {
         return Err(damaged());
     }
-    Ok(position)
+    Ok((position, digest))
 }
 
 /// Relit les `count` premiers termes-triplets du fichier et le ramène à cette longueur.
@@ -480,9 +525,11 @@ struct DiskStore {
     manifest: Manifest,
     /// Tranches que cite le manifeste en vigueur.
     live: FastMap<u64, Arc<RunFile>>,
-    /// Segment courant du journal et sa longueur.
+    /// Segment courant du journal, sa longueur, et le condensé de ses enregistrements
+    /// (voir [`crate::journal`]).
     wal: File,
     wal_len: u64,
+    digest: u64,
     /// Segments conservés avant le segment courant : numéro et taille.
     older: Vec<(u64, u64)>,
     /// Ce que le journal et le manifeste contiennent du dictionnaire.
@@ -531,6 +578,9 @@ impl DiskStore {
         }
         self.wal_len += record.len() as u64;
         self.logged = to;
+        let length = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let crc = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        self.digest = journal::chain(self.digest, length, crc);
         Ok(())
     }
 
@@ -653,6 +703,7 @@ impl DiskStore {
         self.manifest = manifest;
         self.wal = wal;
         self.wal_len = WAL_HEADER_LEN;
+        self.digest = journal::disk_seed(self.manifest.seed, segment);
         self.logged = to;
         for (number, run) in &runs {
             if !self.live.contains_key(number) {
@@ -725,7 +776,13 @@ impl CommitHook for DiskStore {
         // 3. Le manifeste enregistre les fichiers nouveaux.
         if flush.contains(&true) {
             match self.checkpoint(dictionary, writer, state, to) {
-                Ok(()) => {}
+                // Une transaction que le journal ne rapporte pas n'est restituée que par
+                // les fichiers : aucun segment antérieur ne sert plus, et les positions
+                // qui y ont été prises ne désignent plus rien ([`CommitHook::journal`]).
+                Ok(()) => debug_assert!(
+                    journalable || self.manifest.oldest_segment() == self.manifest.segment,
+                    "transaction non journalisée sans que tous les niveaux volatils soient écrits"
+                ),
                 // La transaction est durable par le journal : l'ancien manifeste et le
                 // rejeu la restituent. Le manifeste sera refait à la validation suivante.
                 Err(_) if journalable => {}
@@ -744,6 +801,15 @@ impl CommitHook for DiskStore {
         // En mode disque, un point de contrôle est une transaction vide validée par le
         // manifeste (voir `Storage::checkpoint`).
         Ok(())
+    }
+
+    fn journal(&self) -> Option<JournalState> {
+        Some(JournalState {
+            position: JournalPosition { file: self.manifest.segment, offset: self.wal_len, digest: self.digest },
+            // Les segments antérieurs au plus petit repère de rejeu sont supprimés.
+            origin: self.manifest.oldest_segment(),
+            seed: journal::disk_seed(self.manifest.seed, self.manifest.segment),
+        })
     }
 }
 
@@ -845,23 +911,28 @@ fn open_probed(directory: &Path, options: &DiskOptions, probe: Option<Arc<Probe>
             }
             return Err(corrupted(&format!("journal : segment {segment} manquant")));
         }
-        let valid = replay_segment(&path, segment, last, &mut |payload| {
+        let seed = journal::disk_seed(manifest.seed, segment);
+        let (valid, digest) = replay_segment(&path, segment, last, seed, &mut |payload| {
             apply_record(payload, segment, &manifest.markers, &dictionary, &mut dict_writer, &mut state)
         })?;
         if last {
-            current = Some((path, valid));
+            current = Some((path, valid, digest));
         } else {
             older.push((segment, valid));
         }
     }
-    let (wal, wal_len) = match current {
-        Some((path, valid)) if valid >= WAL_HEADER_LEN => {
+    let (wal, wal_len, digest) = match current {
+        Some((path, valid, digest)) if valid >= WAL_HEADER_LEN => {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             // Coupe la fin incomplète pour que les ajouts suivants se raccordent.
             file.set_len(valid)?;
-            (file, valid)
+            (file, valid, digest)
         }
-        _ => (create_segment(directory, manifest.segment, sync)?, WAL_HEADER_LEN),
+        _ => (
+            create_segment(directory, manifest.segment, sync)?,
+            WAL_HEADER_LEN,
+            journal::disk_seed(manifest.seed, manifest.segment),
+        ),
     };
     dictionary.publish(&mut dict_writer);
     if let Some(error) = dict_writer.failure() {
@@ -878,6 +949,7 @@ fn open_probed(directory: &Path, options: &DiskOptions, probe: Option<Arc<Probe>
         live,
         wal,
         wal_len,
+        digest,
         older,
         triples: triples_file,
         poisoned: None,
@@ -895,7 +967,15 @@ fn open_probed(directory: &Path, options: &DiskOptions, probe: Option<Arc<Probe>
         dictionary.publish(&mut dict_writer);
     }
     store.probe = probe;
-    let storage = Storage::from_disk_parts(dictionary, dict_writer, state, context);
+    let store_seed = store.manifest.seed;
+    let journal_sync = context.sync();
+    let mut storage = Storage::from_disk_parts(dictionary, dict_writer, state, context);
+    storage.set_journal_files(JournalFiles {
+        directory: directory.to_owned(),
+        sync: journal_sync,
+        format: journal_format,
+        store_seed,
+    });
     storage.set_commit_hook(Some(Box::new(store)));
     Ok(storage)
 }

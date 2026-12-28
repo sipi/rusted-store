@@ -11,9 +11,11 @@ use crate::dict::{DictWriter, Dictionary, Interner};
 use crate::disk::cache::CacheStats;
 use crate::disk::context::{DiskContext, IoStats};
 use crate::id::{self, Id};
+use crate::journal::{self, JournalChanges, JournalPosition, JournalState};
 use crate::lsm::Key;
 use crate::state::{GraphSelector, QuadIds, State};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// Erreur du moteur de stockage.
@@ -99,7 +101,8 @@ impl Change {
         }
     }
 
-    fn weight(&self) -> usize {
+    /// Nombre de quads, ou de graphes, que la modification touche.
+    pub fn weight(&self) -> usize {
         match self {
             Change::Triples { adds, dels } => adds.len() + dels.len(),
             Change::Quads { adds, dels } => adds.len() + dels.len(),
@@ -141,6 +144,13 @@ pub trait CommitHook: Send {
 
     /// Sauvegarde l'état complet (point de contrôle demandé explicitement).
     fn checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError>;
+
+    /// Où en est le journal après la dernière validation ou le dernier point de
+    /// contrôle : la position de l'état qu'ils ont rendu durable. `None` si le
+    /// destinataire ne tient pas de journal.
+    fn journal(&self) -> Option<JournalState> {
+        None
+    }
 }
 
 /// Observateur des transactions validées : il apprend ce que chacune a changé, pour
@@ -168,6 +178,13 @@ pub trait CommitObserver: Send + Sync {
     /// L'appel a lieu sous le verrou de l'écrivain : il doit être bref, et ne doit pas
     /// ouvrir de transaction.
     fn committed(&self, version: u64, changes: Option<Vec<Change>>);
+
+    /// Appelé une fois l'état de numéro `version` publié et le verrou de l'écrivain
+    /// relâché, par le fil qui vient de valider — ou d'écrire un point de contrôle, qui
+    /// ne change pas le numéro de l'état mais déplace sa position dans le journal
+    /// ([`Snapshot::journal`]). L'observateur peut y prendre son temps et lire le
+    /// magasin ; d'autres transactions peuvent déjà être en cours, voire validées.
+    fn published(&self, _storage: &Storage, _version: u64) {}
 }
 
 pub(crate) struct WriterState {
@@ -180,6 +197,22 @@ pub(crate) struct WriterState {
 struct Published {
     state: Arc<State>,
     version: u64,
+    /// Position de l'état dans le journal d'un magasin durable. Un point de contrôle la
+    /// déplace sans changer l'état.
+    journal: Option<JournalState>,
+}
+
+/// Fichiers du journal d'un magasin durable : de quoi les relire.
+pub(crate) struct JournalFiles {
+    pub(crate) directory: PathBuf,
+    /// Vrai si le journal est synchronisé sur le disque à chaque validation.
+    pub(crate) sync: bool,
+    /// Format d'un fichier de journal : son numéro, puis le condensé de départ du
+    /// fichier courant (voir [`JournalState::seed`]).
+    pub(crate) format: fn(&JournalFiles, u64, u64) -> journal::Format,
+    /// Mode disque : graine propre au magasin, dont dépend le condensé de départ de
+    /// chaque segment.
+    pub(crate) store_seed: u64,
 }
 
 /// Limites d'une transaction, selon le mode de stockage.
@@ -199,6 +232,8 @@ pub struct Storage {
     /// Contexte du mode disque ; `None` pour un magasin en mémoire.
     disk: Option<Arc<DiskContext>>,
     limits: Limits,
+    /// Fichiers du journal ; `None` pour un magasin qui n'est pas durable.
+    journal_files: Option<JournalFiles>,
 }
 
 /// Mesures d'un magasin en mode disque.
@@ -226,6 +261,7 @@ pub struct Snapshot {
     state: Arc<State>,
     dictionary: Arc<Dictionary>,
     version: u64,
+    journal: Option<JournalState>,
 }
 
 impl Snapshot {
@@ -246,6 +282,13 @@ impl Snapshot {
     /// numéro ne vaut que pour ce magasin ouvert : il repart de zéro à chaque ouverture.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Où en était le journal du magasin quand l'instantané a été pris : la position
+    /// de son état, qui le désigne d'une ouverture à l'autre tant que le journal la
+    /// couvre (voir [`crate::journal`]). `None` pour un magasin qui n'est pas durable.
+    pub fn journal(&self) -> Option<JournalState> {
+        self.journal
     }
 
     pub fn dictionary(&self) -> &Dictionary {
@@ -270,10 +313,11 @@ impl Storage {
     pub fn from_parts(dictionary: Dictionary, dict_writer: DictWriter, state: State) -> Self {
         Self {
             dictionary: Arc::new(dictionary),
-            current: RwLock::new(Published { state: Arc::new(state), version: 0 }),
+            current: RwLock::new(Published { state: Arc::new(state), version: 0, journal: None }),
             writer: Mutex::new(WriterState { dict_writer, hook: None, observer: None }),
             disk: None,
             limits: Limits { pending: usize::MAX, logged: MAX_LOGGED_CHANGES },
+            journal_files: None,
         }
     }
 
@@ -289,10 +333,11 @@ impl Storage {
         let limits = Limits { pending: tuning.pending_limit.max(1), logged: tuning.log_limit.min(MAX_LOGGED_CHANGES) };
         Self {
             dictionary: Arc::new(dictionary),
-            current: RwLock::new(Published { state: Arc::new(state), version: 0 }),
+            current: RwLock::new(Published { state: Arc::new(state), version: 0, journal: None }),
             writer: Mutex::new(WriterState { dict_writer, hook: None, observer: None }),
             disk: Some(context),
             limits,
+            journal_files: None,
         }
     }
 
@@ -334,7 +379,71 @@ impl Storage {
 
     /// Installe le destinataire des transactions validées.
     pub fn set_commit_hook(&self, hook: Option<Box<dyn CommitHook>>) {
-        self.lock_writer().hook = hook;
+        let mut writer = self.lock_writer();
+        // L'état courant prend la position que le destinataire lui connaît.
+        self.current.write().unwrap_or_else(|e| e.into_inner()).journal = hook.as_ref().and_then(|hook| hook.journal());
+        writer.hook = hook;
+    }
+
+    /// Déclare les fichiers du journal (à l'ouverture d'un magasin durable).
+    pub(crate) fn set_journal_files(&mut self, files: JournalFiles) {
+        self.journal_files = Some(files);
+    }
+
+    /// Répertoire d'un magasin durable ; `None` pour un magasin qui ne l'est pas.
+    pub fn directory(&self) -> Option<&Path> {
+        self.journal_files.as_ref().map(|files| files.directory.as_path())
+    }
+
+    /// Vrai si le journal est synchronisé sur le disque à chaque validation : ce qui
+    /// accompagne le magasin dans son répertoire a lieu de l'être aussi.
+    pub fn syncs(&self) -> bool {
+        self.journal_files.as_ref().is_some_and(|files| files.sync)
+    }
+
+    /// Rend durable le journal jusqu'à la position `position` : son fichier est
+    /// synchronisé sur le disque, puis le répertoire — quel que soit le réglage du
+    /// magasin. À faire avant d'écrire, à côté du magasin, ce qui se rapporte à cette
+    /// position : un tel fichier ne doit pas pouvoir survivre à une panne du système à
+    /// laquelle l'état qu'il désigne ne survivrait pas — le magasin reprendrait d'un
+    /// état antérieur, et pourrait repasser par la même position avec un autre contenu.
+    pub fn sync_journal(&self, position: &JournalPosition) -> std::io::Result<()> {
+        let Some(files) = &self.journal_files else { return Ok(()) };
+        journal::sync(&files.directory, &crate::persist::wal_name(position.file))
+    }
+
+    /// Ce que les transactions validées ont changé entre la position `from` du journal
+    /// et l'état `to` (voir [`Snapshot::journal`]), dans la limite de `limit` quads
+    /// modifiés. Le journal est relu dans ses fichiers : l'appel ne retient aucun
+    /// verrou, et peut avoir lieu pendant qu'une transaction s'écrit.
+    ///
+    /// La position est vérifiée : si le journal n'y passe pas — parce qu'elle a été
+    /// prise dans une autre histoire du magasin, ou que son fichier n'existe plus —, la
+    /// réponse est [`JournalChanges::Lost`].
+    pub fn journal_changes(&self, from: &JournalPosition, to: &JournalState, limit: usize) -> JournalChanges {
+        let Some(files) = &self.journal_files else { return JournalChanges::Lost };
+        if to.precedes(from) {
+            return JournalChanges::Later;
+        }
+        if !to.covers(from) {
+            return JournalChanges::Lost;
+        }
+        if (from.file, from.offset) == (to.position.file, to.position.offset) {
+            // Même endroit : c'est le même état si c'est la même histoire.
+            return if from.digest == to.position.digest { JournalChanges::Changes(Vec::new()) } else { JournalChanges::Lost };
+        }
+        let mut changes = Vec::new();
+        let mut budget = limit;
+        for file in from.file..=to.position.file {
+            let format = (files.format)(files, file, to.seed);
+            let start = (file == from.file).then_some(from);
+            let end = (file == to.position.file).then_some(&to.position);
+            let path = files.directory.join(crate::persist::wal_name(file));
+            if !journal::read_between(&path, &format, start, end, &mut budget, &mut changes) {
+                return JournalChanges::Lost;
+            }
+        }
+        JournalChanges::Changes(changes)
     }
 
     /// Installe l'observateur des transactions validées (un seul à la fois). Attend la
@@ -350,7 +459,12 @@ impl Storage {
     /// Instantané de l'état courant.
     pub fn snapshot(&self) -> Snapshot {
         let current = self.current.read().unwrap_or_else(|e| e.into_inner());
-        Snapshot { state: Arc::clone(&current.state), dictionary: Arc::clone(&self.dictionary), version: current.version }
+        Snapshot {
+            state: Arc::clone(&current.state),
+            dictionary: Arc::clone(&self.dictionary),
+            version: current.version,
+            journal: current.journal,
+        }
     }
 
     /// Écrit un point de contrôle de l'état courant. Renvoie `false` si le magasin
@@ -365,14 +479,25 @@ impl Storage {
             transaction.commit()?;
             return Ok(true);
         }
-        let mut writer = self.lock_writer();
-        let writer = &mut *writer;
+        let mut guard = self.lock_writer();
+        let writer = &mut *guard;
         self.dictionary.publish(&mut writer.dict_writer);
         let state = Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()).state);
-        match &mut writer.hook {
-            Some(hook) => hook.checkpoint(&self.dictionary, &state).map(|()| true),
-            None => Ok(false),
+        let Some(hook) = &mut writer.hook else { return Ok(false) };
+        hook.checkpoint(&self.dictionary, &state)?;
+        // L'état n'a pas changé, mais sa position dans le journal n'est plus la même.
+        let journal = hook.journal();
+        let version = {
+            let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+            current.journal = journal;
+            current.version
+        };
+        let observer = writer.observer.clone();
+        drop(guard);
+        if let Some(observer) = observer {
+            observer.published(self, version);
         }
+        Ok(true)
     }
 
     /// Vrai si les transactions validées sont transmises à un journal.
@@ -776,6 +901,12 @@ impl<'a> Transaction<'a> {
         }
         // Une lecture a échoué : ce que la transaction a calculé peut être faux.
         storage.health()?;
+        // Seul l'écrivain, dont cette transaction tient le verrou, change la version et
+        // la position dans le journal.
+        let (previous, mut journal) = {
+            let current = storage.current.read().unwrap_or_else(|e| e.into_inner());
+            (current.version, current.journal)
+        };
         if self.dirty {
             let WriterState { dict_writer, hook, .. } = &mut *self.writer;
             if let Some(hook) = hook {
@@ -783,17 +914,23 @@ impl<'a> Transaction<'a> {
                 // Mode disque : la validation a pu changer la forme de l'index du
                 // dictionnaire (niveaux écrits dans des fichiers).
                 storage.dictionary.publish(dict_writer);
+                journal = hook.journal();
             }
         }
         let state = Arc::new(std::mem::take(&mut self.state));
-        // Seul l'écrivain, dont cette transaction tient le verrou, change la version.
-        let version = storage.current.read().unwrap_or_else(|e| e.into_inner()).version + 1;
+        let version = previous + 1;
         // L'observateur est prévenu avant la publication : aucun lecteur ne voit un état
         // dont il n'aurait pas encore entendu parler.
-        if let Some(observer) = &self.writer.observer {
+        let observer = self.writer.observer.clone();
+        if let Some(observer) = &observer {
             observer.committed(version, self.observed.take());
         }
-        *storage.current.write().unwrap_or_else(|e| e.into_inner()) = Published { state, version };
+        *storage.current.write().unwrap_or_else(|e| e.into_inner()) = Published { state, version, journal };
+        // Le verrou de l'écrivain est relâché : l'observateur peut prendre son temps.
+        drop(self);
+        if let Some(observer) = observer {
+            observer.published(storage, version);
+        }
         Ok(())
     }
 
