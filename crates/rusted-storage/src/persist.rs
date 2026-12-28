@@ -613,6 +613,10 @@ struct Persistence {
     /// [`crate::journal`]).
     seed: u64,
     digest: u64,
+    /// Après un point de contrôle dont le journal n'a pas pu être créé, le magasin
+    /// refuse d'écrire jusqu'à sa réouverture : ce qu'il écrirait encore irait dans
+    /// l'ancien journal, que la réouverture ignore.
+    poisoned: Option<String>,
 }
 
 fn sync_directory(directory: &Path) {
@@ -669,17 +673,39 @@ impl Persistence {
         let crc = write_checkpoint_file(&temporary, sequence, dictionary, state)?;
         fs::rename(&temporary, self.directory.join(CHECKPOINT_FILE))?;
         sync_directory(&self.directory);
-        // À partir d'ici le point de contrôle fait foi : l'ancien journal est caduc.
-        self.wal = create_wal(&self.directory, sequence)?;
-        let _ = fs::remove_file(self.directory.join(wal_name(self.sequence)));
-        self.sequence = sequence;
+        // À partir d'ici le point de contrôle fait foi : il contient l'état `state`, et
+        // l'ancien journal est caduc — ce qui y serait encore écrit serait perdu à la
+        // réouverture. Les positions partent désormais du début du journal qui le suit,
+        // d'un condensé qui désigne ce point de contrôle.
+        let created = create_wal(&self.directory, sequence);
+        let previous = std::mem::replace(&mut self.sequence, sequence);
         self.wal_len = WAL_HEADER_LEN;
         self.watermark = watermark;
-        // Les positions prises dans le nouveau journal partent d'un condensé qui désigne
-        // ce point de contrôle.
         self.seed = journal::memory_seed(sequence, crc);
         self.digest = self.seed;
-        Ok(())
+        match created {
+            Ok(wal) => {
+                self.wal = wal;
+                let _ = fs::remove_file(self.directory.join(wal_name(previous)));
+                Ok(())
+            }
+            // Sans journal où écrire la suite, le magasin refuse d'écrire jusqu'à sa
+            // réouverture, qui recréera ce journal.
+            Err(error) => {
+                self.poisoned = Some(format!("le journal qui suit le point de contrôle n'a pas pu être créé ({error})"));
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Erreur si le magasin doit être rouvert avant toute écriture.
+    fn check_writable(&self) -> Result<(), StorageError> {
+        match &self.poisoned {
+            Some(message) => Err(StorageError::Io(io::Error::other(format!(
+                "le magasin doit être rouvert avant toute écriture : {message}"
+            )))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -691,15 +717,23 @@ impl CommitHook for Persistence {
         state: &mut State,
         changes: Option<&[Change]>,
     ) -> Result<(), StorageError> {
+        self.check_writable()?;
         match changes {
             Some(changes) if self.wal_len < self.options.checkpoint_wal_bytes => {
                 self.append(dictionary, changes)
             }
-            _ => self.write_checkpoint(dictionary, state),
+            _ => match self.write_checkpoint(dictionary, state) {
+                // Le point de contrôle est en place, et il contient cette transaction :
+                // elle est validée, même si le journal qui le suit n'a pas pu être créé.
+                // Ce sont les écritures suivantes qui seront refusées.
+                Err(_) if self.poisoned.is_some() => Ok(()),
+                outcome => outcome,
+            },
         }
     }
 
     fn checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError> {
+        self.check_writable()?;
         self.write_checkpoint(dictionary, state)
     }
 
@@ -818,6 +852,7 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
         watermark,
         seed,
         digest,
+        poisoned: None,
     })));
     Ok(storage)
 }
@@ -1195,6 +1230,75 @@ pub(crate) mod tests {
         assert!(matches!(open(&dir.0, fast()), Err(StorageError::Corrupted(_))));
         fs::write(&path, &original).unwrap();
         assert!(open(&dir.0, fast()).is_ok());
+    }
+
+    #[test]
+    fn a_checkpoint_without_its_journal_stops_writes_until_reopening() {
+        // Le point de contrôle est écrit, mais le journal qui le suit ne peut pas être
+        // créé : un répertoire porte son nom.
+        for explicit in [true, false] {
+            let dir = TempDir::new("sans-journal");
+            let options = PersistOptions { sync: false, checkpoint_wal_bytes: if explicit { u64::MAX } else { 64 } };
+            let storage = open(&dir.0, options).unwrap();
+            let mut states = run_transactions(&storage, 2);
+            // Le journal dépasse la taille au-delà de laquelle la validation suivante
+            // écrit un point de contrôle.
+            let mut n = 40;
+            while storage.snapshot().journal().unwrap().position.offset < 64 {
+                let mut tx = storage.transaction();
+                let ids = encode(&mut tx, &quad(n), &mut BlankNodeMap::default());
+                tx.insert(ids);
+                tx.commit().unwrap();
+                states.push(content(&storage));
+                n += 1;
+            }
+            let sequence = storage.snapshot().journal().unwrap().position.file;
+            fs::create_dir(dir.0.join(wal_name(sequence + 1))).unwrap();
+            if explicit {
+                // Le point de contrôle demandé échoue : l'appelant apprend que le magasin
+                // n'écrira plus. L'état n'a pas changé.
+                assert!(storage.checkpoint().is_err());
+                assert_eq!(&content(&storage), states.last().unwrap());
+            } else {
+                // La transaction qui a entraîné le point de contrôle y est contenue : elle
+                // est validée, et la réouverture la retrouvera.
+                let mut tx = storage.transaction();
+                let ids = encode(&mut tx, &quad(50), &mut BlankNodeMap::default());
+                tx.insert(ids);
+                tx.commit().unwrap();
+                states.push(content(&storage));
+                assert_eq!(states.last().unwrap().len(), states[states.len() - 2].len() + 1);
+            }
+            // L'état publié est désigné par le début du journal qui suit le point de
+            // contrôle : c'est là que la réouverture le retrouvera.
+            let position = storage.snapshot().journal().unwrap().position;
+            if !explicit {
+                assert_eq!((position.file, position.offset), (sequence + 1, WAL_HEADER_LEN));
+            }
+            // Toute écriture est désormais refusée : elle irait dans un journal que la
+            // réouverture ignore, et serait perdue après avoir été acquittée.
+            for n in [51, 52] {
+                let mut tx = storage.transaction();
+                let ids = encode(&mut tx, &quad(n), &mut BlankNodeMap::default());
+                tx.insert(ids);
+                let message = tx.commit().unwrap_err().to_string();
+                assert!(message.contains("rouvert"), "{message}");
+            }
+            assert!(storage.checkpoint().is_err());
+            assert_eq!(&content(&storage), states.last().unwrap());
+            drop(storage);
+
+            // À la réouverture, le point de contrôle fait foi : le magasin contient ce
+            // qu'il a acquitté, ni plus ni moins.
+            fs::remove_dir(dir.0.join(wal_name(sequence + 1))).unwrap();
+            let storage = open(&dir.0, options).unwrap();
+            assert_eq!(&content(&storage), states.last().unwrap());
+            if !explicit {
+                assert_eq!(storage.snapshot().journal().unwrap().position, position);
+            }
+            // Le magasin rouvert écrit de nouveau.
+            run_transactions(&storage, 1);
+        }
     }
 
     #[test]
