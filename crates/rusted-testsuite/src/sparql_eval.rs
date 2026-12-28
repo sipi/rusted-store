@@ -18,12 +18,12 @@ use rusted_model::{BlankNode, GraphName, Literal, NamedNode, Quad, Subject, Term
 use rusted_sparql::results::{decode_triple, read_csv_rows};
 use rusted_sparql::update::{GraphLoader, LoadedDocument};
 use rusted_sparql::{
-    CollectSink, Entailment, EntailmentOptions, Query, QueryForm, QueryOptions, QueryResults, ResultsFormat,
-    ResultsWriter, ServiceHandler,
+    CollectSink, Entailment, EntailmentEngine, EntailmentOptions, Query, QueryForm, QueryOptions, QueryResults,
+    ResultsFormat, ResultsWriter, ServiceHandler,
     ServiceResults, UpdateOptions, evaluate_query, evaluate_update, parse_query, parse_update, read_json_results,
     read_tsv_results, read_xml_results,
 };
-use rusted_storage::{BlankNodeMap, Storage, TermDict};
+use rusted_storage::{BlankNodeMap, Snapshot, Storage, TermDict};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const RS: &str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#";
@@ -753,29 +753,50 @@ pub fn query_evaluation_test(files: &TestFiles, test: &TestCase) -> Result<Outco
     };
     let Prepared { query, storage, services, entailment } = *prepared;
     let snapshot = storage.snapshot();
-    let options = QueryOptions {
-        service: Some(&services),
-        timeout: Some(TIMEOUT),
-        entailment: entailment.map(|regime| EntailmentOptions { regime, ..EntailmentOptions::default() }),
-        ..QueryOptions::default()
-    };
-    let mut sink = CollectSink::new();
-    if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut sink) {
-        return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
-    }
-    if let Err(e) = storage.health() {
-        return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
-    }
-    let actual = sink.into_results().ok_or("aucun résultat produit")?;
     let result_iri = iri_of(test.result.as_ref())?;
     let graph_result = matches!(query.form, QueryForm::Construct(_) | QueryForm::Describe(_));
     let expected = read_expected(files, result_iri, graph_result)?;
     let lax = test.graph.object_of(&Term::NamedNode(NamedNode::new_unchecked(test.id.clone())), &format!("{MF}resultCardinality")).is_some();
     let ordered = !query.select.order_by.is_empty();
-    Ok(match compare_results(&expected, &actual, ordered, lax) {
-        Ok(()) => Outcome::Pass,
-        Err(reason) => Outcome::Fail(reason),
-    })
+    // Sous un régime d'inférence, le test est joué sous chacun des deux moteurs : il ne
+    // passe que si les deux rendent les résultats attendus.
+    for &engine in engines(entailment) {
+        let options = QueryOptions {
+            service: Some(&services),
+            timeout: Some(TIMEOUT),
+            entailment: entailment.map(|regime| EntailmentOptions { regime, engine, ..EntailmentOptions::default() }),
+            ..QueryOptions::default()
+        };
+        let mut sink = CollectSink::new();
+        if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut sink) {
+            return Ok(Outcome::Fail(format!("échec de l'évaluation{} : {e}", under(entailment, engine))));
+        }
+        if let Err(e) = storage.health() {
+            return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
+        }
+        let actual = sink.into_results().ok_or("aucun résultat produit")?;
+        if let Err(reason) = compare_results(&expected, &actual, ordered, lax) {
+            return Ok(Outcome::Fail(format!("{reason}{}", under(entailment, engine))));
+        }
+    }
+    Ok(Outcome::Pass)
+}
+
+/// Moteurs d'inférence sous lesquels un test est joué : les deux s'il demande un régime
+/// d'inférence, un seul — qui ne sert pas — sinon.
+fn engines(entailment: Option<Entailment>) -> &'static [EntailmentEngine] {
+    match entailment {
+        Some(_) => &EntailmentEngine::ALL,
+        None => &EntailmentEngine::ALL[..1],
+    }
+}
+
+/// Mention du moteur d'inférence dans un message d'échec.
+fn under(entailment: Option<Entailment>, engine: EntailmentEngine) -> String {
+    match entailment {
+        Some(_) => format!(" (moteur d'inférence {engine})"),
+        None => String::new(),
+    }
 }
 
 /// `mf:CSVResultFormatTest` : le résultat est écrit en CSV puis comparé, champ par
@@ -787,21 +808,40 @@ pub fn csv_format_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, St
     };
     let Prepared { query, storage, services, entailment } = *prepared;
     let snapshot = storage.snapshot();
+    let expected = files.read(iri_of(test.result.as_ref())?)?;
+    for &engine in engines(entailment) {
+        let outcome = csv_format_outcome(&query, &snapshot, &storage, &services, entailment, engine, &expected)?;
+        if !matches!(outcome, Outcome::Pass) {
+            return Ok(outcome);
+        }
+    }
+    Ok(Outcome::Pass)
+}
+
+/// Un passage de [`csv_format_test`], sous un moteur d'inférence.
+fn csv_format_outcome(
+    query: &Query,
+    snapshot: &Snapshot,
+    storage: &TestStorage,
+    services: &TestServices,
+    entailment: Option<Entailment>,
+    engine: EntailmentEngine,
+    expected: &str,
+) -> Result<Outcome, String> {
     let options = QueryOptions {
-        service: Some(&services),
+        service: Some(services),
         timeout: Some(TIMEOUT),
-        entailment: entailment.map(|regime| EntailmentOptions { regime, ..EntailmentOptions::default() }),
+        entailment: entailment.map(|regime| EntailmentOptions { regime, engine, ..EntailmentOptions::default() }),
         ..QueryOptions::default()
     };
     let mut writer = ResultsWriter::new(Vec::new(), ResultsFormat::Csv);
-    if let Err(e) = evaluate_query(&query, snapshot.dictionary(), snapshot.state(), &options, &mut writer) {
-        return Ok(Outcome::Fail(format!("échec de l'évaluation : {e}")));
+    if let Err(e) = evaluate_query(query, snapshot.dictionary(), snapshot.state(), &options, &mut writer) {
+        return Ok(Outcome::Fail(format!("échec de l'évaluation{} : {e}", under(entailment, engine))));
     }
     if let Err(e) = storage.health() {
         return Ok(Outcome::Fail(format!("lecture défaillante : {e}")));
     }
     let actual = String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())?;
-    let expected = files.read(iri_of(test.result.as_ref())?)?;
     let table = |text: &str| -> (Vec<String>, Vec<Vec<String>>) {
         let mut rows = read_csv_rows(text);
         let header = if rows.is_empty() { Vec::new() } else { rows.remove(0) };
@@ -826,11 +866,11 @@ pub fn csv_format_test(files: &TestFiles, test: &TestCase) -> Result<Outcome, St
         }
         (header, rows)
     };
-    let (expected_table, actual_table) = (table(&expected), table(&actual));
+    let (expected_table, actual_table) = (table(expected), table(&actual));
     Ok(if expected_table == actual_table {
         Outcome::Pass
     } else {
-        Outcome::Fail(format!("CSV différent — attendu {expected:?} ; obtenu {actual:?}"))
+        Outcome::Fail(format!("CSV différent{} — attendu {expected:?} ; obtenu {actual:?}", under(entailment, engine)))
     })
 }
 

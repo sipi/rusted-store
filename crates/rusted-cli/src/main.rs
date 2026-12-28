@@ -11,9 +11,9 @@ use rusted_io::serializer::QuadWriter;
 use rusted_server::{Server, ServerOptions};
 use rusted_store::inference::{Datatype, Recognized, Regime, Verdict, entails};
 use rusted_store::{
-    DEFAULT_PREFIXES, DEFAULT_STORAGE_MEMORY, Entailment, Error, GraphName, LoadOptions, MIN_STORAGE_MEMORY, NamedNode,
-    OnInconsistent, Quad, QueryForm, QueryOptions, QueryParseError, RdfFormat, ResultsFormat, StorageMode, Store,
-    StoreOptions, Triple, UpdateOptions, parse_query_within,
+    DEFAULT_PREFIXES, DEFAULT_STORAGE_MEMORY, Entailment, EntailmentEngine, Error, GraphName, LoadOptions,
+    MIN_STORAGE_MEMORY, NamedNode, OnInconsistent, Quad, QueryForm, QueryOptions, QueryParseError, RdfFormat,
+    ResultsFormat, StorageMode, Store, StoreOptions, Triple, UpdateOptions, parse_query_within,
 };
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -70,6 +70,8 @@ Inférence (« rusted help entailment ») :
                              plafond de la mémoire des triplets déduits (défaut : 1G)
   --entailment-inconsistent <conduite>
                              face à un graphe incohérent : refuse (par défaut) ou ignore
+  --entailment-engine <moteur>
+                             incremental (par défaut) ou reference
 "
     };
 }
@@ -106,12 +108,20 @@ Options des commandes query, update, dump et serve :
                              « refuse » (par défaut) : la requête est refusée, avec un
                              message qui désigne la contradiction. « ignore » : elle est
                              évaluée quand même.
+  --entailment-engine <moteur>
+                             « incremental » (par défaut) : après une modification, les
+                             triplets déduits sont mis à jour à partir de ce qu'elle a
+                             changé. « reference » : ils sont recalculés de zéro après
+                             chaque modification, par l'algorithme le plus simple — les
+                             réponses sont les mêmes, plus lentement ; c'est le moyen de
+                             comparer les deux.
 
 L'inférence s'applique graphe par graphe : le graphe par défaut et chaque graphe nommé
 sont complétés séparément ; plusieurs clauses FROM se fusionnent d'abord. Les triplets
-déduits ne sont jamais stockés : ils sont calculés à la première requête qui suit une
-modification, puis gardés en mémoire jusqu'à la modification suivante. Les chemins de
-propriétés *, +, ?, | et ! parcourent les triplets explicites.
+déduits ne sont jamais stockés : ils sont calculés à la première requête qui les
+demande, gardés en mémoire, puis tenus à jour au fil des modifications tant que le
+processus vit. Les chemins de propriétés *, +, ?, | et ! parcourent les triplets
+explicites.
 
   rusted query --location dossier --entailment rdfs 'SELECT ?x { ?x a <http://e/Agent> }'
   rusted dump --location dossier --entailment rdfs --default-graph
@@ -502,7 +512,7 @@ fn memory_limit(arguments: &Arguments) -> Result<Option<Option<u64>>, Failure> {
 const STORAGE_OPTIONS: [&str; 2] = ["storage", "storage-memory"];
 
 /// Options d'inférence des commandes qui interrogent un magasin.
-const ENTAILMENT_OPTIONS: [&str; 3] = ["entailment", "entailment-memory", "entailment-inconsistent"];
+const ENTAILMENT_OPTIONS: [&str; 4] = ["entailment", "entailment-memory", "entailment-inconsistent", "entailment-engine"];
 
 /// Options à valeur d'une commande qui interroge un magasin : les siennes, celles de
 /// l'inférence, celles du stockage.
@@ -518,10 +528,20 @@ fn entailment_named(option: &str, name: &str) -> Result<Entailment, Failure> {
     }
 }
 
-/// Réglages d'inférence demandés : régime (`--entailment`), plafond de mémoire
-/// (`--entailment-memory`), conduite face à un graphe incohérent
-/// (`--entailment-inconsistent`). Chacun vaut `None` si l'option est absente.
-fn entailment_options(arguments: &Arguments) -> Result<(Option<Entailment>, Option<u64>, Option<OnInconsistent>), Failure> {
+/// Réglages d'inférence demandés.
+struct EntailmentSettings {
+    /// `--entailment`.
+    regime: Option<Entailment>,
+    /// `--entailment-memory`.
+    memory: Option<u64>,
+    /// `--entailment-inconsistent`.
+    inconsistent: Option<OnInconsistent>,
+    /// `--entailment-engine`.
+    engine: Option<EntailmentEngine>,
+}
+
+/// Réglages d'inférence demandés : chacun vaut `None` si son option est absente.
+fn entailment_options(arguments: &Arguments) -> Result<EntailmentSettings, Failure> {
     let regime = arguments.value("entailment")?.map(|name| entailment_named("entailment", name)).transpose()?;
     let memory = match arguments.value("entailment-memory")? {
         None => None,
@@ -536,7 +556,14 @@ fn entailment_options(arguments: &Arguments) -> Result<(Option<Entailment>, Opti
         Some("ignore") => Some(OnInconsistent::Ignore),
         Some(other) => return usage(format!("valeur invalide pour --entailment-inconsistent : {other} (refuse ou ignore)")),
     };
-    Ok((regime, memory, inconsistent))
+    let engine = match arguments.value("entailment-engine")? {
+        None => None,
+        Some(name) => match EntailmentEngine::parse(name) {
+            Some(engine) => Some(engine),
+            None => return usage(format!("valeur invalide pour --entailment-engine : {name} (incremental ou reference)")),
+        },
+    };
+    Ok(EntailmentSettings { regime, memory, inconsistent, engine })
 }
 
 /// Options à valeur d'une commande : les siennes, puis celles du stockage.
@@ -574,7 +601,7 @@ fn storage_options(arguments: &Arguments) -> Result<(Option<StorageMode>, Option
 /// fichiers `--data`.
 fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failure> {
     let (storage, storage_memory) = storage_options(arguments)?;
-    let (entailment, entailment_memory, entailment_inconsistent) = entailment_options(arguments)?;
+    let entailment = entailment_options(arguments)?;
     let defaults = StoreOptions::default();
     let options = StoreOptions {
         sync: !arguments.flag("no-sync"),
@@ -582,9 +609,10 @@ fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failu
         allow_network: arguments.flag("allow-network"),
         storage,
         storage_memory: storage_memory.unwrap_or(DEFAULT_STORAGE_MEMORY),
-        entailment: entailment.unwrap_or(defaults.entailment),
-        entailment_memory: entailment_memory.unwrap_or(defaults.entailment_memory),
-        entailment_inconsistent: entailment_inconsistent.unwrap_or(defaults.entailment_inconsistent),
+        entailment: entailment.regime.unwrap_or(defaults.entailment),
+        entailment_memory: entailment.memory.unwrap_or(defaults.entailment_memory),
+        entailment_inconsistent: entailment.inconsistent.unwrap_or(defaults.entailment_inconsistent),
+        entailment_engine: entailment.engine.unwrap_or(defaults.entailment_engine),
         ..defaults
     };
     let data: Vec<&str> = arguments.values("data").collect();

@@ -19,7 +19,10 @@ pub mod results;
 pub mod update;
 
 pub use algebra::{Complexity, Query, QueryDataset, QueryForm, Update};
-pub use entailment::{Budget, Closure, ClosureCache, ClosureKey, Entailment, EntailmentOptions, OnInconsistent};
+pub use entailment::{
+    Activity, Budget, Closure, ClosureCache, ClosureKey, Earlier, Entailment, EntailmentEngine, EntailmentOptions,
+    OnInconsistent,
+};
 pub use error::EvalError;
 pub use eval::{ServiceError, ServiceHandler, ServiceResults};
 pub use exec::{QueryOptions, evaluate_query, with_stack};

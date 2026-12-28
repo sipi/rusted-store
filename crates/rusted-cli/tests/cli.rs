@@ -861,6 +861,15 @@ fn entailment() {
     // Plafond de mémoire des triplets déduits.
     let capped = work.fails(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-memory", "1K", query], 1);
     assert!(capped.contains("plafond de mémoire de l'inférence"), "{capped}");
+    // Les deux moteurs d'inférence rendent les mêmes réponses.
+    let everything = "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o";
+    let under = |engine: &str| work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-engine", engine, everything]);
+    let incremental = under("incremental");
+    assert!(incremental.lines().count() > 100);
+    assert_eq!(under("reference"), incremental);
+    assert_eq!(work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdfs", everything]), incremental);
+    let unknown = work.fails(&["query", "--data", "livres.ttl", "--entailment-engine", "magique", query], 2);
+    assert!(unknown.contains("incremental ou reference"), "{unknown}");
 
     // Magasin durable : mise à jour sous inférence, export avec et sans triplets déduits.
     work.ok(&["load", "--location", "store", "livres.ttl"]);
@@ -923,6 +932,8 @@ fn entailment() {
     assert!(work.fails(&["entail", "livres.ttl", "absent.ttl"], 1).contains("absent.ttl"));
     // L'aide présente l'inférence.
     assert!(work.ok(&["help", "entailment"]).contains("rhodf"));
+    assert!(work.ok(&["help", "entailment"]).contains("--entailment-engine"));
+    assert!(work.ok(&["update", "--help"]).contains("--entailment-engine"));
     assert!(work.ok(&["help", "entail"]).contains("--recognize"));
     assert!(work.ok(&["query", "--help"]).contains("--entailment"));
     assert!(work.ok(&["help"]).contains("entail "));

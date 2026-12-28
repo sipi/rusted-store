@@ -11,21 +11,28 @@
 //! vocabulaire RDFS et les témoins. Une [`GraphView`] lie une fermeture à une requête
 //! en traduisant ces termes privés dans le dictionnaire de la requête.
 //!
-//! La conception est décrite dans `docs/inference/04-architecture-et-specifications-techniques.md`.
+//! Quand le magasin change, une fermeture n'est pas recalculée : elle est **mise à
+//! jour** à partir de ce que les transactions validées ont ajouté et retiré
+//! ([`Closure::update`]), tant que c'est possible — sinon, et toujours sous le moteur de
+//! référence ([`EntailmentEngine::Reference`]), elle est recalculée ([`Closure::build`]).
+//!
+//! La conception est décrite dans `docs/inference/04-architecture-et-specifications-techniques.md`
+//! et dans `docs/inference/06-maintenance-incrementale.md`.
 
 use crate::error::EvalError;
 use rusted_inference::consistency::{self, Contradiction};
 use rusted_inference::datatype::{Datatype, Interpretation, Recognized, interpret, is_xsd_string};
-use rusted_inference::engine::Saturation;
+use rusted_inference::engine::{Progress, Saturation};
 use rusted_inference::graph::Values;
-use rusted_inference::index::TripleSet;
+use rusted_inference::index::{BYTES_PER_TRIPLE, LayeredSet, TripleSet};
+use rusted_inference::maintain::{Delta, Maintenance, Program};
 use rusted_inference::regime::{Interner, Regime, Theory};
 use rusted_inference::view::{AbsentObject, View};
 use rusted_inference::vocab::container_membership_index;
 use rusted_inference::{Kind, Source, Terms};
 use rusted_storage::hash::{FastMap, FastSet};
 use rusted_storage::id::{self, Id};
-use rusted_storage::{GraphSelector, State, TermDict};
+use rusted_storage::{Change, GraphSelector, State, TermDict};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -119,17 +126,85 @@ pub enum OnInconsistent {
     Ignore,
 }
 
-/// Budget mémoire des triplets déduits, commun aux fermetures d'un magasin.
+/// Façon de calculer les fermetures et de les tenir à jour.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, PartialOrd, Ord)]
+pub enum EntailmentEngine {
+    /// Chaque fait n'est confronté aux règles qu'une fois (évaluation semi-naïve) ; après
+    /// une écriture, la fermeture est mise à jour à partir de ce qui a changé, sans
+    /// être recalculée.
+    #[default]
+    Incremental,
+    /// Point fixe naïf, recalculé de zéro après chaque écriture. C'est la version de
+    /// référence : celle à laquelle l'autre est comparée, triplet pour triplet.
+    Reference,
+}
+
+impl EntailmentEngine {
+    /// Tous les moteurs.
+    pub const ALL: [EntailmentEngine; 2] = [EntailmentEngine::Incremental, EntailmentEngine::Reference];
+
+    /// Nom du moteur dans les options : `incremental`, `reference`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            EntailmentEngine::Incremental => "incremental",
+            EntailmentEngine::Reference => "reference",
+        }
+    }
+
+    /// Moteur nommé par `name` (sans égard à la casse).
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|engine| engine.name().eq_ignore_ascii_case(name))
+    }
+}
+
+impl std::fmt::Display for EntailmentEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Budget mémoire des triplets déduits, commun aux fermetures d'un magasin. Il tient
+/// aussi le compte de leurs calculs.
 #[derive(Debug)]
 pub struct Budget {
     limit: u64,
     used: AtomicU64,
+    computed: AtomicU64,
+    updated: AtomicU64,
+    abandoned: AtomicU64,
+}
+
+/// Ce que les fermetures imputées à un [`Budget`] ont coûté de calculs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Fermetures calculées de zéro.
+    pub computed: u64,
+    /// Fermetures mises à jour à partir de ce qui avait changé.
+    pub updated: u64,
+    /// Mises à jour auxquelles il a fallu renoncer : la fermeture a été recalculée, et
+    /// compte aussi parmi les fermetures calculées de zéro.
+    pub abandoned: u64,
 }
 
 impl Budget {
     /// Budget de `limit` octets.
     pub fn new(limit: u64) -> Self {
-        Budget { limit, used: AtomicU64::new(0) }
+        Budget {
+            limit,
+            used: AtomicU64::new(0),
+            computed: AtomicU64::new(0),
+            updated: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
+        }
+    }
+
+    /// Calculs faits depuis la création du budget.
+    pub fn activity(&self) -> Activity {
+        Activity {
+            computed: self.computed.load(Ordering::Relaxed),
+            updated: self.updated.load(Ordering::Relaxed),
+            abandoned: self.abandoned.load(Ordering::Relaxed),
+        }
     }
 
     /// Plafond, en octets.
@@ -207,6 +282,26 @@ pub trait ClosureCache: Sync {
 
     /// Abandonne ce que le dépôt retient, pour rendre de la mémoire au budget.
     fn evict(&self);
+
+    /// Fermeture déposée sous cette clé pour un état antérieur à celui que lit la
+    /// requête, avec tout ce que les transactions validées ont changé de l'un à
+    /// l'autre : de quoi la mettre à jour au lieu de la recalculer. `None` si le dépôt
+    /// n'en a pas, ou ne sait pas ce qui a changé depuis.
+    fn earlier(&self, _key: &ClosureKey) -> Option<Earlier> {
+        None
+    }
+
+    /// Abandonne la fermeture antérieure de cette clé : elle ne peut pas être mise à
+    /// jour, et sa mémoire doit être rendue avant que la fermeture soit recalculée.
+    fn forget(&self, _key: &ClosureKey) {}
+}
+
+/// Fermeture d'un état antérieur, et ce qui a changé depuis.
+pub struct Earlier {
+    pub closure: Arc<Closure>,
+    /// Modifications des transactions validées depuis l'état de la fermeture jusqu'à
+    /// celui que lit la requête : une tranche par transaction, dans l'ordre.
+    pub changes: Vec<Arc<[Change]>>,
 }
 
 /// Options d'inférence d'une évaluation.
@@ -218,6 +313,8 @@ pub struct EntailmentOptions<'a> {
     pub budget: Option<&'a Arc<Budget>>,
     /// Dépôt des fermetures ; sans lui, elles sont recalculées à chaque évaluation.
     pub cache: Option<&'a dyn ClosureCache>,
+    /// Façon de calculer les fermetures et de les tenir à jour.
+    pub engine: EntailmentEngine,
 }
 
 /// Rang à partir duquel sont numérotés les identifiants privés d'une fermeture.
@@ -291,6 +388,8 @@ impl Interner for Setup<'_, '_> {
 #[derive(Debug)]
 pub struct Base {
     theory: Theory,
+    /// Les règles de la théorie, préparées pour le moteur de maintenance.
+    program: Program,
     names: TheoryNames,
     triples: TripleSet,
     /// Termes des types `xsd:string`, `rdf:langString`, `rdf:dirLangString` (0 si le
@@ -314,7 +413,8 @@ impl Base {
         // La base est petite (quelques centaines de triplets) : elle est imputée sans
         // pouvoir être refusée.
         charge.set(triples.bytes() as u64);
-        Base { theory, names: setup.names, triples, string_types, _charge: charge }
+        let program = Program::new(&theory.rules);
+        Base { theory, program, names: setup.names, triples, string_types, _charge: charge }
     }
 
     /// Vrai si la base a été construite avec les identifiants que le dictionnaire
@@ -392,7 +492,15 @@ impl Terms for StoreTerms<'_, '_> {
             }
         }
     }
+
+    fn triple_terms(&self) -> Option<(Id, Id)> {
+        Some(TRIPLE_TERMS)
+    }
 }
+
+/// Intervalle des identifiants des termes-triplets, du magasin comme des requêtes : le
+/// genre d'un terme occupe les bits de poids fort de son identifiant.
+const TRIPLE_TERMS: (Id, Id) = (id::KIND_TRIPLE << id::KIND_SHIFT, ((id::KIND_TRIPLE + 1) << id::KIND_SHIFT) - 1);
 
 impl Values for StoreTerms<'_, '_> {
     fn value_in(&self, term: Id, datatype: Datatype) -> Option<bool> {
@@ -432,6 +540,40 @@ impl Source for Explicit<'_> {
             self.state.contains(&[s, p, o, graph])
         })
     }
+
+    fn scan_objects(&self, low: Id, high: Id, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        self.selectors.iter().all(|&selector| self.state.scan_objects(selector, low, high).all(|[s, p, o, _]| visit([s, p, o])))
+    }
+}
+
+impl<'s> Explicit<'s> {
+    fn new(state: &'s State, graphs: &[Id]) -> Self {
+        Explicit { state, selectors: graphs.iter().map(|&graph| selector(graph)).collect() }
+    }
+
+    /// Nombre de triplets des graphes fusionnés, ceux que plusieurs contiennent étant
+    /// comptés autant de fois.
+    fn len(&self) -> usize {
+        self.selectors.iter().map(|&selector| self.state.count(selector, id::NONE, id::NONE, id::NONE)).sum()
+    }
+
+    /// Vrai si le terme figure dans un triplet : en sujet, en prédicat, en objet, ou
+    /// dans un objet qui est un terme-triplet.
+    fn mentions(&self, dict: &TermDict<'_>, term: Id) -> bool {
+        let found = |s: Id, p: Id, o: Id| !self.scan(s, p, o, &mut |_| false);
+        found(term, id::NONE, id::NONE)
+            || found(id::NONE, term, id::NONE)
+            || found(id::NONE, id::NONE, term)
+            || !self.scan_objects(TRIPLE_TERMS.0, TRIPLE_TERMS.1, &mut |[_, _, object]| !appears_in(dict, object, term))
+    }
+}
+
+/// Vrai si `term` apparaît dans `within` : il est `within`, ou l'un de ses composants à
+/// toute profondeur.
+fn appears_in(dict: &TermDict<'_>, within: Id, term: Id) -> bool {
+    within == term
+        || (id::kind(within) == id::KIND_TRIPLE
+            && dict.triple_components(within).is_some_and(|parts| parts.iter().any(|&part| appears_in(dict, part, term))))
 }
 
 /// Base privée des triplets que le graphe contient explicitement.
@@ -458,10 +600,13 @@ pub struct ClosureStats {
     pub derived: usize,
     /// Triplets de la base du régime.
     pub base: usize,
-    /// Tours du point fixe.
+    /// Tours du dernier calcul : le point fixe, ou la propagation des ajouts de la
+    /// dernière mise à jour.
     pub rounds: usize,
-    /// Durée du calcul, en microsecondes.
+    /// Durée du dernier calcul — calcul complet ou mise à jour —, en microsecondes.
     pub micros: u64,
+    /// Mises à jour appliquées depuis le calcul complet de la fermeture.
+    pub updates: usize,
 }
 
 /// Fermeture d'un graphe actif sous un régime : ses triplets déduits.
@@ -469,16 +614,27 @@ pub struct ClosureStats {
 pub struct Closure {
     regime: Entailment,
     base: Arc<Base>,
-    /// Triplets déduits propres au graphe : ni explicites, ni dans la base.
-    derived: TripleSet,
+    /// Triplets déduits propres au graphe : ni explicites, ni dans la base. Une
+    /// fermeture mise à jour partage le socle de celle dont elle vient.
+    derived: LayeredSet,
     /// Triplets de la base que le graphe contient explicitement (triés).
     hidden: Vec<Triple>,
     /// Régime D : les triplets explicites, littéraux ramenés à leur forme canonique.
     canonical: Option<TripleSet>,
     /// Message décrivant la contradiction, si le graphe est incohérent.
     contradiction: Option<String>,
+    /// Les `rdf:_n` que le graphe mentionne (triés) : leurs axiomes sont l'amorce propre
+    /// au graphe. Vide sous les régimes sans types de données.
+    membership: Vec<Id>,
     stats: ClosureStats,
-    _charge: Charge,
+    /// Travail du dernier calcul complet de la fermeture, en triplets visités : la
+    /// mesure de ce qu'il en coûterait de la recalculer.
+    effort: u64,
+    /// Part du budget prise par le socle des triplets déduits ; les fermetures qui
+    /// partagent ce socle la partagent, et elle est rendue avec la dernière.
+    main_charge: Arc<Charge>,
+    /// Part du budget prise par ce qui est propre à cette fermeture.
+    own_charge: Charge,
 }
 
 /// Ce que l'inspection des termes d'un graphe a relevé.
@@ -605,7 +761,7 @@ impl Closure {
         let regime = options.regime;
         let base = Base::obtain(dict, options);
         let theory = &base.theory;
-        let explicit = Explicit { state, selectors: graphs.iter().map(|&graph| selector(graph)).collect() };
+        let explicit = Explicit::new(state, graphs);
         let mut charge = Charge::new(options.budget);
         // Imputation au budget ; s'il est dépassé, le dépôt est vidé une fois avant d'échouer.
         let mut evicted = false;
@@ -675,8 +831,9 @@ impl Closure {
                 return Err(error);
             }
         }
-        let Inspection { membership, ill_typed, seen } = inspection;
+        let Inspection { mut membership, ill_typed, seen } = inspection;
         drop(seen);
+        membership.sort_unstable();
 
         // Amorce propre au graphe : les axiomes de ses rdf:_n.
         let mut seed: Vec<Triple> = membership.iter().flat_map(|&property| theory.membership_axioms(property)).collect();
@@ -690,9 +847,26 @@ impl Closure {
         };
         let fixed: [&dyn Source; 2] = [explicit_source, &base.triples];
         let canonical_bytes = canonical.as_ref().map_or(0, TripleSet::bytes) as u64;
-        let saturation = Saturation { rules: &theory.rules, terms: &terms, fixed: &fixed, ordinary: false };
-        let saturated =
-            saturation.run(&mut derived, &mut |progress| control().and_then(|()| reserve(&mut charge, canonical_bytes + progress.bytes as u64)))?;
+        let mut progress =
+            |progress: &Progress| control().and_then(|()| reserve(&mut charge, canonical_bytes + progress.bytes as u64));
+        let saturated = match options.engine {
+            // La référence : toutes les règles sur tous les faits, tant qu'un tour ajoute.
+            EntailmentEngine::Reference => {
+                Saturation { rules: &theory.rules, terms: &terms, fixed: &fixed, ordinary: false }.run(&mut derived, &mut progress)?
+            }
+            // Le même ensemble, chaque fait n'étant confronté aux règles qu'une fois.
+            EntailmentEngine::Incremental => {
+                let maintenance = Maintenance {
+                    program: &base.program,
+                    terms: &terms,
+                    explicit: explicit_source,
+                    axioms: &base.triples,
+                    ordinary: false,
+                    removal_effort: u64::MAX,
+                };
+                maintenance.build(&mut derived, &mut progress)?
+            }
+        };
 
         derived.shrink_to_fit();
         // Triplets de la base que le graphe énonce lui-même : ils ne sont rendus qu'une fois.
@@ -710,14 +884,214 @@ impl Closure {
             None
         };
         // Les tables de travail (types des littéraux, termes inspectés) ne sont pas gardées.
-        reserve(&mut charge, canonical_bytes + derived.bytes() as u64 + hidden.len() as u64 * 24)?;
+        let own_bytes = canonical_bytes + own_bytes(&hidden, &membership);
+        reserve(&mut charge, own_bytes + derived.bytes() as u64)?;
+        // L'imputation se partage en deux : le socle des déduits, que les mises à jour de
+        // cette fermeture partageront, et le reste.
+        charge.set(derived.bytes() as u64);
+        let mut own_charge = Charge::new(options.budget);
+        own_charge.set(own_bytes);
         let stats = ClosureStats {
             derived: derived.len(),
             base: base.triples.len(),
             rounds: saturated.rounds,
             micros: started.elapsed().as_micros() as u64,
+            updates: 0,
         };
-        Ok(Closure { regime, base, derived, hidden, canonical, contradiction, stats, _charge: charge })
+        Ok(Closure {
+            regime,
+            base,
+            derived: LayeredSet::from_set(derived),
+            hidden,
+            canonical,
+            contradiction,
+            membership,
+            stats,
+            effort: saturated.visited,
+            main_charge: Arc::new(charge),
+            own_charge,
+        })
+    }
+
+    /// Met à jour `old`, la fermeture des mêmes graphes dans un état antérieur du
+    /// magasin, pour l'état `state` : `changes` est ce que les transactions ont changé de
+    /// l'un à l'autre, une tranche par transaction, dans l'ordre. Le résultat est la
+    /// fermeture que [`Closure::build`] calculerait pour `state`, triplet pour triplet.
+    ///
+    /// Rend `None` quand la mise à jour n'est pas possible, ou ne vaut pas mieux qu'un
+    /// calcul complet — à l'appelant de le faire :
+    ///
+    /// * la base du régime ne vaut plus : une IRI du vocabulaire est entrée au
+    ///   dictionnaire depuis, et les triplets explicites la désignent désormais par un
+    ///   autre identifiant ;
+    /// * un graphe a été vidé d'un bloc, sans que ses triplets soient énumérés ;
+    /// * une trop grande part du graphe a été retirée ;
+    /// * la fermeture était incohérente, ou le devient : c'est le calcul complet qui
+    ///   désigne la contradiction ;
+    /// * le budget mémoire est atteint : le calcul complet commence par en rendre.
+    ///
+    /// `old` n'est pas modifiée : les requêtes qui la lisent encore ne voient rien.
+    /// `control` est appelée régulièrement ; une erreur interrompt la mise à jour.
+    pub(crate) fn update(
+        old: &Arc<Closure>,
+        dict: &TermDict<'_>,
+        state: &State,
+        graphs: &[Id],
+        changes: &[&[Change]],
+        options: &EntailmentOptions<'_>,
+        control: &mut dyn FnMut() -> Result<(), EvalError>,
+    ) -> Result<Option<Arc<Closure>>, EvalError> {
+        let started = Instant::now();
+        let regime = options.regime;
+        let base = &old.base;
+        let theory = &base.theory;
+        let mutated = rusted_inference::mutation::is;
+        if regime == Entailment::D || old.regime != regime || old.canonical.is_some() {
+            return Ok(None);
+        }
+        if old.contradiction.is_some() && !mutated("sparql:update-from-inconsistent") {
+            return Ok(None);
+        }
+        if !base.matches(dict) && !mutated("sparql:update-with-stale-base") {
+            return Ok(None);
+        }
+        let explicit = Explicit::new(state, graphs);
+        let Some((added, removed)) = net_changes(changes, graphs, &explicit) else { return Ok(None) };
+        if added.is_empty() && removed.is_empty() {
+            // Rien n'a changé dans ces graphes : la fermeture vaut pour le nouvel état.
+            return Ok(Some(Arc::clone(old)));
+        }
+        if removed.len() > MAX_REMOVED && removed.len() * MAX_REMOVED_SHARE > explicit.len() + removed.len() {
+            return Ok(None);
+        }
+
+        // Amorce propre au graphe : les `rdf:_n` qui y entrent et ceux qui en sortent.
+        let mut membership = old.membership.clone();
+        let (mut seed_added, mut seed_removed): (Vec<Triple>, Vec<Triple>) = (Vec::new(), Vec::new());
+        if regime.regime().has_datatypes() {
+            let mut inspection = Inspection::default();
+            for (count, triple) in added.iter().enumerate() {
+                for &term in triple {
+                    inspection.term(dict, term);
+                }
+                if count % 4096 == 4095 {
+                    control()?;
+                }
+            }
+            // Un littéral mal formé rend le graphe incohérent.
+            if inspection.ill_typed.is_some() && !mutated("sparql:update-ignores-ill-typed") {
+                return Ok(None);
+            }
+            if !mutated("sparql:update-keeps-membership") {
+                for member in inspection.membership {
+                    if let Err(position) = membership.binary_search(&member) {
+                        membership.insert(position, member);
+                        seed_added.extend(theory.membership_axioms(member));
+                    }
+                }
+                for member in membership_terms(dict, &removed) {
+                    if let (Ok(position), false) = (membership.binary_search(&member), explicit.mentions(dict, member)) {
+                        membership.remove(position);
+                        seed_removed.extend(theory.membership_axioms(member));
+                    }
+                }
+            }
+        }
+        // Un axiome d'un `rdf:_n` a pour sujet ce terme, et l'une de quelques formes.
+        let shapes: Vec<[Id; 2]> = theory.membership_axioms(id::NONE).iter().map(|&[_, p, o]| [p, o]).collect();
+        let is_axiom = |&[s, p, o]: &Triple| shapes.contains(&[p, o]) && membership.binary_search(&s).is_ok();
+
+        let terms = StoreTerms { dict, string_types: base.string_types, literal_types: None, datatypes: &theory.datatypes };
+        // La copie ne recopie que les couches : le socle est partagé avec `old`.
+        let mut derived = old.derived.clone();
+        let mut own_charge = Charge::new(options.budget);
+        let maintenance = Maintenance {
+            program: &base.program,
+            terms: &terms,
+            explicit: &explicit,
+            axioms: &base.triples,
+            ordinary: false,
+            // Les retraits ne doivent pas coûter plus que le calcul complet de la fermeture.
+            // Un triplet visité y coûte à peu près deux fois plus : chaque recherche est
+            // isolée, quand le calcul complet parcourt les index à la suite.
+            removal_effort: (old.effort / 2).max(MIN_REMOVAL_EFFORT),
+        };
+        let delta = Delta { added: &added, removed: &removed, seed_added: &seed_added, seed_removed: &seed_removed };
+        let applied = maintenance.apply(&mut derived, &delta, &is_axiom, &mut |progress| {
+            control()?;
+            if own_charge.set(progress.bytes as u64) { Ok(()) } else { Err(EvalError::EntailmentMemory) }
+        });
+        let outcome = match applied {
+            Ok(Some(outcome)) => outcome,
+            // Retraits trop coûteux, ou budget atteint : la fermeture sera recalculée.
+            Ok(None) | Err(EvalError::EntailmentMemory) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+
+        // Triplets de la base que le graphe énonce lui-même.
+        let mut hidden = old.hidden.clone();
+        if !mutated("sparql:update-keeps-hidden") {
+            for triple in removed.iter().filter(|triple| base.triples.contains(triple)) {
+                if let Ok(position) = hidden.binary_search(triple) {
+                    hidden.remove(position);
+                }
+            }
+            for triple in added.iter().filter(|triple| base.triples.contains(triple)) {
+                if let Err(position) = hidden.binary_search(triple) {
+                    hidden.insert(position, *triple);
+                }
+            }
+        }
+
+        // La fermeture était cohérente : seuls ses faits nouveaux peuvent la rendre
+        // incohérente.
+        if regime.regime().has_datatypes() && !mutated("sparql:update-ignores-contradictions") {
+            let unhidden = Unhidden { base: &base.triples, hidden: &hidden };
+            let sources: [&dyn Source; 3] = [&explicit, &unhidden, &derived];
+            if consistency::involves_contradiction(theory, &sources, &terms, &outcome.inserted)
+                || consistency::involves_contradiction(theory, &sources, &terms, &added)
+            {
+                return Ok(None);
+            }
+        }
+
+        // Les couches fondues dans un socle neuf quand elles ont assez grossi ; sinon le
+        // socle, et son imputation, restent ceux de `old`.
+        let main_charge = if derived.should_compact() {
+            let mut charge = Charge::new(options.budget);
+            if !charge.set((derived.len() * BYTES_PER_TRIPLE) as u64) {
+                return Ok(None);
+            }
+            derived.compact();
+            charge.set(derived.main_bytes() as u64);
+            Arc::new(charge)
+        } else {
+            derived.shrink_to_fit();
+            Arc::clone(&old.main_charge)
+        };
+        if !own_charge.set(derived.layers_bytes() as u64 + own_bytes(&hidden, &membership)) {
+            return Ok(None);
+        }
+        let stats = ClosureStats {
+            derived: derived.len(),
+            base: base.triples.len(),
+            rounds: outcome.rounds,
+            micros: started.elapsed().as_micros() as u64,
+            updates: old.stats.updates + 1,
+        };
+        Ok(Some(Arc::new(Closure {
+            regime,
+            base: Arc::clone(base),
+            derived,
+            hidden,
+            canonical: None,
+            contradiction: None,
+            membership,
+            stats,
+            effort: old.effort,
+            main_charge,
+            own_charge,
+        })))
     }
 
     /// Régime de la fermeture.
@@ -735,10 +1109,134 @@ impl Closure {
         self.stats
     }
 
-    /// Mémoire occupée, en octets (hors base, partagée).
+    /// Mémoire occupée, en octets (hors base, partagée). Le socle des triplets déduits
+    /// y est compté en entier, même si une autre fermeture le partage.
     pub fn bytes(&self) -> u64 {
-        self._charge.bytes.max(self.derived.bytes() as u64)
+        (self.main_charge.bytes + self.own_charge.bytes).max((self.derived.main_bytes() + self.derived.layers_bytes()) as u64)
     }
+}
+
+/// Part du graphe au-delà de laquelle un retrait fait recalculer la fermeture : un
+/// vingt-quatrième. Chercher, pour chaque conséquence de chaque triplet retiré, si elle
+/// tient encore coûte une quinzaine de fois plus, par triplet, que le calcul complet
+/// (mesures : `docs/inference/mesures/maintenance.md`) : à un seizième du graphe les
+/// deux se valent. Le seuil est pris en deçà, pour qu'une mise à jour entreprise
+/// aboutisse avant d'avoir épuisé le travail qui lui est permis.
+const MAX_REMOVED_SHARE: usize = 24;
+/// Travail toujours permis au traitement des retraits, en triplets visités : sur un
+/// petit graphe, il est négligeable quoi qu'il arrive.
+const MIN_REMOVAL_EFFORT: u64 = 1 << 18;
+/// Nombre de triplets retirés en deçà duquel la fermeture est toujours mise à jour,
+/// quelle que soit la taille du graphe : le travail est alors petit de toute façon.
+const MAX_REMOVED: usize = 4096;
+
+/// Octets de ce qu'une fermeture tient en propre hors de ses triplets déduits.
+fn own_bytes(hidden: &[Triple], membership: &[Id]) -> u64 {
+    std::mem::size_of_val(hidden) as u64 + std::mem::size_of_val(membership) as u64
+}
+
+/// Les `rdf:_n` que mentionnent des triplets, à toute profondeur.
+fn membership_terms(dict: &TermDict<'_>, triples: &[Triple]) -> Vec<Id> {
+    fn visit(dict: &TermDict<'_>, term: Id, seen: &mut FastSet<Id>, found: &mut Vec<Id>) {
+        match id::kind(term) {
+            id::KIND_IRI => {
+                if seen.insert(term) && container_membership_index(&dict.payload_str(term)).is_some() {
+                    found.push(term);
+                }
+            }
+            id::KIND_TRIPLE => {
+                if seen.insert(term) {
+                    for component in dict.triple_components(term).into_iter().flatten() {
+                        visit(dict, component, seen, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut seen, mut found) = (FastSet::default(), Vec::new());
+    for &term in triples.iter().flatten() {
+        visit(dict, term, &mut seen, &mut found);
+    }
+    found
+}
+
+/// Ce que la fusion des graphes `graphs` a gagné et perdu au fil de `changes` : les
+/// triplets qu'elle contient à l'arrivée et ne contenait pas au départ, et l'inverse —
+/// triés. `None` si un des graphes a été vidé d'un bloc : ce qu'il contenait n'est pas
+/// énuméré.
+///
+/// Les modifications d'une transaction sont normalisées : un ajout porte sur un quad
+/// absent, un retrait sur un quad présent. La première modification d'un quad dit donc
+/// s'il était là au départ ; l'état d'arrivée, lu dans le magasin, dit s'il y est
+/// encore. Un quad ajouté puis retiré, ou l'inverse, n'a pas changé.
+fn net_changes(changes: &[&[Change]], graphs: &[Id], explicit: &Explicit<'_>) -> Option<(Vec<Triple>, Vec<Triple>)> {
+    let mutated = rusted_inference::mutation::is;
+    let default = graphs.contains(&id::NONE);
+    let named: Vec<Id> = graphs.iter().copied().filter(|&graph| graph != id::NONE).collect();
+    // Pour chaque quad modifié : vrai si sa première modification est un ajout.
+    let mut first: FastMap<[Id; 4], bool> = FastMap::default();
+    for change in changes.iter().flat_map(|commit| commit.iter()) {
+        match change {
+            Change::Triples { adds, dels } if default => {
+                for (keys, added) in [(adds, true), (dels, false)] {
+                    for &[s, p, o] in keys {
+                        first.entry([s, p, o, id::NONE]).or_insert(added);
+                    }
+                }
+            }
+            Change::Quads { adds, dels } => {
+                for (keys, added) in [(adds, true), (dels, false)] {
+                    if mutated("sparql:delta-of-any-graph") {
+                        for &[_, s, p, o] in keys {
+                            first.entry([s, p, o, graphs[0]]).or_insert(added);
+                        }
+                        continue;
+                    }
+                    // Les clés sont triées, le graphe en tête : celles d'un graphe se suivent.
+                    debug_assert!(keys.is_sorted(), "modification non normalisée");
+                    for &graph in &named {
+                        let start = keys.partition_point(|key| key[0] < graph);
+                        for &[g, s, p, o] in keys[start..].iter().take_while(|key| key[0] == graph) {
+                            first.entry([s, p, o, g]).or_insert(added);
+                        }
+                    }
+                }
+            }
+            Change::ClearDefault if default && !mutated("sparql:delta-ignores-clear") => return None,
+            Change::ClearNamed if !named.is_empty() && !mutated("sparql:delta-ignores-clear") => return None,
+            _ => {}
+        }
+    }
+    let (mut added, mut removed): (Vec<Triple>, Vec<Triple>) = (Vec::new(), Vec::new());
+    let mut triples: Vec<Triple> = first.keys().map(|&[s, p, o, _]| [s, p, o]).collect();
+    triples.sort_unstable();
+    triples.dedup();
+    for triple in triples {
+        let [s, p, o] = triple;
+        // Mutation : seuls les graphes où le triplet a changé sont consultés.
+        let changed_only = mutated("sparql:delta-of-one-graph");
+        // Mutation : la dernière modification n'est pas consultée, la première fait foi.
+        let now = if mutated("sparql:delta-not-netted") {
+            graphs.iter().any(|&graph| first.get(&[s, p, o, graph]).copied().unwrap_or_else(|| explicit.state.contains(&[s, p, o, graph])))
+        } else if changed_only {
+            graphs.iter().any(|&graph| first.contains_key(&[s, p, o, graph]) && explicit.state.contains(&[s, p, o, graph]))
+        } else {
+            explicit.contains(&triple)
+        };
+        // Dans la fusion, un triplet est présent dès qu'un des graphes le contient : un
+        // graphe où il n'a pas changé le contenait au départ s'il le contient à l'arrivée.
+        let before = graphs.iter().any(|&graph| match first.get(&[s, p, o, graph]) {
+            Some(&added_first) => !added_first,
+            None => !changed_only && explicit.state.contains(&[s, p, o, graph]),
+        });
+        match (before, now) {
+            (false, true) => added.push(triple),
+            (true, false) => removed.push(triple),
+            _ => {}
+        }
+    }
+    Some((added, removed))
 }
 
 /// Nombre de vues qu'une évaluation retient ; au-delà elle les abandonne (le dépôt
@@ -755,10 +1253,25 @@ enum ViewFailure {
     Memory,
 }
 
+/// Ce qu'une transaction en cours a changé à l'état publié dont elle est partie — celui
+/// pour lequel vaut le dépôt des fermetures.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Pending<'a> {
+    /// Rien : l'état lu est un état publié.
+    #[default]
+    Nothing,
+    /// Ces modifications, dans l'ordre où elles ont été appliquées.
+    Changes(&'a [Change]),
+    /// Des modifications qui n'ont pas été gardées.
+    Unknown,
+}
+
 /// Vues des graphes actifs d'une évaluation, sous son régime d'inférence. Elles servent
 /// à la planification (pour compter les triplets déduits) puis à l'évaluation.
 pub struct Views<'a> {
     options: EntailmentOptions<'a>,
+    /// Écart entre l'état lu et l'état publié que connaît le dépôt.
+    pending: Pending<'a>,
     dict: &'a TermDict<'a>,
     state: &'a State,
     /// Graphes dont la fusion forme le graphe par défaut, triés.
@@ -786,7 +1299,31 @@ impl<'a> Views<'a> {
         let mut default_graphs = default.to_vec();
         default_graphs.sort_unstable();
         default_graphs.dedup();
-        Some(Views { options, dict, state, default_graphs, deadline, views: RefCell::new(FastMap::default()), last: RefCell::new(None) })
+        Some(Views {
+            options,
+            pending: Pending::Nothing,
+            dict,
+            state,
+            default_graphs,
+            deadline,
+            views: RefCell::new(FastMap::default()),
+            last: RefCell::new(None),
+        })
+    }
+
+    /// Les mêmes vues, pour l'état de travail d'une transaction : l'état publié que
+    /// connaît le dépôt, modifié par `pending`. Les fermetures du dépôt y sont mises à
+    /// jour pour cette évaluation, sans y être déposées — la transaction peut encore
+    /// être abandonnée.
+    pub(crate) fn with_pending(mut self, pending: Pending<'a>) -> Self {
+        // Une transaction qui n'a rien changé lit l'état publié.
+        self.pending = match pending {
+            Pending::Changes([]) => Pending::Nothing,
+            // Mutation : ce que la transaction a écrit n'est pas pris en compte.
+            Pending::Changes(_) if rusted_inference::mutation::is("sparql:pending-ignored") => Pending::Nothing,
+            other => other,
+        };
+        self
     }
 
     /// Graphes dont la fusion forme le graphe actif `key` ([`id::NONE`] : le graphe par défaut).
@@ -844,7 +1381,10 @@ impl<'a> Views<'a> {
         let key_regime =
             if rusted_inference::mutation::is("cache:regime-ignored") { Entailment::Rdfs } else { options.regime };
         let closure_key = ClosureKey { graphs: graphs.into(), regime: key_regime };
-        let closure = match cache.and_then(|cache| cache.get(&closure_key)) {
+        // Le dépôt vaut pour un état publié : une transaction qui a écrit ne lui prend
+        // que de quoi calculer ses propres fermetures.
+        let published = matches!(self.pending, Pending::Nothing);
+        let closure = match cache.filter(|_| published).and_then(|cache| cache.get(&closure_key)) {
             Some(closure) => closure,
             None => {
                 let deadline = self.deadline;
@@ -852,15 +1392,64 @@ impl<'a> Views<'a> {
                     Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
                     _ => Ok(()),
                 };
-                let built = match Closure::build(self.dict, self.state, graphs, options, &mut control) {
-                    Ok(built) => Arc::new(built),
-                    Err(EvalError::Timeout) => return Err(ViewFailure::Timeout),
-                    // Le calcul n'échoue autrement que par manque de mémoire.
-                    Err(_) => return Err(ViewFailure::Memory),
+                // Le calcul n'échoue que par dépassement de l'échéance ou manque de mémoire.
+                let failure = |error: EvalError| match error {
+                    EvalError::Timeout => ViewFailure::Timeout,
+                    _ => ViewFailure::Memory,
                 };
-                match cache {
-                    Some(cache) => cache.insert(closure_key, built),
-                    None => built,
+                // Une fermeture d'un état antérieur est mise à jour plutôt que recalculée.
+                let mut updated = None;
+                if let (Some(cache), EntailmentEngine::Incremental) = (cache, options.engine) {
+                    let earlier = match self.pending {
+                        Pending::Nothing => cache.earlier(&closure_key),
+                        // La fermeture de l'état publié — ou, à défaut, d'un état antérieur —,
+                        // à laquelle s'ajoute ce que la transaction a changé.
+                        Pending::Changes(_) => cache
+                            .get(&closure_key)
+                            .map(|closure| Earlier { closure, changes: Vec::new() })
+                            .or_else(|| cache.earlier(&closure_key)),
+                        Pending::Unknown => None,
+                    };
+                    if let Some(Earlier { closure: old, changes }) = earlier {
+                        let mut steps: Vec<&[Change]> = changes.iter().map(|commit| &**commit).collect();
+                        if let Pending::Changes(own) = self.pending {
+                            steps.push(own);
+                        }
+                        updated =
+                            Closure::update(&old, self.dict, self.state, graphs, &steps, options, &mut control).map_err(failure)?;
+                        if let Some(budget) = options.budget {
+                            match &updated {
+                                // Une fermeture reportée telle quelle n'a rien coûté.
+                                Some(same) if Arc::ptr_eq(same, &old) => {}
+                                Some(_) => {
+                                    budget.updated.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {
+                                    budget.abandoned.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        if updated.is_none() && published {
+                            // Elle va être recalculée : l'ancienne rend sa mémoire d'abord.
+                            cache.forget(&closure_key);
+                        }
+                    }
+                }
+                let closure = match updated {
+                    Some(updated) => updated,
+                    None => {
+                        let built = Closure::build(self.dict, self.state, graphs, options, &mut control).map_err(failure)?;
+                        if let Some(budget) = options.budget {
+                            budget.computed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Arc::new(built)
+                    }
+                };
+                // Mutation : la fermeture d'un état de travail est déposée comme celle d'un
+                // état publié.
+                match cache.filter(|_| published || rusted_inference::mutation::is("sparql:pending-shared")) {
+                    Some(cache) => cache.insert(closure_key, closure),
+                    None => closure,
                 }
             }
         };
@@ -1038,7 +1627,7 @@ impl GraphView {
         let closure = &*self.closure;
         let base = &*closure.base;
         let positions = [self.position(s), self.position(p), self.position(o)];
-        let explicit = Explicit { state, selectors: graphs.iter().map(|&graph| selector(graph)).collect() };
+        let explicit = Explicit::new(state, graphs);
         let explicit_source: &dyn Source = match &closure.canonical {
             Some(copy) => copy,
             None => &explicit,
@@ -1145,6 +1734,154 @@ mod tests {
         assert_eq!(budget.used(), 0);
         // Sans budget : jamais de refus.
         assert!(Charge::new(None).set(u64::MAX));
+    }
+
+    const PREFIXES: &str = "PREFIX : <http://example.org/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+";
+
+    /// Exécute une mise à jour et rend ce qu'elle a changé.
+    fn write(storage: &rusted_storage::Storage, text: &str) -> Vec<Change> {
+        let update = crate::parse_update(&format!("{PREFIXES}{text}"), None).expect("mise à jour valide");
+        let mut tx = storage.transaction();
+        tx.observe(usize::MAX);
+        crate::evaluate_update(&update, &mut tx, &crate::UpdateOptions::default()).expect("mise à jour exécutée");
+        let _ = tx.state();
+        let changes = tx.observed_changes().expect("modifications gardées").to_vec();
+        tx.commit().expect("validation");
+        changes
+    }
+
+    /// Fermeture du graphe par défaut, calculée de zéro pour l'état courant.
+    fn built(storage: &rusted_storage::Storage, options: &EntailmentOptions<'_>) -> Result<Closure, EvalError> {
+        let snapshot = storage.snapshot();
+        let dict = TermDict::new(snapshot.dictionary());
+        Closure::build(&dict, snapshot.state(), &[id::NONE], options, &mut || Ok(()))
+    }
+
+    /// Fermeture du graphe par défaut pour l'état courant, par mise à jour de `old`.
+    fn updated(
+        old: &Arc<Closure>,
+        storage: &rusted_storage::Storage,
+        changes: &[Change],
+        options: &EntailmentOptions<'_>,
+    ) -> Option<Arc<Closure>> {
+        let snapshot = storage.snapshot();
+        let dict = TermDict::new(snapshot.dictionary());
+        Closure::update(old, &dict, snapshot.state(), &[id::NONE], &[changes], options, &mut || Ok(())).expect("mise à jour")
+    }
+
+    fn derived(closure: &Closure) -> Vec<Triple> {
+        closure.derived.iter().collect()
+    }
+
+    /// Une fermeture mise à jour partage le socle de celle dont elle vient, et la part
+    /// du budget qu'il occupe : elle n'est imputée qu'une fois, et rendue avec la
+    /// dernière fermeture qui s'en sert. Quand les couches ont assez grossi, elles sont
+    /// fondues dans un socle neuf.
+    #[test]
+    fn updated_closures_share_their_base_and_its_charge() {
+        let storage = rusted_storage::Storage::new();
+        let data: String = (0..3000).map(|i| format!(":s{i} :p :o{i} . ")).collect();
+        write(&storage, &format!("INSERT DATA {{ :p rdfs:domain :C . :C rdfs:subClassOf :D . {data} }}"));
+        let budget = Arc::new(Budget::new(u64::MAX));
+        let options = EntailmentOptions { regime: Entailment::RhoDf, budget: Some(&budget), ..EntailmentOptions::default() };
+        let first = Arc::new(built(&storage, &options).unwrap());
+        // Deux triplets déduits par triplet de donnée, et quelques-uns pour le schéma.
+        assert!(first.derived.len() > 6000 && first.derived.layers_len() == 0);
+        let whole = budget.used();
+        assert!(whole >= (first.derived.len() * BYTES_PER_TRIPLE) as u64);
+        // La base du régime, que les fermetures partagent, est imputée au même budget.
+        let base = whole - first.bytes();
+        assert_eq!(base, (first.base.triples.len() * BYTES_PER_TRIPLE) as u64);
+
+        // Un petit ajout : seules les couches sont propres à la nouvelle fermeture.
+        let changes = write(&storage, "INSERT DATA { :n :p :m }");
+        let second = updated(&first, &storage, &changes, &options).expect("mise à jour possible");
+        assert!(second.derived.shares_main_with(&first.derived));
+        assert_eq!(second.derived.layers_len(), 2);
+        assert_eq!(derived(&second), derived(&built(&storage, &options).unwrap()));
+        assert_eq!(second.stats().updates, 1);
+        let both = budget.used();
+        assert!(both < whole + whole / 100, "{whole} octets, puis {both}");
+        // L'ancienne fermeture disparaît : le socle reste imputé, la nouvelle s'en sert.
+        drop(first);
+        assert!(budget.used() >= (second.derived.main_len() * BYTES_PER_TRIPLE) as u64);
+        assert_eq!(second.bytes() + base, budget.used());
+
+        // Un gros ajout : les couches sont fondues, l'ancien socle n'est plus partagé.
+        let more: String = (0..3000).map(|i| format!(":t{i} :p :u{i} . ")).collect();
+        let changes = write(&storage, &format!("INSERT DATA {{ {more} }}"));
+        let third = updated(&second, &storage, &changes, &options).expect("mise à jour possible");
+        assert!(!third.derived.shares_main_with(&second.derived));
+        assert_eq!(third.derived.layers_len(), 0);
+        assert_eq!(derived(&third), derived(&built(&storage, &options).unwrap()));
+        assert_eq!(third.stats().updates, 2);
+        // Les deux socles coexistent tant que l'ancienne fermeture vit.
+        let together = budget.used();
+        drop(second);
+        let alone = budget.used();
+        assert!(together > alone + whole / 2, "{together} octets à deux, {alone} seule");
+        assert_eq!(third.bytes() + base, alone);
+        drop(third);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// Sous un budget que la mise à jour dépasserait, elle renonce sans rien laisser
+    /// d'imputé : le calcul complet, qui commence par rendre de la mémoire, décidera.
+    #[test]
+    fn an_update_over_budget_gives_up() {
+        let storage = rusted_storage::Storage::new();
+        let data: String = (0..3000).map(|i| format!(":s{i} :p :o{i} . ")).collect();
+        write(&storage, &format!("INSERT DATA {{ :p rdfs:domain :C . {data} }}"));
+        let roomy = Arc::new(Budget::new(u64::MAX));
+        let options = EntailmentOptions { regime: Entailment::RhoDf, budget: Some(&roomy), ..EntailmentOptions::default() };
+        let first = Arc::new(built(&storage, &options).unwrap());
+        let used = roomy.used();
+        // Le budget suffit à la fermeture, pas à un second socle.
+        let tight = Arc::new(Budget::new(used + used / 2));
+        let tight_options = EntailmentOptions { budget: Some(&tight), ..options };
+        let first = {
+            drop(first);
+            Arc::new(built(&storage, &tight_options).unwrap())
+        };
+        let small = write(&storage, "INSERT DATA { :n :p :m }");
+        let second = updated(&first, &storage, &small, &tight_options).expect("un petit ajout tient dans le budget");
+        drop(first);
+        let more: String = (0..3000).map(|i| format!(":t{i} :p :u{i} . ")).collect();
+        let large = write(&storage, &format!("INSERT DATA {{ {more} }}"));
+        let before = tight.used();
+        assert!(updated(&second, &storage, &large, &tight_options).is_none());
+        assert_eq!(tight.used(), before, "la mise à jour abandonnée laisse de la mémoire imputée");
+        drop(second);
+        assert_eq!(tight.used(), 0);
+    }
+
+    /// Un retrait dont il faudrait vérifier trop de conséquences fait renoncer la mise
+    /// à jour ; un retrait de même portée sur un graphe plus petit aboutit.
+    #[test]
+    fn removals_that_cost_more_than_a_computation_give_up() {
+        let options = EntailmentOptions { regime: Entailment::RhoDf, ..EntailmentOptions::default() };
+        for (members, expected) in [(400, true), (40_000, false)] {
+            let storage = rusted_storage::Storage::new();
+            // Chaque membre est dans la classe :D de deux façons : retirer l'une fait
+            // chercher, pour chacun, s'il y reste par l'autre.
+            let data: String = (0..members).map(|i| format!(":s{i} rdf:type :C ; :p :o . ")).collect();
+            write(&storage, &format!("INSERT DATA {{ :C rdfs:subClassOf :D . :p rdfs:domain :D . {data} }}"));
+            let first = Arc::new(built(&storage, &options).unwrap());
+            let changes = write(&storage, "DELETE DATA { :C rdfs:subClassOf :D }");
+            let second = updated(&first, &storage, &changes, &options);
+            assert_eq!(second.is_some(), expected, "{members} membres");
+            if let Some(second) = second {
+                // Chaque membre reste dans :D, par le domaine de :p : rien n'est perdu.
+                assert_eq!(derived(&second), derived(&built(&storage, &options).unwrap()));
+                assert_eq!(second.derived.len(), first.derived.len());
+            }
+            // Un retrait qui emporte une trop grande part du graphe n'est pas tenté.
+            let changes = write(&storage, "DELETE { ?s :p :o } WHERE { ?s :p :o }");
+            assert_eq!(updated(&first, &storage, &changes, &options).is_some(), members <= MAX_REMOVED, "{members} membres");
+        }
     }
 
     /// Une théorie connaît chaque IRI sous un seul nom, celui de sa première rencontre,

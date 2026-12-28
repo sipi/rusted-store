@@ -4,8 +4,8 @@
 //! Regimes* (sections 1.2, 3.1 à 3.5, 9 et 10).
 
 use rusted_store::{
-    Entailment, Error, EvalError, GraphName, LoadOptions, NamedNode, OnInconsistent, QueryOptions, QueryResults,
-    RdfFormat, Store, StoreOptions, UpdateOptions,
+    Entailment, EntailmentEngine, Error, EvalError, GraphDocument, GraphName, LoadOptions, NamedNode, OnInconsistent,
+    Quad, QueryOptions, QueryResults, RdfFormat, Store, StoreOptions, UpdateOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,12 +21,28 @@ const TURTLE_PREFIXES: &str = "@prefix ex: <http://example.org/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 ";
 
+/// Moteur d'inférence sous lequel les scénarios sont joués : le moteur incrémental,
+/// celui du magasin par défaut, ou celui que nomme la variable d'environnement
+/// `RUSTED_ENTAILMENT_ENGINE` — `reference`, pour rejouer tous les scénarios sous le
+/// moteur de référence.
+fn engine() -> EntailmentEngine {
+    match std::env::var("RUSTED_ENTAILMENT_ENGINE") {
+        Ok(name) => EntailmentEngine::parse(&name).unwrap_or_else(|| panic!("moteur inconnu : {name}")),
+        Err(_) => EntailmentEngine::Incremental,
+    }
+}
+
 fn store_with(data: &str) -> super::Fresh {
     store_with_options(data, StoreOptions::default())
 }
 
 fn store_with_options(data: &str, options: StoreOptions) -> super::Fresh {
-    let store = crate::fresh_with(options);
+    store_under(engine(), data, options)
+}
+
+/// Magasin neuf sous un moteur d'inférence donné.
+fn store_under(engine: EntailmentEngine, data: &str, options: StoreOptions) -> super::Fresh {
+    let store = crate::fresh_with(StoreOptions { entailment_engine: engine, ..options });
     load(&store, data, None);
     store
 }
@@ -801,5 +817,386 @@ fn an_update_reasons_with_the_vocabulary_it_has_just_written() {
         assert_eq!(rows(&refused, Entailment::Simple, everything), rows(&untouched, Entailment::Simple, everything), "{regime:?}");
         assert_eq!(rows(&refused, regime, everything), before, "{regime:?}");
         assert_eq!(rows(&refused, regime, everything), rows(&untouched, regime, everything), "{regime:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Triplets déduits tenus à jour au fil des écritures
+// ---------------------------------------------------------------------------------
+
+/// Tout ce qu'une requête trouve dans le magasin sous un régime — graphe par défaut et
+/// graphes nommés, triplets explicites et déduits — ou le refus qu'elle essuie : une
+/// ligne N-Quads par triplet, triées.
+fn entailed(store: &Store, regime: Entailment) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    store.dump_entailed(&mut out, RdfFormat::NQuads, None, regime).map_err(|error| error.to_string())?;
+    let mut lines: Vec<String> = String::from_utf8(out).unwrap().lines().map(str::to_owned).collect();
+    lines.sort();
+    Ok(lines)
+}
+
+/// Vérifie que deux exports sont les mêmes ; sinon, n'en montre que les écarts.
+fn assert_same(actual: &Result<Vec<String>, String>, expected: &Result<Vec<String>, String>, context: &str) {
+    match (actual, expected) {
+        (Ok(actual), Ok(expected)) => {
+            let missing: Vec<&String> = expected.iter().filter(|line| actual.binary_search(line).is_err()).take(5).collect();
+            let extra: Vec<&String> = actual.iter().filter(|line| expected.binary_search(line).is_err()).take(5).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty() && actual.len() == expected.len(),
+                "{context} : {} lignes contre {} attendues\nmanquent : {missing:#?}\nen trop : {extra:#?}",
+                actual.len(),
+                expected.len()
+            );
+        }
+        (actual, expected) => assert_eq!(actual.as_ref().err(), expected.as_ref().err(), "{context}"),
+    }
+}
+
+fn quad(subject: &str, predicate: &str, object: &str, graph: Option<&str>) -> Quad {
+    let node = |name: &str| NamedNode::new(format!("http://example.org/{name}")).unwrap();
+    let graph = graph.map_or(GraphName::DefaultGraph, |name| GraphName::NamedNode(node(name)));
+    Quad::new(node(subject), node(predicate), node(object), graph)
+}
+
+/// Une suite d'écritures, par tous les chemins d'écriture du magasin. Le vocabulaire
+/// RDFS qu'elles emploient est au dictionnaire dès la première.
+const WRITES: usize = 26;
+
+fn write(store: &Store, step: usize) {
+    let rdfs = UpdateOptions { entailment: Some(Entailment::Rdfs), ..UpdateOptions::default() };
+    let update = |text: &str| store.update(&format!("{PREFIXES}{text}")).unwrap();
+    let update_under_rdfs = |text: &str| store.update_with(&format!("{PREFIXES}{text}"), &rdfs).unwrap();
+    let g = NamedNode::new("http://example.org/g").unwrap();
+    match step {
+        // Chargement : un schéma, des données, et le vocabulaire dans un graphe à part.
+        0 => {
+            load(
+                store,
+                "ex:C rdfs:subClassOf ex:D . ex:D rdfs:subClassOf ex:E . ex:p rdfs:domain ex:C ; rdfs:range ex:F .
+                 ex:q rdfs:subPropertyOf ex:p . ex:a rdf:type ex:C . ex:b ex:q ex:c . ex:d ex:r \"texte\" .",
+                None,
+            );
+            load(
+                store,
+                "ex:x rdfs:member ex:y ; rdfs:label \"x\" ; rdf:_1 ex:y ; rdf:_2 ex:y . rdf:type rdf:type rdf:Property .
+                 ex:y rdf:type rdfs:Class , rdfs:Resource , rdfs:Datatype , rdfs:ContainerMembershipProperty , rdfs:Literal .
+                 ex:z ex:nomme xsd:string , rdf:langString .",
+                Some("http://example.org/vocabulaire"),
+            );
+        }
+        1 => update("INSERT DATA { ex:e rdf:type ex:C . ex:f ex:p ex:e }"),
+        2 => update("INSERT DATA { GRAPH ex:g { ex:C rdfs:subClassOf ex:G . ex:a rdf:type ex:C . ex:h ex:q ex:i } }"),
+        3 => assert!(store.insert(&quad("j", "q", "k", None)).unwrap()),
+        4 => assert!(store.remove(&quad("b", "q", "c", None)).unwrap()),
+        // Un maillon du schéma saute, puis revient.
+        5 => update("DELETE DATA { ex:D rdfs:subClassOf ex:E }"),
+        6 => update("INSERT DATA { ex:D rdfs:subClassOf ex:E }"),
+        // Des clauses WHERE qui lisent des triplets déduits.
+        7 => update_under_rdfs("INSERT { ?x ex:vu true } WHERE { ?x rdf:type ex:E }"),
+        // Chaque opération voit ce que les précédentes de la même requête ont écrit.
+        8 => update_under_rdfs(
+            "INSERT DATA { ex:n rdf:type ex:C . ex:E rdfs:subClassOf ex:H } ;
+             INSERT { ?x ex:tard true } WHERE { ?x rdf:type ex:H } ;
+             DELETE { ?x ex:vu true } WHERE { ?x ex:tard true . ?x rdf:type ex:F }",
+        ),
+        9 => update_under_rdfs("DELETE WHERE { ?x ex:tard true }"),
+        10 => update_under_rdfs("DELETE { ?x rdf:type ex:C } INSERT { ?x rdf:type ex:D } WHERE { ?x rdf:type ex:C }"),
+        // Protocole de graphes : ajout, remplacement, suppression.
+        11 => {
+            let mut document = "<http://example.org/l> <http://example.org/q> <http://example.org/m> .\n".as_bytes();
+            let mut documents = [GraphDocument { reader: &mut document, format: RdfFormat::NTriples, base_iri: None }];
+            store.extend_graph(Some(&g), &mut documents).unwrap();
+        }
+        12 => {
+            let mut document = "<http://example.org/o> <http://example.org/q> <http://example.org/m> .\n".as_bytes();
+            let mut documents = [GraphDocument { reader: &mut document, format: RdfFormat::NTriples, base_iri: None }];
+            store.replace_graph(Some(&g), &mut documents).unwrap();
+        }
+        13 => assert!(store.drop_graph(Some(&g)).unwrap()),
+        // Une mise à jour refusée à sa dernière opération, après avoir raisonné sur ce
+        // qu'elle venait d'écrire : rien ne change, ni les triplets ni ce qui s'en déduit.
+        14 => {
+            let outcome = store.update_with(
+                &format!(
+                    "{PREFIXES}INSERT DATA {{ ex:refuse rdf:type ex:C . ex:C rdfs:subClassOf ex:I }} ;
+                     INSERT {{ ?x ex:vu true }} WHERE {{ ?x rdf:type ex:I }} ;
+                     LOAD <file:///absent.ttl>"
+                ),
+                &rdfs,
+            );
+            assert!(outcome.is_err());
+        }
+        // Les axiomes d'un rdf:_n vont et viennent avec lui.
+        15 => update("INSERT DATA { ex:s rdf:_1 ex:o . ex:s ex:r <<( ex:t ex:r rdf:_2 )>> }"),
+        16 => update("DELETE DATA { ex:s rdf:_1 ex:o }"),
+        // Un triplet que le régime affirme de lui-même, énoncé puis retiré.
+        17 => update("INSERT DATA { rdf:type rdf:type rdf:Property }"),
+        18 => update("DELETE DATA { rdf:type rdf:type rdf:Property . ex:s ex:r <<( ex:t ex:r rdf:_2 )>> }"),
+        // Un graphe incohérent sous RDFS — une chaîne rangée parmi les chaînes étiquetées —,
+        // puis réparé ; un autre, incohérent dès le régime RDF : un littéral mal formé.
+        19 => update("INSERT DATA { ex:r rdfs:range rdf:langString }"),
+        20 => update("DELETE DATA { ex:r rdfs:range rdf:langString }"),
+        21 => update("INSERT DATA { GRAPH ex:g { ex:d ex:r \"\\uFFFE\" } }"),
+        // (Le graphe, vide, est supprimé : un graphe vide qui existe a des triplets déduits,
+        // et l'export du magasin, d'où le magasin neuf est chargé, ne le mentionne pas.)
+        22 => update("DELETE DATA { GRAPH ex:g { ex:d ex:r \"\\uFFFE\" } } ; DROP GRAPH ex:g"),
+        // Vidages.
+        23 => update("CLEAR DEFAULT"),
+        24 => update("INSERT DATA { ex:C rdfs:subClassOf ex:D . ex:a rdf:type ex:C . GRAPH ex:g { ex:a rdf:type ex:C } }"),
+        25 => store.clear().unwrap(),
+        _ => unreachable!("écriture {step}"),
+    }
+}
+
+/// CA-INF-12 : après chaque écriture, quel qu'en soit le chemin, le magasin qui tient
+/// ses triplets déduits à jour rend ce que rend celui qui les recalcule de zéro — sous
+/// chaque régime, graphe par graphe, refus compris.
+#[test]
+fn maintained_stores_answer_like_recomputing_stores() {
+    // Le régime D, dont les fermetures ne sont pas gardées, est comparé à part : il
+    // fausserait le décompte des calculs.
+    let regimes = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
+    let incremental = store_under(EntailmentEngine::Incremental, "", StoreOptions::default());
+    let reference = store_under(EntailmentEngine::Reference, "", StoreOptions::default());
+    let (d_incremental, d_reference) = (
+        store_under(EntailmentEngine::Incremental, "", StoreOptions::default()),
+        store_under(EntailmentEngine::Reference, "", StoreOptions::default()),
+    );
+    let (mut refused, mut derived) = (0, 0);
+    for step in 0..WRITES {
+        write(&incremental, step);
+        write(&reference, step);
+        write(&d_incremental, step);
+        write(&d_reference, step);
+        assert_same(&entailed(&d_incremental, Entailment::D), &entailed(&d_reference, Entailment::D), &format!("écriture {step}, régime d"));
+        for regime in regimes {
+            let expected = entailed(&reference, regime);
+            assert_same(&entailed(&incremental, regime), &expected, &format!("écriture {step}, {regime:?}"));
+            // Un magasin neuf, chargé des mêmes triplets, rend la même chose.
+            if step % 4 == 3 {
+                let loaded = store_under(EntailmentEngine::Reference, "", StoreOptions::default());
+                let mut quads = Vec::new();
+                reference.dump(&mut quads, RdfFormat::NQuads, None).unwrap();
+                loaded.load_str(std::str::from_utf8(&quads).unwrap(), RdfFormat::NQuads, &LoadOptions::default()).unwrap();
+                assert_same(&entailed(&loaded, regime), &expected, &format!("écriture {step}, {regime:?}, magasin neuf"));
+            }
+            match &expected {
+                Ok(lines) => derived += lines.len() - reference.len().min(lines.len()),
+                Err(_) => refused += 1,
+            }
+        }
+    }
+    // Les écritures ont laissé des triplets à déduire, et rendu un graphe incohérent :
+    // une fois sous RDFS seul, une fois sous RDF et RDFS.
+    assert!(derived > 3000 && refused == 3, "{derived} triplets déduits, {refused} refus");
+    // Le magasin de référence a tout recalculé ; l'autre a surtout mis à jour.
+    let recomputing = reference.entailment_activity();
+    assert_eq!((recomputing.updated, recomputing.abandoned), (0, 0));
+    let maintaining = incremental.entailment_activity();
+    assert!(maintaining.updated >= 50, "{maintaining:?}");
+    assert!(maintaining.computed < recomputing.computed / 3, "{maintaining:?} contre {recomputing:?}");
+    println!("moteur incrémental : {maintaining:?} ; moteur de référence : {recomputing:?}");
+}
+
+/// Les écritures courantes — ajouter, retirer des triplets, changer le schéma — mettent
+/// les triplets déduits à jour sans jamais les recalculer.
+#[test]
+fn ordinary_writes_never_recompute() {
+    if engine() != EntailmentEngine::Incremental {
+        return;
+    }
+    let store = store_with(
+        "ex:C rdfs:subClassOf ex:D . ex:p rdfs:domain ex:C ; rdfs:range ex:E ; rdfs:subPropertyOf ex:q . ex:a rdf:type ex:C .",
+    );
+    let types = "?x rdf:type ?c . FILTER(STRSTARTS(STR(?c), 'http://example.org/'))";
+    assert_eq!(count(&store, Entailment::Rdfs, types), 2);
+    assert_eq!(count(&store, Entailment::RhoDf, types), 2);
+    let computed = store.entailment_activity().computed;
+    assert_eq!(computed, 2, "une fermeture par régime");
+    let stats = store.entailment_stats();
+    assert!(stats.iter().all(|closure| closure.updates == 0 && closure.current), "{stats:?}");
+
+    // Nombre de couples (terme, classe) après chaque écriture.
+    let steps = [
+        ("INSERT DATA { ex:b ex:p ex:c }", 5),
+        ("INSERT DATA { ex:D rdfs:subClassOf ex:F }", 7),
+        ("DELETE DATA { ex:a rdf:type ex:C }", 4),
+        ("DELETE DATA { ex:p rdfs:domain ex:C }", 1),
+        ("INSERT DATA { ex:p rdfs:domain ex:D . ex:g ex:p ex:h }", 6),
+        ("DELETE DATA { ex:b ex:p ex:c . ex:g ex:p ex:h }", 0),
+    ];
+    for (round, (text, expected)) in steps.into_iter().enumerate() {
+        store.update(&format!("{PREFIXES}{text}")).unwrap();
+        // Avant la requête, les fermetures gardées datent de l'état précédent.
+        let stale = store.entailment_stats();
+        assert!(stale.iter().all(|closure| !closure.current && closure.updates == round), "{text} : {stale:?}");
+        assert_eq!(count(&store, Entailment::Rdfs, types), expected, "{text}");
+        assert_eq!(count(&store, Entailment::RhoDf, types), expected, "{text}");
+        let fresh = store.entailment_stats();
+        assert!(fresh.iter().all(|closure| closure.current && closure.updates == round + 1), "{text} : {fresh:?}");
+    }
+    let activity = store.entailment_activity();
+    assert_eq!((activity.computed, activity.updated, activity.abandoned), (computed, 12, 0));
+    // Une écriture qui ne touche pas le graphe interrogé ne coûte rien : la fermeture
+    // vaut telle quelle pour le nouvel état.
+    store.update(&format!("{PREFIXES}INSERT DATA {{ GRAPH ex:ailleurs {{ ex:a rdf:type ex:C }} }}")).unwrap();
+    assert_eq!(count(&store, Entailment::Rdfs, types), 0);
+    assert_eq!(store.entailment_activity(), activity);
+    // Pas davantage une transaction qui ne change que la forme du stockage.
+    let everything = rows(&store, Entailment::RhoDf, "SELECT * WHERE { ?s ?p ?o }");
+    store.optimize().unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(count(&store, Entailment::Rdfs, types), 0);
+    assert_eq!(rows(&store, Entailment::RhoDf, "SELECT * WHERE { ?s ?p ?o }"), everything);
+    assert_eq!(store.entailment_activity(), activity);
+    assert!(store.entailment_stats().iter().all(|closure| closure.current));
+    // Les clauses WHERE des mises à jour lisent les mêmes fermetures, mises à jour pour
+    // l'état de travail de la transaction, sans rien recalculer non plus.
+    let rdfs = UpdateOptions { entailment: Some(Entailment::Rdfs), ..UpdateOptions::default() };
+    store
+        .update_with(
+            &format!(
+                "{PREFIXES}INSERT DATA {{ ex:i ex:p ex:j }} ;
+                 INSERT {{ ?x ex:vu true }} WHERE {{ ?x rdf:type ex:F }} ;
+                 INSERT {{ ?x ex:revu true }} WHERE {{ ?x ex:vu true . ?x ex:q ?y }}"
+            ),
+            &rdfs,
+        )
+        .unwrap();
+    assert_eq!(rows(&store, Entailment::Simple, "SELECT ?x WHERE { ?x ex:revu true }"), ["ex:i"]);
+    let after = store.entailment_activity();
+    assert_eq!((after.computed, after.abandoned), (computed, 0), "{after:?}");
+    assert!(after.updated > activity.updated);
+}
+
+/// Ce que la mise à jour ne sait pas faire, elle le laisse au calcul complet : un
+/// graphe vidé d'un bloc, une trop grande part du graphe retirée, du vocabulaire qui
+/// entre au dictionnaire, un graphe incohérent.
+#[test]
+fn writes_that_cannot_be_followed_recompute() {
+    if engine() != EntailmentEngine::Incremental {
+        return;
+    }
+    let data: String = (0..6000).map(|i| format!("ex:s{i} ex:p ex:o{} .\n", i % 7)).collect();
+    let store = store_with(&format!("{data}ex:p rdfs:range ex:C . ex:x rdf:type ex:C ; ex:r \"texte\" ."));
+    let members = "?x rdf:type ex:C";
+    assert_eq!(count(&store, Entailment::RhoDf, members), 8);
+    let expect = |text: &str, updated: u64, abandoned: u64, answers: usize| {
+        let before = store.entailment_activity();
+        store.update(&format!("{PREFIXES}{text}")).unwrap();
+        assert_eq!(count(&store, Entailment::RhoDf, members), answers, "{text}");
+        let after = store.entailment_activity();
+        let recomputed = after.computed - before.computed;
+        assert_eq!((after.updated - before.updated, after.abandoned - before.abandoned), (updated, abandoned), "{text}");
+        assert_eq!(recomputed, 1 - updated, "{text}");
+    };
+    // Un retrait de quelques triplets : mise à jour.
+    expect("DELETE DATA { ex:s0 ex:p ex:o0 . ex:s7 ex:p ex:o0 }", 1, 0, 8);
+    // Presque tout le graphe : recalcul.
+    expect("DELETE { ?s ex:p ?o } WHERE { ?s ex:p ?o . FILTER(?o != ex:o1) }", 0, 1, 2);
+    expect("INSERT DATA { ex:t ex:p ex:o2 }", 1, 0, 3);
+    // Le graphe par défaut vidé d'un bloc.
+    expect("CLEAR DEFAULT", 0, 1, 0);
+    expect("INSERT DATA { ex:p rdfs:range ex:C . ex:u ex:p ex:o3 }", 1, 0, 1);
+    // rdfs:subClassOf entre au dictionnaire : sans effet sous ρdf… dont il est un mot.
+    expect("INSERT DATA { ex:C rdfs:subClassOf ex:D }", 0, 1, 1);
+    expect("INSERT DATA { ex:D rdfs:subClassOf ex:E }", 1, 0, 1);
+}
+
+/// La mémoire des triplets déduits reste plafonnée quand ils sont tenus à jour : les
+/// fermetures successives d'un graphe partagent leur socle, et ce qui n'est plus lu est
+/// rendu.
+#[test]
+fn maintained_closures_share_memory() {
+    if engine() != EntailmentEngine::Incremental {
+        return;
+    }
+    let data: String = (0..3000).map(|i| format!("ex:s{i} ex:p ex:o{i} .\n")).collect();
+    let store = store_with(&data);
+    let resources = "?s rdf:type rdfs:Resource . ?s ex:p ?o";
+    assert_eq!(count(&store, Entailment::Rdfs, resources), 3000);
+    let used = store.entailment_memory().0;
+    // Cent petites écritures : la mémoire ne grossit que de ce qu'elles ajoutent.
+    for round in 0..100 {
+        store.update(&format!("{PREFIXES}INSERT DATA {{ ex:n{round} ex:p ex:m{round} }}")).unwrap();
+        assert!(ask(&store, Entailment::Rdfs, &format!("ASK {{ ex:n{round} rdf:type rdfs:Resource . ex:m{round} rdf:type rdfs:Resource }}")));
+    }
+    assert_eq!(count(&store, Entailment::Rdfs, resources), 3100);
+    let grown = store.entailment_memory().0;
+    assert!(grown < used + used / 4, "{used} octets au départ, {grown} après cent écritures");
+    assert_eq!(store.entailment_activity().computed, 1);
+    // Assez d'ajouts pour que les couches soient fondues, plus d'une fois, dans un socle
+    // neuf : les réponses restent justes, et l'ancien socle est rendu.
+    for round in 0..60 {
+        let batch: String = (0..150).map(|i| format!("ex:t{round}x{i} ex:p ex:u . ")).collect();
+        store.update(&format!("{PREFIXES}INSERT DATA {{ {batch} }}")).unwrap();
+        assert!(ask(&store, Entailment::Rdfs, &format!("ASK {{ ex:t{round}x0 rdf:type rdfs:Resource . ex:t{round}x149 rdf:type rdfs:Resource }}")));
+    }
+    let (triples, final_use) = (3100 + 150 * 60, store.entailment_memory().0);
+    assert_eq!(count(&store, Entailment::Rdfs, resources), triples);
+    // Deux triplets déduits par triplet écrit, à peu de chose près ; 72 octets chacun.
+    assert!(final_use < 2 * 72 * triples as u64 * 5 / 4, "{final_use} octets pour {triples} triplets");
+    let activity = store.entailment_activity();
+    assert_eq!((activity.computed, activity.updated, activity.abandoned), (1, 160, 0));
+}
+
+/// Des lecteurs interrogent pendant qu'un écrivain modifie le graphe : chaque réponse
+/// est celle d'un état que le magasin a eu, jamais un mélange.
+#[test]
+fn readers_see_whole_states_while_closures_are_maintained() {
+    let store = store_with("ex:C rdfs:subClassOf ex:D . ex:p rdfs:domain ex:C . ex:a0 rdf:type ex:C ; ex:n 0 .");
+    // Chaque transaction ajoute un membre et retire le précédent : il y en a toujours
+    // exactement un, et son numéro est celui de l'état.
+    let query = "SELECT ?x ?n WHERE { ?x rdf:type ex:D ; ex:n ?n }";
+    assert_eq!(rows(&store, Entailment::Rdfs, query), ["ex:a0 \"0\"^^xsd:integer"]);
+    let done = AtomicBool::new(false);
+    let rounds = if crate::MODE == rusted_store::StorageMode::Memory { 300 } else { 60 };
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (store, done) = (&*store, &done);
+            scope.spawn(move || {
+                let mut last = 0;
+                let mut finished = false;
+                while !finished {
+                    finished = done.load(Ordering::Acquire);
+                    for regime in [Entailment::Rdfs, Entailment::RhoDf] {
+                        let answers = rows(store, regime, query);
+                        assert_eq!(answers.len(), 1, "{regime:?} : {answers:?}");
+                        let (member, number) = answers[0].split_once(' ').unwrap();
+                        let number: usize = number.trim_start_matches('"').split('"').next().unwrap().parse().unwrap();
+                        assert_eq!(member, format!("ex:a{number}"));
+                        // Le magasin n'est jamais vu revenir en arrière par un même lecteur.
+                        assert!(number >= last, "{number} après {last}");
+                        last = number;
+                    }
+                }
+                assert_eq!(last, rounds);
+            });
+        }
+        let (store, done) = (&*store, &done);
+        scope.spawn(move || {
+            struct Done<'a>(&'a AtomicBool);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done = Done(done);
+            for round in 1..=rounds {
+                let previous = round - 1;
+                // Tantôt par le type, tantôt par le domaine de ex:p.
+                let membership = if round % 2 == 0 { format!("ex:a{round} rdf:type ex:C") } else { format!("ex:a{round} ex:p ex:o") };
+                store
+                    .update(&format!(
+                        "{PREFIXES}DELETE {{ ex:a{previous} ?p ?o }} WHERE {{ ex:a{previous} ?p ?o }} ;
+                         INSERT DATA {{ {membership} . ex:a{round} ex:n {round} }}"
+                    ))
+                    .unwrap();
+            }
+        });
+    });
+    if engine() == EntailmentEngine::Incremental {
+        let activity = store.entailment_activity();
+        assert!(activity.updated > 0 && activity.abandoned == 0, "{activity:?}");
     }
 }
