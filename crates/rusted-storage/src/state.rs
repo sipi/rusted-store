@@ -230,6 +230,20 @@ impl State {
         QuadScan { inner }
     }
 
+    /// Parcourt les quads dont l'objet est dans l'intervalle fermé `[low, high]`, sans
+    /// visiter les autres. Les identifiants d'un même genre de terme sont contigus
+    /// ([`crate::id`]) : c'est ainsi que se trouvent, par exemple, les triplets dont
+    /// l'objet est un terme-triplet.
+    pub fn scan_objects(&self, graph: GraphSelector, low: Id, high: Id) -> QuadScan<'_> {
+        const MAX: Id = Id::MAX;
+        let inner = match graph {
+            GraphSelector::Default => Inner::Osp(self.osp.range(&[low, 0, 0], &[high, MAX, MAX])),
+            GraphSelector::Named(g) => Inner::Gosp(self.gosp.range(&[g, low, 0, 0], &[g, high, MAX, MAX])),
+            GraphSelector::AnyNamed => Inner::Ospg(self.ospg.range(&[low, 0, 0, 0], &[high, MAX, MAX, MAX])),
+        };
+        QuadScan { inner }
+    }
+
     /// Nombre exact de quads correspondant au motif, en temps logarithmique : sert
     /// d'estimation de cardinalité à l'optimiseur.
     pub fn count(&self, graph: GraphSelector, s: Id, p: Id, o: Id) -> usize {

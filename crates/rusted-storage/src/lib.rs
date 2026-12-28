@@ -34,4 +34,4 @@ pub use persist::{PersistOptions, is_memory_store, open as open_persistent};
 pub use state::{GraphSelector, QuadIds, QuadScan, State};
 pub use disk::cache::CacheStats;
 pub use disk::context::{DEFAULT_MEMORY, IoStats, MIN_MEMORY};
-pub use storage::{Change, CommitHook, DiskStats, Snapshot, Storage, StorageError, Transaction};
+pub use storage::{Change, CommitHook, CommitObserver, DiskStats, Snapshot, Storage, StorageError, Transaction};
