@@ -1118,10 +1118,11 @@ impl Closure {
 
 /// Part du graphe au-delà de laquelle un retrait fait recalculer la fermeture : un
 /// vingt-quatrième. Chercher, pour chaque conséquence de chaque triplet retiré, si elle
-/// tient encore coûte une quinzaine de fois plus, par triplet, que le calcul complet
-/// (mesures : `docs/inference/mesures/maintenance.md`) : à un seizième du graphe les
-/// deux se valent. Le seuil est pris en deçà, pour qu'une mise à jour entreprise
-/// aboutisse avant d'avoir épuisé le travail qui lui est permis.
+/// tient encore coûte par triplet de onze à dix-huit fois ce que coûte le calcul complet
+/// (mesures : `docs/inference/mesures/maintenance.md`) : entre un onzième et un
+/// dix-huitième du graphe, selon le régime, les deux se valent. Le seuil est pris en
+/// deçà, pour qu'une mise à jour entreprise aboutisse avant d'avoir épuisé le travail
+/// qui lui est permis.
 const MAX_REMOVED_SHARE: usize = 24;
 /// Travail toujours permis au traitement des retraits, en triplets visités : sur un
 /// petit graphe, il est négligeable quoi qu'il arrive.

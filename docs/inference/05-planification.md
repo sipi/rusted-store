@@ -1,7 +1,9 @@
 # I5. Inférence RDFS — planification
 
-> Chantier « inférence », document 5/5 : lots, ordre, risques, avancement, mesures, feuille de route. Les
-> sections I5.4 à I5.8 décrivent l'état réel à la fin de la version simple.
+> Chantier « inférence », document 5/6 : lots, ordre, risques, avancement, mesures, feuille de route. Les
+> sections I5.4 à I5.8 décrivent l'état réel à la fin de la version simple ; leurs chiffres sont ceux de
+> cette version, qui est aujourd'hui le moteur de référence. L'état de la version optimisée est en
+> [I6](06-maintenance-incrementale.md).
 
 ## I5.1 Principes
 
@@ -108,7 +110,9 @@ Machine : 2 cœurs virtuels, 3,8 Gio de mémoire, Linux x86-64, Rust 1.95.0, con
 
 ### Mutations
 
-`scripts/inference-mutations.sh` ; détail dans [`mesures/mutations.md`](mesures/mutations.md).
+`scripts/inference-mutations.sh`. Le tableau qui suit est celui de la version simple ; le catalogue a grandi
+depuis ([I6.6](06-maintenance-incrementale.md#i66-vérification)), et [`mesures/mutations.md`](mesures/mutations.md)
+en donne le bilan courant.
 
 | Famille | Mutations | Détectées |
 |---|---:|---:|
@@ -250,7 +254,7 @@ résultats.
 | Étape | Contenu | Référence de vérification |
 |---|---|---|
 | **1. Version simple** (cette demande de fusion) | Ce chantier. | W3C, contrôles internes |
-| **2. Version optimisée** | Matérialisation incrémentale **ou** chaînage arrière, au choix de l'exploitant ; réécriture, en tout ou partie, des requêtes préparées et des requêtes nommées enregistrées dans le magasin (fonction nouvelle). | la version simple, triplet pour triplet |
+| **2. Version optimisée** | Matérialisation incrémentale **ou** chaînage arrière, au choix de l'exploitant ; réécriture, en tout ou partie, des requêtes préparées et des requêtes nommées enregistrées dans le magasin (fonction nouvelle). En quatre étapes ([I6.1](06-maintenance-incrementale.md#i61-objet)) : tenue à jour des triplets déduits en mémoire — **livrée** — ; triplets déduits persistants en mode disque ; chaînage arrière ; requêtes nommées et réécriture. | la version simple, triplet pour triplet |
 | **3. Règles de l'utilisateur** | Datalog simple et règles SPARQL `CONSTRUCT`, sur le même moteur. | la version simple du moteur |
 | **4. OWL 2** | Profils RL, EL, QL. Les 26 tests OWL de `sparql11/entailment` serviront. | suites du W3C |
 | **5. SWRL** | Atomes prédéfinis. | — |
@@ -258,7 +262,8 @@ résultats.
 Ce que les mesures disent à la version optimisée :
 
 - le recalcul complet après chaque écriture (15 s pour 2,6 millions de triplets) est le premier coût à
-  supprimer : maintenance incrémentale, ou pas de fermeture du tout (chaînage arrière, réécriture) ;
+  supprimer : maintenance incrémentale, ou pas de fermeture du tout (chaînage arrière, réécriture) — c'est
+  fait par la première ([I6.7](06-maintenance-incrementale.md#i67-mesures)) ;
 - sous `rdfs`, deux tiers des triplets déduits (`rdf:type rdfs:Resource`, triplets sur les littéraux) n'ont
   pas à être stockés : ils se répondent par calcul ;
 - un motif qui ne demande aucune inférence ne devrait pas consulter la fermeture.

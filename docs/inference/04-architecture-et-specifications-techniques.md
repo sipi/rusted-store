@@ -1,7 +1,8 @@
 # I4. Inférence RDFS — architecture et spécifications techniques
 
-> Chantier « inférence », document 4/5. Comment la version simple est construite, et pourquoi elle est
-> correcte et complète. Les exigences sont en [I1](01-specifications-fonctionnelles.md), les textes de
+> Chantier « inférence », document 4/6. Comment la version simple est construite, et pourquoi elle est
+> correcte et complète. Ce que la tenue à jour des triplets déduits y a changé — sections I4.7 « Mises à
+> jour », I4.8 et I4.9 — est signalé sur place et décrit en [I6](06-maintenance-incrementale.md). Les exigences sont en [I1](01-specifications-fonctionnelles.md), les textes de
 > référence en [I2](02-etat-de-l-art.md), les contraintes en [I3](03-contraintes-techniques.md).
 
 ## I4.1 Vue d'ensemble
@@ -41,8 +42,9 @@ trait.
 | `vocab` | IRI des vocabulaires RDF et RDFS ; listes « vocabulaire RDF », « vocabulaire RDFS » de la norme. |
 | `rule` | Types de données des règles : `Rule { name, body, head }`, `Pattern`, `Atom`, `Premise`. |
 | `regime` | Les tables : `Theory` (axiomes, règles, témoins) pour un `Regime` — `Simple`, `Rdf`, `Rdfs`, `RhoDf` — et un ensemble de types reconnus. |
-| `index` | `TripleSet` : ensemble de triplets en mémoire, trié selon trois ordres (SPO, POS, OSP). |
-| `engine` | `Saturation` : le point fixe naïf sur une superposition de sources. |
+| `index` | `TripleSet` : ensemble de triplets en mémoire, trié selon trois ordres (SPO, POS, OSP). `LayeredSet` : le même, en un socle partagé et deux couches de modifications ([I6.4](06-maintenance-incrementale.md#i64-architecture)). |
+| `engine` | `Saturation` : le point fixe naïf sur une superposition de sources. C'est le moteur de référence. |
+| `maintain` | `Maintenance` : calcul semi-naïf d'une fermeture, et sa tenue à jour quand le graphe change ([I6.5](06-maintenance-incrementale.md#i65-lalgorithme-et-pourquoi-il-est-juste)). |
 | `datatype` | Types de données reconnus : forme lexicale, valeur, espace de valeurs. |
 | `consistency` | Détection des contradictions. |
 | `graph` | Table de termes autonome (`rusted_model::Term` ↔ entier), pour l'usage hors magasin. |
@@ -454,20 +456,25 @@ littéral est écrit autrement (`"01"^^xsd:integer`).
 
 La clause `WHERE` d'un `INSERT`/`DELETE` s'évalue sur l'état de travail de la transaction, par le même
 `Evaluator` : elle voit les triplets déduits (EF-INF-MAJ-03). Cet état change d'une opération à la suivante ;
-ses fermetures sont donc calculées pour l'opération et abandonnées avec elle. Les gabarits `INSERT` et
-`DELETE` portent sur les triplets explicites.
+sous le moteur de référence, ses fermetures sont donc calculées pour l'opération et abandonnées avec elle.
+Sous le moteur incrémental, elles sont prises au dépôt et mises à jour, pour l'opération, par ce que la
+transaction a écrit jusque-là, sans y être déposées ([I6.4](06-maintenance-incrementale.md#i64-architecture),
+« Mises à jour »). Les gabarits `INSERT` et `DELETE` portent sur les triplets explicites.
 
 ## I4.8 Cache, mémoire, concurrence
 
 - **Clé** : (liste triée des graphes fusionnés, régime). **Validité** : une fermeture vaut pour **un état**
-  du magasin. Chaque validation de transaction publie un nouvel `Arc<State>` ; le dépôt (dans
-  `rusted-store`) garde une référence faible vers l'état pour lequel il a été rempli et se vide dès qu'on
-  l'interroge pour un autre. Aucune fermeture périmée ne peut donc être servie, quel que soit le chemin
-  d'écriture. Seuls ajouts à `rusted-storage`, deux méthodes d'accès : `Snapshot::shared_state`,
-  l'`Arc<State>` d'un instantané, et `TermDict::local_iri`, le nom local qu'une requête a donné à une IRI
-  (I4.7).
+  du magasin, que désigne son numéro (`Snapshot::version` : un de plus à chaque transaction validée) ; le
+  dépôt (dans `rusted-store`) ne la sert qu'à une requête qui lit cet état-là. Aucune fermeture périmée ne
+  peut donc être servie, quel que soit le chemin d'écriture. Sous le moteur de référence, le dépôt se vide à
+  chaque validation. Sous le moteur incrémental, il garde ses fermetures et tient le journal de ce que les
+  transactions changent, de quoi les mettre à jour : [I6.4](06-maintenance-incrementale.md#i64-architecture),
+  qui décrit aussi ce que `rusted-storage` y a gagné — numéros d'état, observateur des validations. La
+  version simple n'y avait ajouté que deux méthodes d'accès : `Snapshot::shared_state` et
+  `TermDict::local_iri`, le nom local qu'une requête a donné à une IRI (I4.7).
 - **Budget** : un compteur par magasin (`--entailment-memory`, 1 Gio par défaut) ; chaque fermeture y impute
-  ses octets (72 par triplet déduit) pendant sa construction et les rend à sa destruction. En cas de
+  ses octets (72 par triplet déduit) pendant sa construction et les rend à sa destruction — deux fermetures
+  successives d'un même graphe n'imputant qu'une fois ce qu'elles partagent (I6.4, « Ensembles en couches »). En cas de
   dépassement, le dépôt est vidé une fois ; si cela ne suffit pas, la requête échoue
   (`EvalError::EntailmentMemory`). La mémoire transitoire du calcul (tampon des nouveaux triplets d'un tour,
   ensemble des termes inspectés) est imputée au même compteur.
@@ -488,15 +495,18 @@ pub enum OnInconsistent { Refuse, Ignore }
 
 StoreOptions  { entailment: Entailment,                         // défaut : Simple
                 entailment_memory: u64,                         // défaut : 1 Gio
-                entailment_inconsistent: OnInconsistent, … }    // défaut : Refuse
+                entailment_inconsistent: OnInconsistent,        // défaut : Refuse
+                entailment_engine: EntailmentEngine, … }        // défaut : Incremental (I6.4, « Façade »)
 QueryOptions  { entailment: Option<Entailment>,                 // None : celui du magasin
                 entailment_inconsistent: Option<OnInconsistent>, … }
 UpdateOptions { entailment: Option<Entailment>, entailment_inconsistent: Option<OnInconsistent>, … }
 
 Store::check_consistency(&graph, entailment) -> Result<Option<String>, Error>   // Some : la contradiction
 Store::dump_entailed(out, format, graph, entailment) -> Result<(), Error>
-Store::entailment_stats() -> Vec<EntailmentStats>               // triplets déduits, tours, durée, mémoire
+Store::entailment_stats() -> Vec<EntailmentStats>               // triplets déduits, tours, durée, mémoire,
+                                                                //   mises à jour, état courant ou non
 Store::entailment_memory() -> (u64, u64)                        // octets imputés, plafond
+Store::entailment_activity() -> EntailmentActivity              // calculs complets, mises à jour, replis
 rusted_store::inference::entails(premises, conclusion, regime, &recognized) -> Verdict
 ```
 
@@ -504,6 +514,7 @@ rusted_store::inference::entails(premises, conclusion, regime, &recognized) -> V
 |---|---|
 | `rusted query --entailment rdfs …`, `rusted update --entailment rdfs …` | régime de la requête ; `--entailment-stats` affiche le coût de l'inférence |
 | `rusted serve --entailment rdfs [--entailment-memory 2G] [--entailment-inconsistent ignore]` | régime par défaut du service |
+| `rusted … --entailment-engine incremental\|reference` | moteur d'inférence : tenue à jour des triplets déduits (par défaut), ou recalcul après chaque écriture |
 | `rusted dump --entailment rdfs …` | export des triplets explicites et déduits |
 | `rusted entail [--regime rdfs] [--recognize IRI]… PRÉMISSES CONCLUSION` | « S entraîne E » entre deux fichiers |
 | `rusted entail --location RÉP --entailment rdfs --check [--graph IRI]` | cohérence d'un graphe du magasin |
@@ -588,7 +599,7 @@ rejoue les tests sous chacune et signale celles qu'aucun test ne fait échouer.
 
 | Évolution | Point d'appui dans cette version |
 |---|---|
-| **Matérialisation incrémentale** | Le moteur lit une superposition de sources : la fermeture peut devenir un index persistant ; la maintenance (semi-naïve à l'ajout ; DRed ou comptage au retrait) remplace le recalcul. La version simple reste la référence des tests. |
+| **Matérialisation incrémentale** | Le moteur lit une superposition de sources : la fermeture peut devenir un index persistant ; la maintenance remplace le recalcul. **Réalisé pour la mémoire** ([I6](06-maintenance-incrementale.md)) : semi-naïve à l'ajout ; au retrait, l'algorithme arrière/avant — ni DRed ni comptage, pour les raisons données en I6.3. La version simple reste la référence des tests. L'index persistant reste à faire. |
 | **Chaînage arrière** | La vue est interrogée motif par motif : elle peut répondre par recherche de preuves au lieu de lire une fermeture. |
 | **Réécriture de requêtes préparées et de requêtes nommées** | La jonction est au niveau du motif de base : une réécriture remplace un `Step::Triple` par une union de motifs d'après le schéma fermé. Une requête préparée (`prepare_query`) la reçoit à la préparation ; les requêtes nommées, enregistrées dans le magasin, sont une fonction nouvelle. Invalidation quand le schéma change. |
 | **Datalog, règles `CONSTRUCT`** | `Rule` est déjà un type de données ; un analyseur produit des `Rule`. Les règles `CONSTRUCT` dont le corps est un motif de base se ramènent à des `Rule` ; les autres seront évaluées par le moteur SPARQL dans la boucle de point fixe. La stratification (négation) est à prévoir. |

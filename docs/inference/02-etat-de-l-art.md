@@ -1,6 +1,6 @@
 # I2. Inférence RDFS — état de l'art
 
-> Chantier « inférence », document 2/5. Les textes qui font foi, les résultats sur lesquels la version simple
+> Chantier « inférence », document 2/6. Les textes qui font foi, les résultats sur lesquels la version simple
 > s'appuie, les techniques que la version optimisée emploiera, et ce que les chantiers annoncés (Datalog,
 > OWL 2, SWRL, règles `CONSTRUCT`) imposent dès maintenant à l'architecture.
 
@@ -118,7 +118,9 @@ Les deux contre-exemples ci-dessus sont des tests du projet : ils doivent sépar
 | Hybride | Fermer le schéma (hiérarchies, domaines), récrire ou chaîner sur les instances. | Bon compromis pour RDFS, où le schéma est petit. | Deux mécanismes à garder cohérents. |
 
 La version simple est la première ligne. Les suivantes sont la matière de la version optimisée ; chacune
-sera comparée, triplet pour triplet et réponse pour réponse, à la version simple.
+est comparée, triplet pour triplet et réponse pour réponse, à la version simple. La saturation semi-naïve et
+la maintenance d'une matérialisation en mémoire sont réalisées : leur état de l'art — comptage, DRed,
+algorithme arrière/avant — est en [I6.3](06-maintenance-incrementale.md#i63-état-de-lart--tenir-à-jour-une-matérialisation).
 
 Parmi les magasins connus : Apache Jena offre des raisonneurs RDFS à base de règles, avant, arrière ou
 hybrides ; Eclipse RDF4J un inférenceur RDFS par matérialisation ; GraphDB matérialise selon des jeux de

@@ -1,6 +1,6 @@
 # I3. Inférence RDFS — contraintes techniques
 
-> Chantier « inférence », document 3/5. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
+> Chantier « inférence », document 3/6. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
 > doit tenir : contraintes héritées, compatibilité, objectifs, limites assumées, moyens de vérification. Les
 > contraintes générales du projet restent celles de [`03-contraintes-techniques.md`](../03-contraintes-techniques.md).
 
@@ -83,6 +83,7 @@
 | CI-V6 | Mutations (CA-INF-06) | Que les tests voient chaque règle, chaque axiome, chaque condition de réponse. |
 | CI-V7 | Exemples des normes | Les exemples de *Entailment Regimes* (§ 1.2, 3.1, 3.2, 3.4, 3.5, 9, 10) sont des tests, à la lettre. |
 | CI-V8 | Banc avant/après | CI-C1. |
+| CI-V9 | La version simple comme oracle ([I6.6](06-maintenance-incrementale.md#i66-vérification)) | Que la version optimisée rend ce que rend la version simple : mêmes triplets, mêmes réponses, mêmes refus, à chaque état d'un magasin que l'on modifie. |
 
 Les graphes aléatoires sont tirés sur un petit vocabulaire (quelques classes, propriétés, individus,
 littéraux, nœuds anonymes, plus le vocabulaire RDFS lui-même, y compris en sujet et en objet), pour que les
