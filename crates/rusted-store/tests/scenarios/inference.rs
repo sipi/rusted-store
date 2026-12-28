@@ -639,6 +639,9 @@ fn query_blank_nodes_and_multiplicity() {
 /// magasin reste utilisable.
 #[test]
 fn the_memory_of_entailed_triples_is_capped() {
+    // CI-L1 : sans réglage, le plafond est de 1 Gio.
+    assert_eq!(StoreOptions::default().entailment_memory, 1 << 30);
+    assert_eq!(store_with("").entailment_memory(), (0, 1 << 30));
     let data: String = (0..400).map(|i| format!("ex:s{i} ex:p ex:o{i} .\n")).collect();
     let options = StoreOptions { entailment_memory: 20_000, ..StoreOptions::default() };
     let store = store_with_options(&data, options);
@@ -678,6 +681,50 @@ fn the_deadline_covers_the_computation() {
     // Sans échéance, le calcul aboutit et sa fermeture est gardée.
     assert!(ask(&store, Entailment::Rdfs, "ASK { ex:c0 rdfs:subClassOf ex:c40 }"));
     assert!(store.entailment_memory().0 > 100 * kept);
+}
+
+/// CI-P1 : le calcul des triplets déduits se fait dans le fil de la requête qui les
+/// demande, sur l'état qu'elle lit. Pendant qu'il dure, les écritures sont validées et
+/// les autres lectures répondent — sans inférence, et sous inférence pour un graphe dont
+/// les triplets déduits sont déjà tenus.
+#[test]
+fn a_computation_holds_up_neither_writers_nor_readers() {
+    // Une chaîne de 300 classes : 45 000 triplets de sous-classe à déduire, ce qui prend
+    // des centaines de fois le temps des écritures et des lectures faites entre-temps.
+    const CLASSES: usize = 300;
+    const ROUNDS: usize = 8;
+    let chain: String = (0..CLASSES).map(|i| format!("ex:c{i} rdfs:subClassOf ex:c{} .\n", i + 1)).collect();
+    let store = store_with(&chain);
+    load(&store, "ex:x ex:p ex:y .", Some("http://example.org/petit"));
+    let small = "SELECT ?t WHERE { GRAPH ex:petit { ex:p rdf:type ?t } }";
+    let warm = rows(&store, Entailment::Rdfs, small);
+    assert_eq!(warm, ["rdf:Property", "rdfs:Resource"]);
+    let held = store.entailment_memory().0;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let computing = scope.spawn(|| {
+            let found = count(&store, Entailment::Rdfs, "ex:c0 rdfs:subClassOf ?d");
+            done.store(true, Ordering::Release);
+            found
+        });
+        // Le calcul a commencé quand sa part du plafond de mémoire grandit.
+        while store.entailment_memory().0 < held + (1 << 20) {
+            assert!(!done.load(Ordering::Acquire), "calcul terminé avant d'avoir été observé");
+            std::thread::yield_now();
+        }
+        for round in 0..ROUNDS {
+            store.update(&format!("{PREFIXES}INSERT DATA {{ ex:w{round} ex:q ex:o . GRAPH ex:petit {{ ex:w{round} ex:q ex:o }} }}")).unwrap();
+            assert_eq!(count(&store, Entailment::Simple, "?s ex:q ?o"), round + 1);
+            assert_eq!(rows(&store, Entailment::Rdfs, small), warm);
+            assert_eq!(count(&store, Entailment::Rdfs, "GRAPH ex:petit { ?s ex:q ?o }"), round + 1);
+        }
+        // Tout cela a abouti pendant le calcul : il n'a rien retenu.
+        assert!(!done.load(Ordering::Acquire), "le calcul a fini avant les écritures et les lectures qu'il ne devait pas retenir");
+        // Lui-même répond sur l'état qu'il lisait : c0, sous-classe d'elle-même, des 300
+        // autres, et de rdfs:Resource.
+        assert_eq!(computing.join().unwrap(), CLASSES + 2);
+    });
+    assert!(done.load(Ordering::Acquire));
 }
 
 /// CI-P2 : des requêtes qui demandent ensemble, sur le même état, des triplets déduits

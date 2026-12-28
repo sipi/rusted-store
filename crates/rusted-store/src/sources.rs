@@ -275,4 +275,13 @@ mod tests {
         listed.sort();
         assert_eq!(listed, reached);
     }
+
+    /// CI-C4 : le moteur de règles ne connaît ni SPARQL ni le stockage, et le stockage
+    /// ne connaît pas l'inférence — leurs manifestes ne nomment que ce qui est sous eux.
+    #[test]
+    fn the_rule_engine_and_the_storage_ignore_each_other() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+        assert_eq!(workspace_dependencies(&crates.join("rusted-inference/Cargo.toml")), ["rusted-model", "rusted-io"]);
+        assert_eq!(workspace_dependencies(&crates.join("rusted-storage/Cargo.toml")), ["rusted-model"]);
+    }
 }
