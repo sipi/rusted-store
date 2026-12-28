@@ -1,6 +1,6 @@
 # Campagne de mutations de l'inférence
 
-254 mutations, 254 détectées, 0 survivantes.
+265 mutations, 265 détectées, 0 survivantes.
 
 | Mutation | Détectée par |
 |---|---|
@@ -151,30 +151,30 @@
 | `table:rdfs:seed-drop:w.resource\|Type\|Resource` | tests unitaires |
 | `table:rdfs:seed-drop:w.proposition\|Type\|Proposition` | tests unitaires |
 | `table:rhodf:rule-drop:2a` | tests unitaires |
-| `table:rhodf:constant-swap:2a` | propriétés |
-| `table:rhodf:head-reverse:2a` | propriétés |
+| `table:rhodf:constant-swap:2a` | jonction SPARQL |
+| `table:rhodf:head-reverse:2a` | jonction SPARQL |
 | `table:rhodf:rule-drop:2b` | tests unitaires |
 | `table:rhodf:premise-drop:2b:1` | tests unitaires |
 | `table:rhodf:constant-swap:2b` | tests unitaires |
 | `table:rhodf:head-reverse:2b` | jonction SPARQL |
 | `table:rhodf:rule-drop:3a` | tests unitaires |
-| `table:rhodf:constant-swap:3a` | propriétés |
+| `table:rhodf:constant-swap:3a` | jonction SPARQL |
 | `table:rhodf:head-reverse:3a` | jonction SPARQL |
 | `table:rhodf:rule-drop:3b` | tests unitaires |
 | `table:rhodf:constant-swap:3b` | tests unitaires |
 | `table:rhodf:head-reverse:3b` | jonction SPARQL |
 | `table:rhodf:rule-drop:4a` | tests unitaires |
-| `table:rhodf:constant-swap:4a` | propriétés |
+| `table:rhodf:constant-swap:4a` | jonction SPARQL |
 | `table:rhodf:head-reverse:4a` | jonction SPARQL |
 | `table:rhodf:rule-drop:4b` | tests unitaires |
 | `table:rhodf:constant-swap:4b` | jonction SPARQL |
-| `table:rhodf:head-reverse:4b` | propriétés |
+| `table:rhodf:head-reverse:4b` | jonction SPARQL |
 | `table:rhodf:rule-drop:5a` | tests unitaires |
 | `table:rhodf:premise-drop:5a:1` | tests unitaires |
 | `table:rhodf:constant-swap:5a` | tests unitaires |
 | `table:rhodf:head-reverse:5a` | tests unitaires |
 | `table:rhodf:rule-drop:5b` | tests unitaires |
-| `table:rhodf:premise-drop:5b:1` | propriétés |
+| `table:rhodf:premise-drop:5b:1` | jonction SPARQL |
 | `table:rhodf:constant-swap:5b` | tests unitaires |
 | `table:rhodf:head-reverse:5b` | tests unitaires |
 | `table:rhodf:rule-drop:6a` | tests unitaires |
@@ -194,7 +194,7 @@
 | `table:rhodf:rule-drop:7b-dom` | tests unitaires |
 | `table:rhodf:constant-swap:7b-dom` | jonction SPARQL |
 | `table:rhodf:rule-drop:7b-range` | tests unitaires |
-| `table:rhodf:constant-swap:7b-range` | propriétés |
+| `table:rhodf:constant-swap:7b-range` | jonction SPARQL |
 | `table:rhodf:rule-drop:7b-type` | tests unitaires |
 | `table:rhodf:constant-swap:7b-type` | jonction SPARQL |
 | `table:rhodf:seed-drop:SubPropertyOf\|SubPropertyOf\|SubPropertyOf` | tests unitaires |
@@ -258,3 +258,14 @@
 | `maintain:stated-axiom-lost` | tests unitaires |
 | `maintain:axioms-not-withdrawn` | tests unitaires |
 | `maintain:axioms-not-added` | tests unitaires |
+| `save:always` | dépôt des fermetures |
+| `save:never` | dépôt des fermetures |
+| `save:not-at-checkpoint` | dépôt des fermetures |
+| `save:lineage-not-checked` | scénarios |
+| `save:later-file-replaced` | dépôt des fermetures |
+| `save:key-not-checked` | scénarios |
+| `save:theory-not-checked` | jonction SPARQL |
+| `save:position-not-checked` | dépôt des fermetures |
+| `save:journal-not-replayed` | dépôt des fermetures |
+| `save:checksum-not-checked` | scénarios |
+| `save:after-failed-read` | dépôt des fermetures |

@@ -1,6 +1,6 @@
 # I2. Inférence RDFS — état de l'art
 
-> Chantier « inférence », document 2/6. Les textes qui font foi, les résultats sur lesquels la version simple
+> Chantier « inférence », document 2/7. Les textes qui font foi, les résultats sur lesquels la version simple
 > s'appuie, les techniques que la version optimisée emploiera, et ce que les chantiers annoncés (Datalog,
 > OWL 2, SWRL, règles `CONSTRUCT`) imposent dès maintenant à l'architecture.
 

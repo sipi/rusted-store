@@ -1,6 +1,6 @@
 # I1. Inférence RDFS — spécifications fonctionnelles
 
-> Chantier « inférence », document 1/6. Il dit **ce que** le magasin doit savoir déduire, pour qui, et à
+> Chantier « inférence », document 1/7. Il dit **ce que** le magasin doit savoir déduire, pour qui, et à
 > quelles conditions le chantier est accepté. L'état de l'art est en [I2](02-etat-de-l-art.md), les
 > contraintes en [I3](03-contraintes-techniques.md), l'architecture en
 > [I4](04-architecture-et-specifications-techniques.md), le plan et les mesures en [I5](05-planification.md).
@@ -113,7 +113,7 @@ La norme laisse ce comportement au système, à charge pour lui de le documenter
 
 | Id | Exigence |
 |---|---|
-| EF-INF-MAJ-01 | Les triplets déduits **ne sont jamais stockés**. Les mises à jour (SPARQL Update, Graph Store, chargements) ne modifient que les triplets explicites. |
+| EF-INF-MAJ-01 | Les triplets déduits **ne sont jamais stockés** parmi les données. Les mises à jour (SPARQL Update, Graph Store, chargements) ne modifient que les triplets explicites. (Depuis la deuxième étape de la version optimisée, un magasin durable en garde une copie à côté de ses données, pour ne pas les recalculer au redémarrage — [I7](07-sauvegarde-des-triplets-deduits.md) ; cette copie se supprime sans rien perdre.) |
 | EF-INF-MAJ-02 | Après toute modification — données ou schéma, ajout ou retrait —, les réponses sont exactement celles du nouveau contenu. |
 | EF-INF-MAJ-03 | La clause `WHERE` d'une mise à jour est évaluée sous le régime en vigueur : elle voit les triplets déduits. `INSERT` peut donc écrire, comme triplets explicites, des conséquences du graphe. |
 | EF-INF-MAJ-04 | Supprimer un triplet seulement déduit est sans effet. Supprimer un triplet explicite qui reste déductible le laisse visible aux requêtes sous inférence. |
@@ -147,8 +147,8 @@ La norme laisse ce comportement au système, à charge pour lui de le documenter
 |---|---|
 | EF-INF-LIM-01 | **Complétude garantie** pour `rdf`, `rdfs` et `rhodf` sur des graphes sans terme-triplet. Pour les termes-triplets, *RDF 1.2 Semantics* ne fait que « postuler » la complétude de ses règles : le système les applique, les tests du W3C passent, mais aucun théorème ne couvre ce cas. Une lacune est connue, hors des requêtes : le test « S entraîne E » ne conclut pas quand E contient un nœud anonyme *dans* un terme-triplet que S ne mentionne pas. |
 | EF-INF-LIM-02 | **Régime `d`** : correct, et complet pour les cas énumérés en [I4.5](04-architecture-et-specifications-techniques.md#i45-types-de-données). Il n'existe pas de procédure générale ; en particulier les raisonnements par cas sur un type fini (« une ressource booléenne vaut vrai ou faux ») ne sont pas faits. |
-| EF-INF-LIM-03 | Version simple : les triplets déduits sont **recalculés** après chaque modification, puis gardés jusqu'à la suivante ; le premier appel qui suit une modification paie le calcul. **Révisée par la première étape de la version optimisée** ([I6](06-maintenance-incrementale.md)) : ils sont désormais **tenus à jour** à partir de ce que chaque modification change, tant que le processus vit ; la version simple reste disponible comme moteur de référence (`--entailment-engine reference`). |
-| EF-INF-LIM-04 | Les triplets déduits tiennent **en mémoire**, sous un plafond réglable (`--entailment-memory`). Au-delà, la requête échoue avec un message explicite — y compris en mode disque, dont la mémoire reste ainsi bornée. |
+| EF-INF-LIM-03 | Version simple : les triplets déduits sont **recalculés** après chaque modification, puis gardés jusqu'à la suivante ; le premier appel qui suit une modification paie le calcul. **Révisée par la première étape de la version optimisée** ([I6](06-maintenance-incrementale.md)) : ils sont désormais **tenus à jour** à partir de ce que chaque modification change, tant que le processus vit ; la version simple reste disponible comme moteur de référence (`--entailment-engine reference`). **Révisée de nouveau par la deuxième étape** ([I7](07-sauvegarde-des-triplets-deduits.md)) : dans un magasin durable, ils sont en outre **sauvegardés**, et relus après un redémarrage au lieu d'être recalculés. |
+| EF-INF-LIM-04 | Les triplets déduits tiennent **en mémoire**, sous un plafond réglable (`--entailment-memory`). Au-delà, la requête échoue avec un message explicite — y compris en mode disque, dont la mémoire reste ainsi bornée. Leur sauvegarde ([I7](07-sauvegarde-des-triplets-deduits.md)) n'y change rien : un fichier est relu en entier, en mémoire. |
 | EF-INF-LIM-05 | Le régime `d` ne garde rien d'une requête à l'autre : il recalcule à chaque fois. Ses réponses portent des littéraux canoniques, alors que les chemins `*`, `+`, `?`, `\|`, `!`, `DESCRIBE` et les gabarits `DELETE` portent sur les littéraux tels qu'ils sont écrits. |
 
 ## I1.3 Hors périmètre de cette livraison
