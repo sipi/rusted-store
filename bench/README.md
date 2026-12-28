@@ -305,19 +305,43 @@ simultanée. Code de retour : 0 si toutes les bornes sont tenues, 1 sinon, 2 si 
 de dix fois le budget. Linux seulement. Des rapports sont versionnés dans
 [`docs/disque/mesures/`](../docs/disque/mesures/).
 
-**Comparaison de deux exécutables** (`compare_bench.py`). Lance tour à tour deux exécutables `rusted`
-sur `rusted bench`, plusieurs fois, et compare les médianes de chaque mesure ; sert à vérifier qu'un
-changement ne dégrade pas les performances (objectif CD-11 du mode disque : le mode mémoire ne perd pas
-plus de 10 % à l'ajout du mode disque) :
+**Comparaison de deux exécutables** (`compare_bench.py`). Lance deux exécutables `rusted` sur
+`rusted bench`, plusieurs fois, par paires — l'un juste après l'autre, dans un ordre alterné — ; sert à
+vérifier qu'un changement ne dégrade pas les performances (objectif CD-11 du mode disque : le mode mémoire
+ne perd pas plus de 10 % à l'ajout du mode disque) :
 
 ```sh
-python3 bench/compare_bench.py avant/rusted apres/rusted --runs 15
-python3 bench/compare_bench.py avant/rusted apres/rusted --runs 7 -- --storage disk
+python3 bench/compare_bench.py avant/rusted apres/rusted
+python3 bench/compare_bench.py avant/rusted apres/rusted --runs 25 -- --storage disk
 ```
 
-Code de retour : 1 si une mesure porteuse d'un objectif se dégrade de plus du seuil (`--threshold`,
-10 % par défaut). Sur une machine partagée, une seule exécution ne dit rien : le débit du parcours
-brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise au point.
+Chaque mesure est donnée par sa médiane et son étendue, de chaque côté. L'écart est jugé paire par
+paire : chaque paire d'exécutions donne un rapport de coût, temps après sur temps avant (un débit est
+ramené à un temps) ; le tableau donne la médiane de ces rapports et son intervalle de confiance à 95 %,
+tiré des statistiques d'ordre — il ne suppose rien de la forme du bruit, et son niveau est exact.
+
+Le verdict porte sur l'intervalle, non sur la médiane : sur une machine partagée, une médiane franchit
+un seuil par hasard — une comparaison sur quatre l'a fait pendant la mise au point de la sauvegarde des
+triplets déduits ([mesures](../docs/inference/mesures/sans-inference-sauvegarde.md)), et le débit du
+parcours brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant celle du mode disque. Une
+mesure porteuse d'un objectif est :
+
+- **dégradée** si tout l'intervalle est au-delà du seuil (`--threshold`, 10 % par défaut) ;
+- **non départagée** si l'intervalle contient le seuil — ces exécutions ne disent ni qu'elle le
+  franchit, ni qu'elle le tient ; c'est aussi le verdict sous six exécutions, où aucun intervalle
+  n'atteint 95 % ;
+- tenue sinon.
+
+Sous le tableau vient l'**écart d'ensemble** : la moyenne géométrique des rapports de coût de toutes les
+mesures de temps, prise paire par paire, avec le même intervalle. Elle est « dans le bruit » si
+l'intervalle contient 1. Le bruit propre à chaque mesure s'y compense : elle départage des écarts de
+quelques pour cent qu'aucune mesure ne départage seule.
+
+Code de retour : 1 si une mesure porteuse d'un objectif est dégradée ; sinon 2 si l'une d'elles n'est pas
+départagée — reprendre alors avec davantage d'exécutions (`--runs`, 15 par défaut) ; sinon 0. L'écart
+d'ensemble n'entre pas dans le code de retour : à cent exécutions il établit un écart d'un pour cent, que
+le seul déplacement du code machine d'une construction à l'autre suffit à produire — il est à lire, non à
+faire échouer une comparaison. Les essais du verdict sont dans `test_compare_bench.py`.
 
 ## Mesurer l'inférence
 
