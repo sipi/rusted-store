@@ -58,10 +58,11 @@ junction=$(executable entailment test)
 properties=$(executable properties test)
 w3c=$(executable w3c test)
 checks=$(executable inference_checks test)
+store_unit=$(executable rusted_store lib)
 scenarios=$(executable store test)
 server=$(executable server test)
 cli=$(executable cli test)
-for binary in "$unit" "$junction_unit" "$junction" "$properties" "$w3c" "$checks" "$scenarios" "$server" "$cli"; do
+for binary in "$unit" "$junction_unit" "$junction" "$properties" "$w3c" "$checks" "$store_unit" "$scenarios" "$server" "$cli"; do
     if [ -z "$binary" ] || [ ! -x "$binary" ]; then
         echo "exécutable de test introuvable" >&2
         exit 2
@@ -93,9 +94,10 @@ battery() {
 run_batteries() {
     battery "tests unitaires" "$unit" -q || return
     battery "jonction SPARQL" "$junction_unit" -q entailment:: || return
-    battery "jonction SPARQL" "$junction" -q || return
+    RUSTED_INFERENCE_CASES=20 battery "jonction SPARQL" "$junction" -q || return
     battery "suites du W3C" "$w3c" -q || return
     RUSTED_INFERENCE_CASES=40 battery "propriétés" "$properties" -q || return
+    battery "dépôt des fermetures" "$store_unit" -q || return
     battery "scénarios" "$scenarios" -q inference || return
     RUSTED_INFERENCE_CASES=20 battery "contrôles croisés" "$checks" -q || return
     battery "serveur" "$server" -q entailment || return
