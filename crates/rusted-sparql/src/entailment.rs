@@ -1406,10 +1406,17 @@ impl Closure {
 }
 
 /// Format de l'image d'une fermeture ([`Closure::write`]).
+///
+/// **À augmenter à chaque changement de ce que l'image contient ou de ce que le moteur
+/// déduit** — une règle corrigée, un calcul corrigé, un champ ajouté. Une image écrite
+/// avant le changement serait sinon relue par le code d'après, avec des triplets qu'il
+/// ne déduirait plus : l'empreinte de la théorie ne voit que les tables de règles, et le
+/// numéro de version ([`SOFTWARE`]) ne change pas d'un commit à l'autre. L'essai
+/// `the_image_of_a_known_closure_is_pinned` rappelle cette règle à qui l'oublierait.
 const IMAGE_FORMAT: u64 = 1;
-/// Version du logiciel : une image écrite par une autre version n'est pas relue. Ce
-/// qu'elle contient dépend de la façon dont les fermetures sont calculées, qu'une
-/// version peut corriger.
+/// Version du logiciel — celle du paquet : une image écrite par une autre version
+/// n'est pas relue. Ce qu'elle contient dépend de la façon dont les fermetures sont
+/// calculées, qu'une version peut corriger.
 const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
 /// Octets des tampons d'écriture et de lecture des triplets d'une image.
 const IMAGE_BUFFER: usize = 1 << 16;
@@ -2297,6 +2304,41 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
     /// déduits, un `rdf:_n` et ses axiomes, un triplet de la base énoncé explicitement.
     const SAMPLE: &str = "INSERT DATA { :C rdfs:subClassOf :D . :p rdfs:domain :C ; rdfs:range :E . :q rdfs:subPropertyOf :p .
         :a rdf:type :C . :b :q :c . :s rdf:_1 :o ; :r \"texte\" . rdf:type rdf:type rdf:Property }";
+
+    /// L'image d'une fermeture connue, octet pour octet — hors la version du logiciel et
+    /// l'empreinte de la théorie, que d'autres essais couvrent.
+    ///
+    /// Si cet essai échoue, ce que le moteur déduit du graphe d'essai, ou la façon dont
+    /// l'image l'écrit, a changé : les fichiers écrits jusqu'ici ne valent plus pour le
+    /// code d'aujourd'hui. Augmenter `IMAGE_FORMAT`, puis seulement mettre à jour les
+    /// valeurs attendues. (Il ne voit pas tout : un changement sans effet sur ce graphe
+    /// lui échappe.)
+    #[test]
+    fn the_image_of_a_known_closure_is_pinned() {
+        // Régime, nombre de triplets déduits, CRC-32 de l'image hors les deux champs écartés.
+        let pinned: [(Entailment, usize, u32); 3] =
+            [(Entailment::Rdf, 8, 4_197_607_184), (Entailment::Rdfs, 42, 3_148_226_374), (Entailment::RhoDf, 13, 2_281_707_859)];
+        let mut found = Vec::new();
+        for (regime, _, _) in pinned {
+            let storage = rusted_storage::Storage::new();
+            write(&storage, SAMPLE);
+            let options = EntailmentOptions { regime, ..EntailmentOptions::default() };
+            let closure = built(&storage, &options).unwrap();
+            let bytes = image(&closure);
+            // Format ; version du logiciel (longueur, texte) ; régime ; empreinte ; le reste.
+            let version = 8..16 + SOFTWARE.len();
+            assert_eq!(&bytes[16..version.end], SOFTWARE.as_bytes());
+            let fingerprint = version.end + 8..version.end + 16;
+            assert_eq!(bytes[fingerprint.clone()], closure.base.fingerprint.to_le_bytes());
+            let kept = [&bytes[..version.start], &bytes[version.end..fingerprint.start], &bytes[fingerprint.end..]].concat();
+            found.push((regime, closure.derived.len(), rusted_storage::persist::crc32(&kept)));
+        }
+        assert_eq!(IMAGE_FORMAT, 1, "format changé : les valeurs attendues ci-dessous sont à reprendre");
+        assert_eq!(
+            found, pinned,
+            "l'image d'une fermeture connue a changé : augmenter IMAGE_FORMAT si ce qui est déduit ou écrit a changé, puis reprendre ces valeurs"
+        );
+    }
 
     /// Une fermeture relue de son image est celle qui a été écrite : mêmes triplets
     /// déduits, même état propre, mêmes mesures — et elle se met à jour comme elle.
