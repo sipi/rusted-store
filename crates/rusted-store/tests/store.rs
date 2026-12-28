@@ -19,5 +19,15 @@ fn fresh_with(options: StoreOptions) -> Fresh {
 
 /// Magasin durable du répertoire `path`.
 fn open(path: &Path) -> Result<Store, Error> {
-    Store::open_with(path, StoreOptions { sync: false, storage: Some(MODE), ..StoreOptions::default() })
+    open_with(path, StoreOptions::default())
+}
+
+fn open_with(path: &Path, options: StoreOptions) -> Result<Store, Error> {
+    Store::open_with(path, StoreOptions { sync: false, storage: Some(MODE), ..options })
+}
+
+/// Magasin durable du répertoire `path`, sous les réglages de stockage de l'exécutable :
+/// en mode mémoire, ce sont ceux de tous les scénarios.
+fn open_standard(path: &Path, options: StoreOptions) -> Result<Store, Error> {
+    open_with(path, options)
 }

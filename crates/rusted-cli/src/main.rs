@@ -72,6 +72,25 @@ Inférence (« rusted help entailment ») :
                              face à un graphe incohérent : refuse (par défaut) ou ignore
   --entailment-engine <moteur>
                              incremental (par défaut) ou reference
+  --entailment-save <on|off> garde les triplets déduits sur disque, dans le dossier du
+                             magasin, pour le redémarrage suivant (défaut : on)
+"
+    };
+}
+
+/// Options d'inférence des commandes qui tronquent le journal du magasin : les triplets
+/// déduits sauvegardés doivent le traverser.
+macro_rules! saved_entailment_options_help {
+    () => {
+        "
+Triplets déduits sauvegardés (« rusted help entailment ») : ils sont relus avant
+l'opération et réécrits après, pour rester utilisables au redémarrage suivant.
+  --entailment-memory <octets>
+                             plafond de la mémoire des triplets déduits (défaut : 1G) ;
+                             ceux qui n'y tiennent pas seront recalculés à la première
+                             requête qui les demandera
+  --entailment-save <on|off> off : ils ne sont ni relus ni réécrits, et seront
+                             recalculés (défaut : on)
 "
     };
 }
@@ -115,13 +134,27 @@ Options des commandes query, update, dump et serve :
                              chaque modification, par l'algorithme le plus simple — les
                              réponses sont les mêmes, plus lentement ; c'est le moyen de
                              comparer les deux.
+  --entailment-save <on|off>
+                             « on » (par défaut) : les triplets déduits d'un magasin
+                             durable sont sauvegardés dans son dossier, et relus après
+                             un redémarrage au lieu d'être recalculés. « off » : rien
+                             n'est écrit ni relu. Sans effet sous le moteur
+                             « reference », qui ne garde rien.
 
 L'inférence s'applique graphe par graphe : le graphe par défaut et chaque graphe nommé
-sont complétés séparément ; plusieurs clauses FROM se fusionnent d'abord. Les triplets
-déduits ne sont jamais stockés : ils sont calculés à la première requête qui les
-demande, gardés en mémoire, puis tenus à jour au fil des modifications tant que le
-processus vit. Les chemins de propriétés *, +, ?, | et ! parcourent les triplets
-explicites.
+sont complétés séparément ; plusieurs clauses FROM se fusionnent d'abord. Les chemins de
+propriétés *, +, ?, | et ! parcourent les triplets explicites.
+
+Les triplets déduits ne font pas partie des données : ils sont calculés à la première
+requête qui les demande, gardés en mémoire, puis tenus à jour au fil des modifications.
+Dans un magasin durable (--location), ils sont en outre sauvegardés dans le dossier du
+magasin (fichiers closure-*.bin) : à la fin de la requête qui les a calculés, puis à
+chaque point de contrôle. Après un redémarrage, ils sont relus au lieu d'être
+recalculés — par « rusted serve » avant d'écouter, par les autres commandes à la
+première requête qui les demande — et mis à jour de ce que le journal du magasin
+rapporte depuis leur écriture. Un fichier abîmé, ou que le journal ne relie plus à
+l'état du magasin, est écarté : les triplets déduits sont alors recalculés. Supprimer
+ces fichiers ne perd aucune donnée.
 
   rusted query --location dossier --entailment rdfs 'SELECT ?x { ?x a <http://e/Agent> }'
   rusted dump --location dossier --entailment rdfs --default-graph
@@ -294,7 +327,7 @@ Usage : rusted checkpoint --location <dossier> [options]
 Écrit un point de contrôle : le journal des transactions repart de zéro et la
 prochaine ouverture n'a plus à le rejouer. En mode disk, tout ce que seul le journal
 protégeait est écrit dans les fichiers d'index.
-", storage_options_help!()),
+", saved_entailment_options_help!(), storage_options_help!()),
         "optimize" => concat!("\
 Usage : rusted optimize --location <dossier> [options]
 
@@ -304,7 +337,7 @@ la réécriture, elle demande autant d'espace disque libre qu'elles en occupent.
 
 Sans objet pour un magasin en mode memory, dont les index sont reconstruits à chaque
 ouverture : la commande le signale et ne fait rien.
-", storage_options_help!()),
+", saved_entailment_options_help!(), storage_options_help!()),
         "bench" => bench::HELP,
         _ => return None,
     })
@@ -512,7 +545,8 @@ fn memory_limit(arguments: &Arguments) -> Result<Option<Option<u64>>, Failure> {
 const STORAGE_OPTIONS: [&str; 2] = ["storage", "storage-memory"];
 
 /// Options d'inférence des commandes qui interrogent un magasin.
-const ENTAILMENT_OPTIONS: [&str; 4] = ["entailment", "entailment-memory", "entailment-inconsistent", "entailment-engine"];
+const ENTAILMENT_OPTIONS: [&str; 5] =
+    ["entailment", "entailment-memory", "entailment-inconsistent", "entailment-engine", "entailment-save"];
 
 /// Options à valeur d'une commande qui interroge un magasin : les siennes, celles de
 /// l'inférence, celles du stockage.
@@ -538,6 +572,8 @@ struct EntailmentSettings {
     inconsistent: Option<OnInconsistent>,
     /// `--entailment-engine`.
     engine: Option<EntailmentEngine>,
+    /// `--entailment-save`.
+    save: Option<bool>,
 }
 
 /// Réglages d'inférence demandés : chacun vaut `None` si son option est absente.
@@ -563,7 +599,13 @@ fn entailment_options(arguments: &Arguments) -> Result<EntailmentSettings, Failu
             None => return usage(format!("valeur invalide pour --entailment-engine : {name} (incremental ou reference)")),
         },
     };
-    Ok(EntailmentSettings { regime, memory, inconsistent, engine })
+    let save = match arguments.value("entailment-save")? {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return usage(format!("valeur invalide pour --entailment-save : {other} (on ou off)")),
+    };
+    Ok(EntailmentSettings { regime, memory, inconsistent, engine, save })
 }
 
 /// Options à valeur d'une commande : les siennes, puis celles du stockage.
@@ -613,6 +655,7 @@ fn open_store(arguments: &Arguments, need_location: bool) -> Result<Store, Failu
         entailment_memory: entailment.memory.unwrap_or(defaults.entailment_memory),
         entailment_inconsistent: entailment.inconsistent.unwrap_or(defaults.entailment_inconsistent),
         entailment_engine: entailment.engine.unwrap_or(defaults.entailment_engine),
+        entailment_save: entailment.save.unwrap_or(defaults.entailment_save),
         ..defaults
     };
     let data: Vec<&str> = arguments.values("data").collect();
@@ -781,14 +824,19 @@ fn query(raw: &[String]) -> Result<(), Failure> {
     if arguments.flag("entailment-stats") {
         for stats in store.entailment_stats() {
             let graphs: Vec<String> = stats.graphs.iter().map(ToString::to_string).collect();
+            // Une fermeture relue du disque n'a rien calculé : ni tours, ni point fixe.
+            let cost = if stats.reloaded {
+                format!("relus du disque en {:.3} s", stats.duration.as_secs_f64())
+            } else {
+                format!("{} tours, {:.3} s", stats.rounds, stats.duration.as_secs_f64())
+            };
             eprintln!(
-                "inférence {} sur {} : {} triplets déduits, plus {} de la base du régime ; {} tours, {:.3} s, {}",
+                "inférence {} sur {} : {} triplets déduits, plus {} de la base du régime ; {}, {}",
                 stats.regime,
                 if graphs.is_empty() { "un graphe vide".to_owned() } else { graphs.join(" + ").replace("DEFAULT", "le graphe par défaut") },
                 stats.derived,
                 stats.base,
-                stats.rounds,
-                stats.duration.as_secs_f64(),
+                cost,
                 mebibytes(stats.bytes)
             );
         }
@@ -976,6 +1024,12 @@ fn serve(raw: &[String]) -> Result<(), Failure> {
     }
     let bind = arguments.value("bind")?.unwrap_or("127.0.0.1:7878");
     let store = open_store(&arguments, false)?;
+    // Les triplets déduits sauvegardés sont relus avant d'écouter : la première requête
+    // sous inférence n'attend pas leur lecture.
+    let reloading = Instant::now();
+    let reloaded = store.reload_entailments();
+    let reloading = reloading.elapsed();
+    let reloaded_triples: usize = store.entailment_stats().iter().map(|closure| closure.derived).sum();
     let stats = store.stats();
     let server = match Server::bind(store, bind, options.clone()) {
         Ok(server) => server,
@@ -996,6 +1050,13 @@ fn serve(raw: &[String]) -> Result<(), Failure> {
         },
         if options.read_only { ", lecture seule" } else { "" },
     );
+    if reloaded > 0 {
+        let plural = if reloaded > 1 { "s" } else { "" };
+        eprintln!(
+            "triplets déduits relus du disque : {reloaded_triples}, pour {reloaded} graphe{plural} complété{plural}, en {:.3} s",
+            reloading.as_secs_f64()
+        );
+    }
     eprintln!("écoute sur http://{address}/ — points d'accès : /sparql, /query, /update, /store");
     server.run()?;
     Ok(())
@@ -1113,19 +1174,42 @@ fn stats(raw: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Options à valeur des commandes qui tronquent le journal du magasin.
+const MAINTENANCE_OPTIONS: [&str; 3] = ["location", "entailment-memory", "entailment-save"];
+
+/// Dit ce qu'une opération qui tronque le journal a fait des triplets déduits
+/// sauvegardés : ceux qu'elle a relus, ceux qu'elle a réécrits.
+fn report_saved_entailments(store: &Store) {
+    let activity = store.entailment_activity();
+    if activity.reloaded == 0 && activity.saved == 0 {
+        return;
+    }
+    let plural = |count: u64| if count > 1 { "s" } else { "" };
+    eprintln!(
+        "triplets déduits sauvegardés : {} graphe{} complété{} relu{}, {} réécrit{}",
+        activity.reloaded,
+        plural(activity.reloaded),
+        plural(activity.reloaded),
+        plural(activity.reloaded),
+        activity.saved,
+        plural(activity.saved),
+    );
+}
+
 fn checkpoint(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &with_storage_options(&["location"]), &[])?;
+    let arguments = Arguments::parse(raw, &with_storage_options(&MAINTENANCE_OPTIONS), &[])?;
     arguments.no_positional()?;
     arguments.required("location")?;
     let store = open_store(&arguments, true)?;
     let started = Instant::now();
     store.checkpoint()?;
     eprintln!("point de contrôle écrit en {:.2} s", started.elapsed().as_secs_f64());
+    report_saved_entailments(&store);
     Ok(())
 }
 
 fn optimize(raw: &[String]) -> Result<(), Failure> {
-    let arguments = Arguments::parse(raw, &with_storage_options(&["location"]), &[])?;
+    let arguments = Arguments::parse(raw, &with_storage_options(&MAINTENANCE_OPTIONS), &[])?;
     arguments.no_positional()?;
     arguments.required("location")?;
     let store = open_store(&arguments, true)?;
@@ -1144,6 +1228,7 @@ fn optimize(raw: &[String]) -> Result<(), Failure> {
         mebibytes(after.file_bytes),
         mebibytes(before.file_bytes)
     );
+    report_saved_entailments(&store);
     Ok(())
 }
 

@@ -11,7 +11,9 @@
 #             (scripts/inference-mutations.sh, docs/inference/) ;
 #   tenue     les triplets déduits tenus à jour au fil d'une suite d'écritures, sur un jeu
 #             de type LUBM : le moteur incrémental et le moteur de référence doivent
-#             rendre, à la fin, les mêmes triplets (bench/maintenance.py).
+#             rendre, à la fin, les mêmes triplets (bench/maintenance.py) ; puis leur
+#             sauvegarde : après un arrêt brutal, le serveur qui les relit du disque et
+#             celui qui les recalcule doivent rendre les mêmes triplets (bench/restart.py).
 #
 # Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow », où se
 # choisissent la graine et la conservation des pièces) ; sur les pull requests qui touchent
@@ -52,7 +54,10 @@ on:
       - crates/rusted-sparql/src/update.rs
       - crates/rusted-sparql/tests/entailment.rs
       - crates/rusted-store/src/lib.rs
+      - crates/rusted-store/src/saved.rs
       - crates/rusted-store/tests/scenarios/inference.rs
+      - crates/rusted-store/tests/scenarios/inference/**
+      - crates/rusted-storage/src/journal.rs
       - crates/rusted-storage/src/storage.rs
 
 permissions:
@@ -259,5 +264,33 @@ jobs:
           fi
           if [ -s "$RUNNER_TEMP/tenue.md" ]; then
             cat "$RUNNER_TEMP/tenue.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
+
+      # Le script fait calculer et sauvegarder les triplets déduits, écrit sans les
+      # redemander, tue le serveur puis le relance, sauvegarde désactivée puis active :
+      # le serveur qui relit ses triplets déduits et celui qui les recalcule doivent
+      # rendre les mêmes triplets, sous chaque régime et dans chaque mode de stockage. Il
+      # échoue au premier écart ; quatre comparaisons doivent avoir abouti.
+      - name: Arrêt brutal puis redémarrage, triplets déduits relus ou recalculés
+        if: ${{ !cancelled() }}
+        run: |
+          code=0
+          : > "$RUNNER_TEMP/sauvegarde.txt"
+          for mode in memory disk; do
+            python3 bench/restart.py --universities 1 --runs 1 --storage "$mode" --report "$RUNNER_TEMP/sauvegarde.md" 2>&1 \
+              | sed "s/^/$mode, /" | tee -a "$RUNNER_TEMP/sauvegarde.txt" || code=$?
+          done
+          bilan="$(grep ' : mêmes ' "$RUNNER_TEMP/sauvegarde.txt" | tr '\n' ';' | sed 's/;$//; s/;/ ; /g' || true)"
+          abouties="$(grep -c ' : mêmes ' "$RUNNER_TEMP/sauvegarde.txt" || true)"
+          if [ "$code" -eq 0 ] && [ "$abouties" -eq 4 ]; then
+            echo "::notice title=Triplets déduits sauvegardés::$bilan"
+          else
+            derniere="$(grep -v '^[[:space:]]*$' "$RUNNER_TEMP/sauvegarde.txt" | tail -n 1 | cut -c 1-300 || true)"
+            echo "::error title=Triplets déduits sauvegardés::${derniere:-comparaison non exécutée} ($abouties comparaisons abouties sur 4)"
+            [ "$code" -ne 0 ] || code=1
+          fi
+          if [ -s "$RUNNER_TEMP/sauvegarde.md" ]; then
+            cat "$RUNNER_TEMP/sauvegarde.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$code"

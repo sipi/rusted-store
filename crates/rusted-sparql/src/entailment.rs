@@ -3,7 +3,7 @@
 //! Sous un régime d'inférence, la recherche d'un motif de triplet rend les triplets
 //! explicites du graphe actif — lus dans le magasin comme sans inférence — puis ses
 //! triplets **déduits**, tenus en mémoire dans une [`Closure`]. Rien n'est écrit dans
-//! le magasin : ni triplet, ni terme.
+//! les index du magasin : ni triplet, ni terme.
 //!
 //! Une fermeture vaut pour un graphe actif (un graphe, ou la fusion de plusieurs) et
 //! pour un état du magasin. Elle emploie les identifiants du magasin, plus des
@@ -16,8 +16,15 @@
 //! ([`Closure::update`]), tant que c'est possible — sinon, et toujours sous le moteur de
 //! référence ([`EntailmentEngine::Reference`]), elle est recalculée ([`Closure::build`]).
 //!
-//! La conception est décrite dans `docs/inference/04-architecture-et-specifications-techniques.md`
-//! et dans `docs/inference/06-maintenance-incrementale.md`.
+//! Une fermeture peut aussi être **sauvegardée** : [`Closure::write`] en écrit une image,
+//! que [`Closure::read`] relit et que [`Closure::resume`] porte à un état plus récent du
+//! magasin, d'après ce que son journal rapporte. Ce module ne sait rien des fichiers :
+//! où l'image est rangée, pour quel état elle vaut et quand elle est relue se décident
+//! dans `rusted-store`.
+//!
+//! La conception est décrite dans `docs/inference/04-architecture-et-specifications-techniques.md`,
+//! dans `docs/inference/06-maintenance-incrementale.md` et dans
+//! `docs/inference/07-sauvegarde-des-triplets-deduits.md`.
 
 use crate::error::EvalError;
 use rusted_inference::consistency::{self, Contradiction};
@@ -32,8 +39,9 @@ use rusted_inference::vocab::container_membership_index;
 use rusted_inference::{Kind, Source, Terms};
 use rusted_storage::hash::{FastMap, FastSet};
 use rusted_storage::id::{self, Id};
-use rusted_storage::{Change, GraphSelector, State, TermDict};
+use rusted_storage::{Change, Dictionary, GraphSelector, State, TermDict};
 use std::cell::RefCell;
+use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,6 +180,8 @@ pub struct Budget {
     computed: AtomicU64,
     updated: AtomicU64,
     abandoned: AtomicU64,
+    reloaded: AtomicU64,
+    saved: AtomicU64,
 }
 
 /// Ce que les fermetures imputées à un [`Budget`] ont coûté de calculs.
@@ -184,6 +194,12 @@ pub struct Activity {
     /// Mises à jour auxquelles il a fallu renoncer : la fermeture a été recalculée, et
     /// compte aussi parmi les fermetures calculées de zéro.
     pub abandoned: u64,
+    /// Fermetures relues du disque au lieu d'être calculées. Celle que le journal du
+    /// magasin a fait mettre à jour en chemin compte aussi parmi les fermetures mises à
+    /// jour.
+    pub reloaded: u64,
+    /// Fermetures écrites sur le disque.
+    pub saved: u64,
 }
 
 impl Budget {
@@ -195,6 +211,8 @@ impl Budget {
             computed: AtomicU64::new(0),
             updated: AtomicU64::new(0),
             abandoned: AtomicU64::new(0),
+            reloaded: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
         }
     }
 
@@ -204,7 +222,14 @@ impl Budget {
             computed: self.computed.load(Ordering::Relaxed),
             updated: self.updated.load(Ordering::Relaxed),
             abandoned: self.abandoned.load(Ordering::Relaxed),
+            reloaded: self.reloaded.load(Ordering::Relaxed),
+            saved: self.saved.load(Ordering::Relaxed),
         }
+    }
+
+    /// Note qu'une fermeture a été écrite sur le disque.
+    pub fn note_saved(&self) {
+        self.saved.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Plafond, en octets.
@@ -395,7 +420,30 @@ pub struct Base {
     /// Termes des types `xsd:string`, `rdf:langString`, `rdf:dirLangString` (0 si le
     /// régime ne les reconnaît pas).
     string_types: [Id; 3],
+    /// Empreinte de la théorie et de la base : une fermeture écrite sur disque n'est
+    /// relue que sous la théorie qui l'a produite ([`Closure::read`]).
+    fingerprint: u64,
     _charge: Charge,
+}
+
+/// Empreinte d'une théorie et de la fermeture du graphe vide : ses règles, ses axiomes,
+/// ses types, tels que les décrit leur écriture de mise au point, et les triplets de sa
+/// base. Une table de règles modifiée, ou d'autres identifiants, donnent une autre
+/// empreinte (FNV-1a, 64 bits).
+fn theory_fingerprint(theory: &Theory, triples: &TripleSet) -> u64 {
+    struct Fnv(u64);
+    impl std::fmt::Write for Fnv {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for &byte in text.as_bytes() {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            Ok(())
+        }
+    }
+    let mut hash = Fnv(0xCBF2_9CE4_8422_2325);
+    // Écrire dans une empreinte n'échoue pas.
+    let _ = std::fmt::Write::write_fmt(&mut hash, format_args!("{theory:?}{:?}", triples.as_slice()));
+    hash.0
 }
 
 impl Base {
@@ -414,7 +462,8 @@ impl Base {
         // pouvoir être refusée.
         charge.set(triples.bytes() as u64);
         let program = Program::new(&theory.rules);
-        Base { theory, program, names: setup.names, triples, string_types, _charge: charge }
+        let fingerprint = theory_fingerprint(&theory, &triples);
+        Base { theory, program, names: setup.names, triples, string_types, fingerprint, _charge: charge }
     }
 
     /// Vrai si la base a été construite avec les identifiants que le dictionnaire
@@ -607,6 +656,10 @@ pub struct ClosureStats {
     pub micros: u64,
     /// Mises à jour appliquées depuis le calcul complet de la fermeture.
     pub updates: usize,
+    /// Vrai si la fermeture vient d'être relue du disque : `micros` est alors la durée
+    /// de sa relecture, mise à jour d'après le journal du magasin comprise, et `rounds`
+    /// les tours de cette mise à jour.
+    pub reloaded: bool,
 }
 
 /// Fermeture d'un graphe actif sous un régime : ses triplets déduits.
@@ -897,6 +950,7 @@ impl Closure {
             rounds: saturated.rounds,
             micros: started.elapsed().as_micros() as u64,
             updates: 0,
+            reloaded: false,
         };
         Ok(Closure {
             regime,
@@ -1078,6 +1132,7 @@ impl Closure {
             rounds: outcome.rounds,
             micros: started.elapsed().as_micros() as u64,
             updates: old.stats.updates + 1,
+            reloaded: false,
         };
         Ok(Some(Arc::new(Closure {
             regime,
@@ -1113,6 +1168,352 @@ impl Closure {
     /// y est compté en entier, même si une autre fermeture le partage.
     pub fn bytes(&self) -> u64 {
         (self.main_charge.bytes + self.own_charge.bytes).max((self.derived.main_bytes() + self.derived.layers_bytes()) as u64)
+    }
+
+    /// Vrai si la fermeture peut être écrite sur disque ([`Closure::write`]). Celles du
+    /// régime D ne le peuvent pas : leurs littéraux sont propres à la requête qui les a
+    /// calculées.
+    pub fn is_storable(&self) -> bool {
+        self.regime != Entailment::D && self.canonical.is_none()
+    }
+
+    /// Écrit l'**image** de la fermeture : de quoi la reconstituer telle quelle
+    /// ([`Closure::read`]) dans un magasin qui se trouve dans l'état pour lequel elle
+    /// vaut. C'est à l'appelant de noter quel est cet état, et de protéger l'image par
+    /// une somme de contrôle.
+    ///
+    /// L'image porte les triplets déduits, dans l'ordre sujet, prédicat, objet, et ce
+    /// que la fermeture tient en propre. La base du régime n'en fait pas partie — elle
+    /// se recalcule en un instant — mais son empreinte, si : l'image ne vaut que sous la
+    /// même table de règles, construite avec les mêmes identifiants.
+    pub fn write(&self, out: &mut dyn Write) -> io::Result<()> {
+        if !self.is_storable() {
+            return Err(io::Error::other("fermeture propre à une requête"));
+        }
+        put_u64(out, IMAGE_FORMAT)?;
+        put_text(out, SOFTWARE)?;
+        put_u64(out, regime_code(self.regime))?;
+        put_u64(out, self.base.fingerprint)?;
+        put_u64(out, self.membership.len() as u64)?;
+        for &property in &self.membership {
+            put_u64(out, property)?;
+        }
+        put_u64(out, self.hidden.len() as u64)?;
+        put_triples(out, self.hidden.iter().copied())?;
+        match &self.contradiction {
+            None => put_u64(out, 0)?,
+            Some(message) => {
+                put_u64(out, 1)?;
+                put_text(out, message)?;
+            }
+        }
+        put_u64(out, self.stats.updates as u64)?;
+        put_u64(out, self.effort)?;
+        put_u64(out, self.derived.len() as u64)?;
+        put_triples(out, self.derived.iter())
+    }
+
+    /// Relit une image de `length` octets écrite par [`Closure::write`], pour le régime
+    /// de `options`. La fermeture rendue vaut pour l'état du magasin où l'image a été
+    /// écrite ; [`Closure::resume`] la porte à un état plus récent.
+    ///
+    /// `Ok(None)` si l'image ne sera jamais utilisable : elle est tronquée ou malformée,
+    /// elle vient d'une autre version du logiciel ou d'un autre régime, ou la base du
+    /// régime n'est plus celle sous laquelle elle a été écrite (une IRI du vocabulaire
+    /// est entrée au dictionnaire depuis, ou la table de règles a changé). Une erreur si
+    /// elle n'a pas pu être relue cette fois : [`EvalError::EntailmentMemory`] quand le
+    /// budget mémoire ne l'admet pas, [`EvalError::Timeout`] quand l'échéance `deadline`
+    /// passe pendant la lecture (elle est consultée entre deux paquets de triplets, pas
+    /// pendant les tris qui suivent).
+    ///
+    /// Une image altérée peut donner une fermeture fausse : à l'appelant de vérifier sa
+    /// somme de contrôle avant d'employer ce qui est rendu.
+    pub fn read(
+        input: &mut dyn Read,
+        length: u64,
+        dictionary: &Dictionary,
+        options: &EntailmentOptions<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Closure>, EvalError> {
+        let mut obstacle = None;
+        let closure = Closure::read_image(input, length, dictionary, options, deadline, &mut obstacle);
+        match obstacle {
+            Some(obstacle) => Err(obstacle),
+            None => Ok(closure),
+        }
+    }
+
+    /// Comme [`Closure::read`] ; ce qui empêche de relire l'image cette fois est noté
+    /// dans `obstacle`.
+    fn read_image(
+        input: &mut dyn Read,
+        length: u64,
+        dictionary: &Dictionary,
+        options: &EntailmentOptions<'_>,
+        deadline: Option<Instant>,
+        obstacle: &mut Option<EvalError>,
+    ) -> Option<Closure> {
+        let mut image = Image { input, remaining: length, deadline, expired: false };
+        let closure = Closure::parse_image(&mut image, dictionary, options, obstacle);
+        if image.expired {
+            *obstacle = Some(EvalError::Timeout);
+        }
+        closure
+    }
+
+    fn parse_image(
+        image: &mut Image<'_>,
+        dictionary: &Dictionary,
+        options: &EntailmentOptions<'_>,
+        obstacle: &mut Option<EvalError>,
+    ) -> Option<Closure> {
+        let regime = options.regime;
+        if image.u64()? != IMAGE_FORMAT || &*image.text()? != SOFTWARE || image.u64()? != regime_code(regime) {
+            return None;
+        }
+        let dict = TermDict::new(dictionary);
+        let base = Base::obtain(&dict, options);
+        if image.u64()? != base.fingerprint && !rusted_inference::mutation::is("save:theory-not-checked") {
+            return None;
+        }
+        let count = image.count(8)?;
+        let mut membership = Vec::with_capacity(count);
+        for _ in 0..count {
+            membership.push(image.u64()?);
+        }
+        let count = image.count(24)?;
+        let hidden = image.triples(count)?;
+        // Les deux sont consultés par dichotomie.
+        if !membership.windows(2).all(|pair| pair[0] < pair[1]) || !hidden.windows(2).all(|pair| pair[0] < pair[1]) {
+            return None;
+        }
+        let contradiction = match image.u64()? {
+            0 => None,
+            1 => Some(image.text()?.into_string()),
+            _ => return None,
+        };
+        let updates = usize::try_from(image.u64()?).ok()?;
+        let effort = image.u64()?;
+        let count = image.count(24)?;
+        // La mémoire des trois ordres est imputée avant d'être prise ; comme pour un
+        // calcul, le dépôt est vidé une fois avant de renoncer.
+        let mut charge = Charge::new(options.budget);
+        let bytes = (count * BYTES_PER_TRIPLE) as u64;
+        if !charge.set(bytes) {
+            if let Some(cache) = options.cache {
+                cache.evict();
+            }
+            if !charge.set(bytes) {
+                *obstacle = Some(EvalError::EntailmentMemory);
+                return None;
+            }
+        }
+        let triples = image.triples(count)?;
+        if image.remaining != 0 || triples.iter().any(|triple| triple.contains(&id::NONE)) {
+            return None;
+        }
+        let derived = TripleSet::from_sorted(triples)?;
+        charge.set(derived.bytes() as u64);
+        let mut own_charge = Charge::new(options.budget);
+        own_charge.set(own_bytes(&hidden, &membership));
+        let stats = ClosureStats { derived: derived.len(), base: base.triples.len(), rounds: 0, micros: 0, updates, reloaded: true };
+        Some(Closure {
+            regime,
+            base,
+            derived: LayeredSet::from_set(derived),
+            hidden,
+            canonical: None,
+            contradiction,
+            membership,
+            stats,
+            effort,
+            main_charge: Arc::new(charge),
+            own_charge,
+        })
+    }
+
+    /// Reprend une fermeture relue ([`Closure::read`]) à l'instant `started` : la porte
+    /// de l'état où son image a été écrite à l'état `state`, d'après ce que le journal
+    /// du magasin rapporte de l'un à l'autre (`changes`, une tranche par transaction).
+    ///
+    /// `None` si elle ne peut pas être mise à jour ([`Closure::update`]) : elle est alors
+    /// à recalculer. Sans rien à rattraper, elle est rendue telle quelle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume(
+        self,
+        started: Instant,
+        dictionary: &Dictionary,
+        state: &State,
+        graphs: &[Id],
+        changes: &[&[Change]],
+        options: &EntailmentOptions<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Arc<Closure>>, EvalError> {
+        let mut closure = Arc::new(self);
+        if !changes.iter().all(|commit| commit.is_empty()) {
+            // (Si le magasin n'a pas changé, la fermeture vaut telle quelle, même celle
+            // d'un graphe incohérent, qu'aucune mise à jour ne sait reprendre.)
+            match Closure::advance(&closure, dictionary, state, graphs, changes, options, deadline)? {
+                Some(advanced) => closure = advanced,
+                None => return Ok(None),
+            }
+        }
+        // Elle n'est encore à personne d'autre : ses mesures deviennent celles de la relecture.
+        if let Some(own) = Arc::get_mut(&mut closure) {
+            own.stats.reloaded = true;
+            own.stats.micros = started.elapsed().as_micros() as u64;
+        }
+        if let Some(budget) = options.budget {
+            budget.reloaded.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(closure))
+    }
+
+    /// Porte la fermeture `old`, celle des graphes `graphs` dans un état antérieur du
+    /// magasin, à l'état `state` — voir [`Closure::update`], dont c'est la forme
+    /// publique : elle sert à qui tient un dépôt de fermetures et veut en mettre une à
+    /// jour sans qu'une requête la demande. Les mises à jour faites et celles auxquelles
+    /// il a fallu renoncer sont comptées au budget.
+    pub fn advance(
+        old: &Arc<Closure>,
+        dictionary: &Dictionary,
+        state: &State,
+        graphs: &[Id],
+        changes: &[&[Change]],
+        options: &EntailmentOptions<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Arc<Closure>>, EvalError> {
+        let dict = TermDict::new(dictionary);
+        let mut control = || match deadline {
+            Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
+            _ => Ok(()),
+        };
+        let updated = Closure::update(old, &dict, state, graphs, changes, options, &mut control)?;
+        if let Some(budget) = options.budget {
+            match &updated {
+                // Une fermeture reportée telle quelle n'a rien coûté.
+                Some(same) if Arc::ptr_eq(same, old) => {}
+                Some(_) => {
+                    budget.updated.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    budget.abandoned.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(updated)
+    }
+}
+
+/// Format de l'image d'une fermeture ([`Closure::write`]).
+///
+/// **À augmenter à chaque changement de ce que l'image contient ou de ce que le moteur
+/// déduit** — une règle corrigée, un calcul corrigé, un champ ajouté. Une image écrite
+/// avant le changement serait sinon relue par le code d'après, avec des triplets qu'il
+/// ne déduirait plus : l'empreinte de la théorie ne voit que les tables de règles, et le
+/// numéro de version ([`SOFTWARE`]) ne change pas d'un commit à l'autre. L'essai
+/// `the_image_of_a_known_closure_is_pinned` rappelle cette règle à qui l'oublierait.
+const IMAGE_FORMAT: u64 = 1;
+/// Version du logiciel — celle du paquet : une image écrite par une autre version
+/// n'est pas relue. Ce qu'elle contient dépend de la façon dont les fermetures sont
+/// calculées, qu'une version peut corriger.
+const SOFTWARE: &str = env!("CARGO_PKG_VERSION");
+/// Octets des tampons d'écriture et de lecture des triplets d'une image.
+const IMAGE_BUFFER: usize = 1 << 16;
+
+/// Numéro d'un régime dans une image.
+fn regime_code(regime: Entailment) -> u64 {
+    match regime {
+        Entailment::Simple => 0,
+        Entailment::Rdf => 1,
+        Entailment::Rdfs => 2,
+        Entailment::RhoDf => 3,
+        Entailment::D => 4,
+    }
+}
+
+fn put_u64(out: &mut dyn Write, value: u64) -> io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn put_text(out: &mut dyn Write, text: &str) -> io::Result<()> {
+    put_u64(out, text.len() as u64)?;
+    out.write_all(text.as_bytes())
+}
+
+/// Écrit des triplets, 24 octets chacun, par tampons.
+fn put_triples(out: &mut dyn Write, triples: impl Iterator<Item = Triple>) -> io::Result<()> {
+    let mut buffer = Vec::with_capacity(IMAGE_BUFFER);
+    for triple in triples {
+        for term in triple {
+            buffer.extend_from_slice(&term.to_le_bytes());
+        }
+        if buffer.len() + 24 > IMAGE_BUFFER {
+            out.write_all(&buffer)?;
+            buffer.clear();
+        }
+    }
+    out.write_all(&buffer)
+}
+
+/// Lecture d'une image, bornée par sa longueur : un décompte altéré ne fait jamais
+/// réserver plus de mémoire que l'image n'a d'octets.
+struct Image<'a> {
+    input: &'a mut dyn Read,
+    /// Octets de l'image qui restent à lire.
+    remaining: u64,
+    /// Échéance de la lecture.
+    deadline: Option<Instant>,
+    /// Vrai si la lecture s'est arrêtée parce que l'échéance est passée.
+    expired: bool,
+}
+
+impl Image<'_> {
+    fn bytes(&mut self, buffer: &mut [u8]) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(buffer.len() as u64)?;
+        self.input.read_exact(buffer).ok()
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let mut bytes = [0u8; 8];
+        self.bytes(&mut bytes)?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    /// Nombre d'éléments de `width` octets chacun : ils tiennent dans ce qui reste.
+    fn count(&mut self, width: u64) -> Option<usize> {
+        let count = self.u64()?;
+        (count.checked_mul(width)? <= self.remaining).then_some(())?;
+        usize::try_from(count).ok()
+    }
+
+    fn text(&mut self) -> Option<Box<str>> {
+        let length = self.count(1)?;
+        let mut bytes = vec![0u8; length];
+        self.bytes(&mut bytes)?;
+        String::from_utf8(bytes).ok().map(String::into_boxed_str)
+    }
+
+    fn triples(&mut self, count: usize) -> Option<Vec<Triple>> {
+        let mut triples = Vec::with_capacity(count);
+        let mut buffer = vec![0u8; IMAGE_BUFFER - IMAGE_BUFFER % 24];
+        let mut left = count;
+        while left > 0 {
+            if self.deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                self.expired = true;
+                return None;
+            }
+            let batch = left.min(buffer.len() / 24);
+            self.bytes(&mut buffer[..batch * 24])?;
+            triples.extend(buffer[..batch * 24].chunks_exact(24).map(|chunk| {
+                let term = |at: usize| u64::from_le_bytes([
+                    chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3], chunk[at + 4], chunk[at + 5], chunk[at + 6], chunk[at + 7],
+                ]);
+                [term(0), term(8), term(16)]
+            }));
+            left -= batch;
+        }
+        Some(triples)
     }
 }
 
@@ -1883,6 +2284,279 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
             let changes = write(&storage, "DELETE { ?s :p :o } WHERE { ?s :p :o }");
             assert_eq!(updated(&first, &storage, &changes, &options).is_some(), members <= MAX_REMOVED, "{members} membres");
         }
+    }
+
+    // ----- images des fermetures ---------------------------------------------------------
+
+    /// Image d'une fermeture, telle que [`Closure::write`] l'écrit.
+    fn image(closure: &Closure) -> Vec<u8> {
+        let mut out = Vec::new();
+        closure.write(&mut out).expect("écriture en mémoire");
+        out
+    }
+
+    /// Relit une image entière pour l'état courant du magasin.
+    fn read(storage: &rusted_storage::Storage, image: &[u8], options: &EntailmentOptions<'_>) -> Result<Option<Closure>, EvalError> {
+        Closure::read(&mut &image[..], image.len() as u64, storage.dictionary(), options, None)
+    }
+
+    /// Un graphe qui met en jeu tout ce qu'une fermeture tient en propre : des triplets
+    /// déduits, un `rdf:_n` et ses axiomes, un triplet de la base énoncé explicitement.
+    const SAMPLE: &str = "INSERT DATA { :C rdfs:subClassOf :D . :p rdfs:domain :C ; rdfs:range :E . :q rdfs:subPropertyOf :p .
+        :a rdf:type :C . :b :q :c . :s rdf:_1 :o ; :r \"texte\" . rdf:type rdf:type rdf:Property }";
+
+    /// L'image d'une fermeture connue, octet pour octet — hors la version du logiciel et
+    /// l'empreinte de la théorie, que d'autres essais couvrent.
+    ///
+    /// Si cet essai échoue, ce que le moteur déduit du graphe d'essai, ou la façon dont
+    /// l'image l'écrit, a changé : les fichiers écrits jusqu'ici ne valent plus pour le
+    /// code d'aujourd'hui. Augmenter `IMAGE_FORMAT`, puis seulement mettre à jour les
+    /// valeurs attendues. (Il ne voit pas tout : un changement sans effet sur ce graphe
+    /// lui échappe.)
+    #[test]
+    fn the_image_of_a_known_closure_is_pinned() {
+        // Régime, nombre de triplets déduits, CRC-32 de l'image hors les deux champs écartés.
+        let pinned: [(Entailment, usize, u32); 3] =
+            [(Entailment::Rdf, 8, 4_197_607_184), (Entailment::Rdfs, 42, 3_148_226_374), (Entailment::RhoDf, 13, 2_281_707_859)];
+        let mut found = Vec::new();
+        for (regime, _, _) in pinned {
+            let storage = rusted_storage::Storage::new();
+            write(&storage, SAMPLE);
+            let options = EntailmentOptions { regime, ..EntailmentOptions::default() };
+            let closure = built(&storage, &options).unwrap();
+            let bytes = image(&closure);
+            // Format ; version du logiciel (longueur, texte) ; régime ; empreinte ; le reste.
+            let version = 8..16 + SOFTWARE.len();
+            assert_eq!(&bytes[16..version.end], SOFTWARE.as_bytes());
+            let fingerprint = version.end + 8..version.end + 16;
+            assert_eq!(bytes[fingerprint.clone()], closure.base.fingerprint.to_le_bytes());
+            let kept = [&bytes[..version.start], &bytes[version.end..fingerprint.start], &bytes[fingerprint.end..]].concat();
+            found.push((regime, closure.derived.len(), rusted_storage::persist::crc32(&kept)));
+        }
+        assert_eq!(IMAGE_FORMAT, 1, "format changé : les valeurs attendues ci-dessous sont à reprendre");
+        assert_eq!(
+            found, pinned,
+            "l'image d'une fermeture connue a changé : augmenter IMAGE_FORMAT si ce qui est déduit ou écrit a changé, puis reprendre ces valeurs"
+        );
+    }
+
+    /// Une fermeture relue de son image est celle qui a été écrite : mêmes triplets
+    /// déduits, même état propre, mêmes mesures — et elle se met à jour comme elle.
+    #[test]
+    fn a_closure_is_read_back_as_it_was_written() {
+        for regime in [Entailment::Rdf, Entailment::Rdfs, Entailment::RhoDf] {
+            let storage = rusted_storage::Storage::new();
+            write(&storage, SAMPLE);
+            let budget = Arc::new(Budget::new(u64::MAX));
+            let options = EntailmentOptions { regime, budget: Some(&budget), ..EntailmentOptions::default() };
+            let first = Arc::new(built(&storage, &options).unwrap());
+            // Une mise à jour d'abord : la fermeture écrite a des couches au-dessus de son socle.
+            let changes = write(&storage, "INSERT DATA { :d rdf:type :C . :s rdf:_2 :o } ; DELETE DATA { :b :q :c }");
+            let written = updated(&first, &storage, &changes, &options).expect("mise à jour possible");
+            drop(first);
+            assert!(written.is_storable());
+            assert_eq!(derived(&written), derived(&built(&storage, &options).unwrap()), "{regime}");
+            if regime == Entailment::Rdfs {
+                assert!(written.derived.layers_len() > 0 && !written.hidden.is_empty() && written.membership.len() == 2);
+            }
+            let used = budget.used();
+
+            let bytes = image(&written);
+            let read_back = read(&storage, &bytes, &options).unwrap().expect("image relue");
+            assert_eq!(derived(&read_back), derived(&written), "{regime}");
+            assert_eq!((&read_back.hidden, &read_back.membership), (&written.hidden, &written.membership), "{regime}");
+            assert_eq!((read_back.contradiction(), read_back.effort), (None, written.effort), "{regime}");
+            let (stats, expected) = (read_back.stats(), written.stats());
+            assert_eq!((stats.derived, stats.base, stats.updates), (expected.derived, expected.base, expected.updates), "{regime}");
+            assert!(stats.reloaded && !expected.reloaded);
+            // Relue, elle n'a plus de couches : elle occupe 72 octets par triplet déduit,
+            // imputés au budget, et rendus avec elle.
+            assert_eq!(read_back.derived.layers_len(), 0);
+            let own = own_bytes(&read_back.hidden, &read_back.membership);
+            assert_eq!(read_back.bytes(), (read_back.derived.len() * BYTES_PER_TRIPLE) as u64 + own, "{regime}");
+            // (La base, sans dépôt pour la partager, est imputée une seconde fois.)
+            let base = (read_back.base.triples.len() * BYTES_PER_TRIPLE) as u64;
+            assert_eq!(budget.used(), used + read_back.bytes() + base, "{regime}");
+            // Écrite à nouveau, elle donne la même image.
+            assert_eq!(image(&read_back), bytes, "{regime}");
+
+            // Les deux se mettent à jour de la même façon.
+            let changes = write(&storage, "INSERT DATA { :e :q :f . :D rdfs:subClassOf :F } ; DELETE DATA { :a rdf:type :C . :s rdf:_1 :o }");
+            let read_back = Arc::new(read_back);
+            let (from_read, from_written) = (updated(&read_back, &storage, &changes, &options), updated(&written, &storage, &changes, &options));
+            let (from_read, from_written) = (from_read.expect("mise à jour possible"), from_written.expect("mise à jour possible"));
+            let expected = built(&storage, &options).unwrap();
+            assert_eq!(derived(&from_read), derived(&expected), "{regime}");
+            assert_eq!(derived(&from_written), derived(&expected), "{regime}");
+            assert_eq!((&from_read.hidden, &from_read.membership), (&expected.hidden, &expected.membership), "{regime}");
+            assert_eq!(from_read.stats().updates, from_written.stats().updates);
+            assert!(!from_read.stats().reloaded);
+            drop((read_back, from_read, from_written, written, expected));
+            assert_eq!(budget.used(), 0, "{regime}");
+        }
+    }
+
+    /// La fermeture d'un graphe incohérent garde, d'une image à l'autre, la contradiction
+    /// qui la décrit ; celles du régime D, propres à une requête, ne s'écrivent pas.
+    #[test]
+    fn an_image_keeps_the_contradiction() {
+        let storage = rusted_storage::Storage::new();
+        write(&storage, "INSERT DATA { :r rdfs:range rdf:langString . :d :r \"texte\" }");
+        let options = EntailmentOptions { regime: Entailment::Rdfs, ..EntailmentOptions::default() };
+        let inconsistent = built(&storage, &options).unwrap();
+        let message = inconsistent.contradiction().expect("graphe incohérent").to_owned();
+        let read_back = read(&storage, &image(&inconsistent), &options).unwrap().expect("image relue");
+        assert_eq!(read_back.contradiction(), Some(message.as_str()));
+        assert_eq!(derived(&read_back), derived(&inconsistent));
+
+        let d = EntailmentOptions { regime: Entailment::D, ..EntailmentOptions::default() };
+        let closure = built(&storage, &d).unwrap();
+        assert!(!closure.is_storable());
+        assert!(closure.write(&mut Vec::new()).is_err());
+    }
+
+    /// Une image tronquée, altérée dans sa structure ou destinée à un autre régime n'est
+    /// pas relue — et ne fait rien réserver au-delà de sa propre taille.
+    #[test]
+    fn a_damaged_image_is_not_read() {
+        let storage = rusted_storage::Storage::new();
+        write(&storage, SAMPLE);
+        let options = EntailmentOptions { regime: Entailment::Rdfs, ..EntailmentOptions::default() };
+        let closure = built(&storage, &options).unwrap();
+        let bytes = image(&closure);
+        assert!(read(&storage, &bytes, &options).unwrap().is_some());
+        let unreadable = |bytes: &[u8], reason: &str| assert!(read(&storage, bytes, &options).unwrap().is_none(), "{reason}");
+        // Tronquée, à n'importe quelle longueur.
+        for length in 0..bytes.len() {
+            unreadable(&bytes[..length], &format!("image tronquée à {length} octets"));
+        }
+        // Suivie d'octets en trop.
+        unreadable(&[&bytes[..], &[0u8; 24]].concat(), "octets en trop");
+        // Un autre régime.
+        for regime in [Entailment::Rdf, Entailment::RhoDf, Entailment::D] {
+            let other = EntailmentOptions { regime, ..EntailmentOptions::default() };
+            assert!(read(&storage, &bytes, &other).unwrap().is_none(), "{regime}");
+        }
+        // Un autre format, une autre version du logiciel.
+        let mut other = bytes.clone();
+        other[0] ^= 2;
+        unreadable(&other, "format inconnu");
+        let mut other = bytes.clone();
+        other[16] ^= 1;
+        unreadable(&other, "autre version du logiciel");
+        // Les triplets déduits sont les derniers de l'image, 24 octets chacun, triés :
+        // deux triplets échangés, un triplet répété, un terme nul.
+        let count = closure.derived.len();
+        let at = |rank: usize| bytes.len() - 24 * (count - rank);
+        let mut swapped = bytes.clone();
+        swapped.copy_within(at(1)..at(2), at(0));
+        swapped[at(1)..at(2)].copy_from_slice(&bytes[at(0)..at(1)]);
+        unreadable(&swapped, "triplets dans le désordre");
+        let mut repeated = bytes.clone();
+        repeated.copy_within(at(0)..at(1), at(1));
+        unreadable(&repeated, "triplet répété");
+        let mut null = bytes.clone();
+        null[at(count - 1) + 16..].fill(0);
+        unreadable(&null, "terme nul");
+        // Un décompte démesuré : rien n'est réservé pour lui.
+        let mut huge = bytes.clone();
+        let counter = at(0) - 8;
+        assert_eq!(u64::from_le_bytes(huge[counter..counter + 8].try_into().unwrap()), count as u64);
+        huge[counter..counter + 8].copy_from_slice(&(u64::MAX / 32).to_le_bytes());
+        unreadable(&huge, "décompte démesuré");
+        huge[counter..counter + 8].copy_from_slice(&(count as u64 + 1).to_le_bytes());
+        unreadable(&huge, "décompte trop grand d'une unité");
+    }
+
+    /// Une image ne vaut que sous la théorie qui l'a produite : si une IRI du vocabulaire
+    /// entre au dictionnaire, la base du régime change d'identifiants, et l'image n'est
+    /// plus relue.
+    #[test]
+    fn an_image_is_bound_to_its_theory() {
+        let storage = rusted_storage::Storage::new();
+        write(&storage, "INSERT DATA { :p rdfs:domain :C . :a :p :b }");
+        let options = EntailmentOptions { regime: Entailment::RhoDf, ..EntailmentOptions::default() };
+        let bytes = image(&built(&storage, &options).unwrap());
+        // Une écriture qui n'emploie aucun mot nouveau du vocabulaire : l'image vaut toujours.
+        write(&storage, "INSERT DATA { :q rdfs:domain :D }");
+        assert!(read(&storage, &bytes, &options).unwrap().is_some());
+        // rdfs:subPropertyOf, que la théorie nommait elle-même, entre au dictionnaire — dans
+        // un autre graphe, peu importe.
+        write(&storage, "INSERT DATA { GRAPH :g { :q rdfs:subPropertyOf :p } }");
+        assert!(read(&storage, &bytes, &options).unwrap().is_none());
+        // Une image écrite depuis se relit.
+        let bytes = image(&built(&storage, &options).unwrap());
+        assert!(read(&storage, &bytes, &options).unwrap().is_some());
+    }
+
+    /// La relecture est imputée au budget avant de rien réserver, et se plie à l'échéance.
+    #[test]
+    fn reading_an_image_is_charged_and_bounded() {
+        let storage = rusted_storage::Storage::new();
+        let data: String = (0..3000).map(|i| format!(":s{i} :p :o{i} . ")).collect();
+        write(&storage, &format!("INSERT DATA {{ :p rdfs:domain :C . {data} }}"));
+        let roomy = Arc::new(Budget::new(u64::MAX));
+        let options = EntailmentOptions { regime: Entailment::RhoDf, budget: Some(&roomy), ..EntailmentOptions::default() };
+        let closure = built(&storage, &options).unwrap();
+        let (bytes, needed) = (image(&closure), closure.bytes());
+        assert_eq!(needed, (closure.derived.len() * BYTES_PER_TRIPLE) as u64);
+        drop(closure);
+        assert_eq!(roomy.used(), 0);
+        // Il manque un octet au budget : rien n'est relu, rien ne reste imputé. (La base
+        // du régime, quelques triplets, est imputée sans pouvoir être refusée.)
+        let base = {
+            let closure = read(&storage, &bytes, &options).unwrap().expect("image relue");
+            roomy.used() - closure.bytes()
+        };
+        let tight = Arc::new(Budget::new(base + needed - 1));
+        let tight_options = EntailmentOptions { budget: Some(&tight), ..options };
+        assert!(matches!(read(&storage, &bytes, &tight_options), Err(EvalError::EntailmentMemory)));
+        assert_eq!(tight.used(), 0);
+        let enough = Arc::new(Budget::new(base + needed));
+        let enough_options = EntailmentOptions { budget: Some(&enough), ..options };
+        let closure = read(&storage, &bytes, &enough_options).unwrap().expect("image relue");
+        assert_eq!(enough.used(), base + needed);
+        drop(closure);
+        assert_eq!(enough.used(), 0);
+        // Une échéance passée.
+        let late = Instant::now() - std::time::Duration::from_millis(1);
+        let outcome = Closure::read(&mut &bytes[..], bytes.len() as u64, storage.dictionary(), &options, Some(late));
+        assert!(matches!(outcome, Err(EvalError::Timeout)));
+        assert_eq!(roomy.used(), 0);
+    }
+
+    /// Une fermeture relue est portée à l'état courant par ce que le magasin a changé
+    /// depuis son écriture ; celle qui ne peut pas l'être est à recalculer.
+    #[test]
+    fn a_read_closure_resumes_from_the_changes_since() {
+        let storage = rusted_storage::Storage::new();
+        write(&storage, SAMPLE);
+        let budget = Arc::new(Budget::new(u64::MAX));
+        let options = EntailmentOptions { regime: Entailment::Rdfs, budget: Some(&budget), ..EntailmentOptions::default() };
+        let bytes = image(&built(&storage, &options).unwrap());
+        let resume = |changes: &[&[Change]]| {
+            let snapshot = storage.snapshot();
+            let closure = read(&storage, &bytes, &options).unwrap().expect("image relue");
+            closure.resume(Instant::now(), snapshot.dictionary(), snapshot.state(), &[id::NONE], changes, &options, None).unwrap()
+        };
+        // Rien n'a changé : elle vaut telle quelle.
+        let same = resume(&[]).expect("fermeture reprise");
+        assert_eq!(derived(&same), derived(&built(&storage, &options).unwrap()));
+        assert!(same.stats().reloaded && same.stats().updates == 0);
+        assert_eq!(budget.activity().reloaded, 1);
+        // Deux transactions depuis : elle les rattrape.
+        let first = write(&storage, "INSERT DATA { :d rdf:type :C }");
+        let second = write(&storage, "DELETE DATA { :a rdf:type :C } ; INSERT DATA { :D rdfs:subClassOf :F }");
+        let caught_up = resume(&[&first, &second]).expect("fermeture reprise");
+        assert_eq!(derived(&caught_up), derived(&built(&storage, &options).unwrap()));
+        assert!(caught_up.stats().reloaded && caught_up.stats().updates == 1);
+        let activity = budget.activity();
+        assert_eq!((activity.reloaded, activity.updated, activity.abandoned, activity.computed), (2, 1, 0, 0));
+        // Le graphe vidé d'un bloc : aucune mise à jour ne sait suivre.
+        let cleared = write(&storage, "CLEAR DEFAULT");
+        assert!(resume(&[&first, &second, &cleared]).is_none());
+        let activity = budget.activity();
+        assert_eq!((activity.reloaded, activity.updated, activity.abandoned), (2, 1, 1));
     }
 
     /// Une théorie connaît chaque IRI sous un seul nom, celui de sa première rencontre,

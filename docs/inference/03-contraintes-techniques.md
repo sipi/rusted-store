@@ -1,6 +1,6 @@
 # I3. Inférence RDFS — contraintes techniques
 
-> Chantier « inférence », document 3/6. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
+> Chantier « inférence », document 3/7. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
 > doit tenir : contraintes héritées, compatibilité, objectifs, limites assumées, moyens de vérification. Les
 > contraintes générales du projet restent celles de [`03-contraintes-techniques.md`](../03-contraintes-techniques.md).
 
@@ -19,7 +19,7 @@
 |---|---|
 | CI-C1 | **Sans inférence, rien ne change** : mêmes résultats, mêmes formats de fichiers, mêmes performances. Le régime par défaut est `simple`. |
 | CI-C2 | Les changements d'API sont **additifs** : nouveaux champs d'options munis de valeurs par défaut, nouvelles commandes, deux variantes d'erreur (`EvalError::Inconsistent`, `EvalError::EntailmentMemory`). Aucune signature publique de `rusted-store` n'est retirée. Un code qui construit `QueryOptions` ou `UpdateOptions` champ par champ, sans `..Default::default()`, doit nommer les nouveaux champs. |
-| CI-C3 | L'inférence **n'écrit rien** : ni triplet déduit, ni terme dans le dictionnaire, ni fichier. Un magasin interrogé sous inférence reste lisible par une version antérieure. |
+| CI-C3 | L'inférence **n'écrit rien dans les données** : ni triplet déduit, ni terme dans le dictionnaire. Un magasin interrogé sous inférence reste lisible par une version antérieure. Dans la version simple, elle n'écrivait aucun fichier non plus ; depuis la deuxième étape de la version optimisée, elle écrit *à côté* des données, dans le dossier d'un magasin durable, des fichiers `closure-*.bin` ([I7.4](07-sauvegarde-des-triplets-deduits.md#le-fichier)). Une version antérieure les ignore, et ce qu'elle écrit entre-temps est rattrapé par le journal, ou fait écarter ces fichiers : vérifié à la main dans les deux modes de stockage, en faisant servir un même magasin tour à tour par l'exécutable d'avant cette étape et par le nouveau. |
 | CI-C4 | Le moteur de règles ne connaît ni SPARQL ni le stockage ; le stockage ne connaît pas l'inférence. La jonction se fait dans `rusted-sparql` (évaluation) et `rusted-store` (options, cache). |
 
 ## I3.3 Objectifs
@@ -68,7 +68,7 @@
 |---|---|
 | CI-R1 | Aucune donnée ne peut faire boucler le calcul : les règles ne créent pas de termes, la fermeture est finie. |
 | CI-R2 | Aucune donnée ne peut épuiser la mémoire du processus : le plafond CI-L1 s'applique pendant le calcul. |
-| CI-R3 | Une lecture en échec du mode disque pendant le calcul fait échouer la requête, comme sans inférence. Le magasin refuse ensuite toute requête jusqu'à sa réouverture, qui abandonne les fermetures gardées : une fermeture calculée dans ces conditions ne sert jamais. |
+| CI-R3 | Une lecture en échec du mode disque pendant le calcul fait échouer la requête, comme sans inférence. Le magasin refuse ensuite toute requête jusqu'à sa réouverture, qui abandonne les fermetures gardées en mémoire : une fermeture calculée dans ces conditions ne sert jamais. Depuis que les triplets déduits sont sauvegardés, cela demande en outre qu'aucun fichier ne soit écrit après une lecture en échec ([I7.4](07-sauvegarde-des-triplets-deduits.md#quand-un-fichier-est-écrit), EF-INF-SAU-12). |
 | CI-R4 | Un graphe incohérent n'est jamais interrogé silencieusement (EF-INF-COH-02). |
 
 ## I3.7 Vérification

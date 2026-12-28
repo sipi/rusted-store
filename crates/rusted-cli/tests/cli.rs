@@ -296,6 +296,11 @@ impl Drop for RunningServer {
 
 /// Lance `rusted serve` sur un port libre et attend qu'il annonce son adresse.
 fn spawn_server(work: &Workspace, arguments: &[&str]) -> RunningServer {
+    spawn_server_with_banner(work, arguments).0
+}
+
+/// Comme [`spawn_server`] ; rend aussi ce que le serveur a écrit avant d'annoncer son adresse.
+fn spawn_server_with_banner(work: &Workspace, arguments: &[&str]) -> (RunningServer, Vec<String>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rusted"))
         .args(["serve", "--bind", "127.0.0.1:0"])
         .args(arguments)
@@ -306,15 +311,17 @@ fn spawn_server(work: &Workspace, arguments: &[&str]) -> RunningServer {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut banner = Vec::new();
     let url = loop {
         let line = lines.next().expect("le serveur s'est arrêté sans annoncer son adresse").unwrap();
         if let Some(rest) = line.strip_prefix("écoute sur ") {
             break rest.split('/').take(3).collect::<Vec<_>>().join("/");
         }
+        banner.push(line);
     };
     // La sortie d'erreur continue d'être lue, pour que le serveur n'y bloque jamais.
     std::thread::spawn(move || lines.for_each(drop));
-    RunningServer { child, url }
+    (RunningServer { child, url }, banner)
 }
 
 #[test]
@@ -937,4 +944,125 @@ fn entailment() {
     assert!(work.ok(&["help", "entail"]).contains("--recognize"));
     assert!(work.ok(&["query", "--help"]).contains("--entailment"));
     assert!(work.ok(&["help"]).contains("entail "));
+}
+
+/// Inférence : dans un magasin durable, les triplets déduits sont sauvegardés dans le
+/// dossier du magasin ; les commandes suivantes les relisent au lieu de les recalculer,
+/// et les points de contrôle les réécrivent — dans les deux modes de stockage.
+#[test]
+fn entailment_save() {
+    let work = Workspace::new();
+    let prefixes = "@prefix : <http://example.org/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n";
+    std::fs::write(
+        work.path("livres.ttl"),
+        format!("{prefixes}:Article rdfs:subClassOf :Publication . :b1 a :Publication . :b2 a :Article .\n"),
+    )
+    .unwrap();
+    let query = "SELECT ?x WHERE { ?x a <http://example.org/Publication> }";
+    for mode in ["memory", "disk"] {
+        let store = format!("store-{mode}");
+        work.ok(&["load", "--location", &store, "--storage", mode, "livres.ttl"]);
+        // Fichiers de triplets déduits du dossier du magasin.
+        let closures = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(work.path(&store))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("closure-"))
+                .collect();
+            names.sort();
+            names
+        };
+        // Une requête sous RDFS : le nombre de ses lignes, et ce que --entailment-stats
+        // dit de la provenance des triplets déduits.
+        let ask = |options: &[&str]| -> (usize, String) {
+            let mut arguments = vec!["query", "--location", &store, "--entailment", "rdfs", "--entailment-stats"];
+            arguments.extend_from_slice(options);
+            arguments.push(query);
+            let output = work.run(&arguments);
+            let stats = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{mode} : {stats}");
+            (String::from_utf8_lossy(&output.stdout).lines().count() - 1, stats)
+        };
+        let computed = |stats: &str| stats.contains(" tours, ") && !stats.contains("relus du disque");
+        let reloaded = |stats: &str| stats.contains("relus du disque en ") && !stats.contains(" tours, ");
+
+        // Sans inférence, ou avec --entailment-save off : rien n'est écrit.
+        work.ok(&["query", "--location", &store, query]);
+        let (rows, stats) = ask(&["--entailment-save", "off"]);
+        assert!(rows == 2 && computed(&stats), "{mode} : {stats}");
+        assert_eq!(closures(), Vec::<String>::new(), "{mode}");
+        // La première requête sous inférence calcule, puis écrit ; la suivante relit.
+        let (rows, stats) = ask(&[]);
+        assert!(rows == 2 && computed(&stats), "{mode} : {stats}");
+        assert_eq!(closures(), ["closure-99b48319f7c73c61.bin"], "{mode}");
+        let (rows, stats) = ask(&[]);
+        assert!(rows == 2 && reloaded(&stats), "{mode} : {stats}");
+        // Le moteur de référence, et --entailment-save off, ne relisent pas.
+        assert!(computed(&ask(&["--entailment-engine", "reference"]).1), "{mode}");
+        assert!(computed(&ask(&["--entailment-save", "off"]).1), "{mode}");
+        // Une écriture par une commande qui ignore l'inférence : le journal du magasin
+        // dit à la requête suivante ce qui a changé depuis le fichier.
+        work.ok(&["update", "--location", &store, "INSERT DATA { <http://example.org/b3> a <http://example.org/Article> }"]);
+        let (rows, stats) = ask(&[]);
+        assert!(rows == 3 && reloaded(&stats), "{mode} : {stats}");
+
+        // Un point de contrôle tronque le journal : il relit les triplets déduits, puis
+        // les réécrit pour l'état qu'il laisse.
+        let checkpoint = work.run(&["checkpoint", "--location", &store]);
+        let report = String::from_utf8_lossy(&checkpoint.stderr).into_owned();
+        assert!(checkpoint.status.success(), "{mode} : {report}");
+        assert!(report.contains("triplets déduits sauvegardés : 1 graphe complété relu, 1 réécrit"), "{mode} : {report}");
+        let (rows, stats) = ask(&[]);
+        assert!(rows == 3 && reloaded(&stats), "{mode} : {stats}");
+        if mode == "disk" {
+            let optimize = work.run(&["optimize", "--location", &store, "--entailment-memory", "64M"]);
+            let report = String::from_utf8_lossy(&optimize.stderr).into_owned();
+            assert!(optimize.status.success() && report.contains("1 graphe complété relu"), "{report}");
+            assert!(reloaded(&ask(&[]).1));
+        }
+        // Sans la relecture — sauvegarde désactivée, ou plafond de mémoire trop bas —, le
+        // fichier ne traverse pas le point de contrôle : les triplets déduits sont
+        // recalculés, et sauvegardés à nouveau.
+        for options in [["--entailment-save", "off"], ["--entailment-memory", "1K"]] {
+            let checkpoint = work.run(&[&["checkpoint", "--location", &store], &options[..]].concat());
+            let report = String::from_utf8_lossy(&checkpoint.stderr).into_owned();
+            assert!(checkpoint.status.success() && !report.contains("triplets déduits"), "{mode} {options:?} : {report}");
+            let (rows, stats) = ask(&[]);
+            assert!(rows == 3 && computed(&stats), "{mode} {options:?} : {stats}");
+            assert!(reloaded(&ask(&[]).1), "{mode} {options:?}");
+        }
+
+        // Un fichier abîmé est écarté : les triplets déduits sont recalculés.
+        let path = work.path(&format!("{store}/closure-99b48319f7c73c61.bin"));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 9;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let (rows, stats) = ask(&[]);
+        assert!(rows == 3 && computed(&stats), "{mode} : {stats}");
+        assert!(reloaded(&ask(&[]).1), "{mode}");
+
+        // Le serveur relit les triplets déduits avant d'écouter, et le dit.
+        let (mut server, banner) = spawn_server_with_banner(&work, &["--location", &store, "--entailment", "rdfs"]);
+        let announced = banner.iter().find(|line| line.starts_with("triplets déduits relus du disque : "));
+        assert!(announced.is_some_and(|line| line.contains(", pour 1 graphe complété, en ")), "{mode} : {banner:?}");
+        let url = format!("{}/sparql?query={}", server.url, "SELECT%20%3Fx%20WHERE%20%7B%20%3Fx%20a%20%3Chttp%3A%2F%2Fexample.org%2FPublication%3E%20%7D");
+        let answer = http_request("GET", &url, &[("Accept", "text/csv")], None).unwrap();
+        assert_eq!((answer.status, String::from_utf8_lossy(&answer.body).lines().count()), (200, 4), "{mode}");
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        // Sans fichier à relire, il n'en dit rien.
+        let (mut server, banner) = spawn_server_with_banner(&work, &["--location", &store, "--entailment", "rdfs", "--entailment-save", "off"]);
+        assert!(banner.iter().all(|line| !line.contains("triplets déduits")), "{mode} : {banner:?}");
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+    }
+    // Mauvais usage ; aide.
+    assert!(work.fails(&["query", "--location", "store-memory", "--entailment-save", "peut-être", query], 2).contains("on ou off"));
+    let help = work.ok(&["help", "entailment"]);
+    assert!(help.contains("--entailment-save <on|off>") && help.contains("closure-*.bin"), "{help}");
+    for command in ["query", "update", "dump", "serve", "checkpoint", "optimize"] {
+        assert!(work.ok(&[command, "--help"]).contains("--entailment-save"), "{command}");
+    }
+    assert!(work.ok(&["checkpoint", "--help"]).contains("--entailment-memory"));
 }

@@ -1,6 +1,6 @@
 # I4. Inférence RDFS — architecture et spécifications techniques
 
-> Chantier « inférence », document 4/6. Comment la version simple est construite, et pourquoi elle est
+> Chantier « inférence », document 4/7. Comment la version simple est construite, et pourquoi elle est
 > correcte et complète. Ce que la tenue à jour des triplets déduits y a changé — sections I4.7 « Mises à
 > jour », I4.8 et I4.9 — est signalé sur place et décrit en [I6](06-maintenance-incrementale.md). Les exigences sont en [I1](01-specifications-fonctionnelles.md), les textes de
 > référence en [I2](02-etat-de-l-art.md), les contraintes en [I3](03-contraintes-techniques.md).

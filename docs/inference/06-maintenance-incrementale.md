@@ -1,6 +1,6 @@
 # I6. Inférence — tenue à jour des triplets déduits
 
-> Chantier « inférence », document 6/6 : première étape de la **version optimisée**. Les documents I1 à I5
+> Chantier « inférence », document 6/7 : première étape de la **version optimisée**. Les documents I1 à I5
 > décrivent la version simple, qui reste dans le code et sert de référence à celle-ci.
 
 ## I6.1 Objet
@@ -16,14 +16,16 @@ quelques triplets répond en quelques millisecondes ([I6.7](#i67-mesures)).
 
 Rien d'autre ne change. Les réponses sont celles de la version simple — c'est le critère d'acceptation, et
 tout l'appareil de vérification de cette étape le contrôle ([I6.6](#i66-vérification)). Les triplets déduits
-restent en mémoire, jamais écrits dans le magasin ; l'inférence reste désactivée par défaut.
+restent en mémoire, jamais écrits dans le magasin ; l'inférence reste désactivée par défaut. (L'étape 2 en
+sauvegarde depuis une copie à côté du magasin, relue au redémarrage :
+[I7](07-sauvegarde-des-triplets-deduits.md).)
 
 La version optimisée se fera en quatre étapes, chacune livrée et relue séparément :
 
 | Étape | Contenu | État |
 |---|---|---|
 | **1** | **Tenue à jour des triplets déduits, en mémoire** | ce document |
-| 2 | Triplets déduits persistants en mode disque : plus de calcul à l'ouverture | à faire |
+| 2 | Sauvegarde des triplets déduits : plus de calcul au redémarrage | [I7](07-sauvegarde-des-triplets-deduits.md) |
 | 3 | Chaînage arrière : répondre sans fermeture | à faire |
 | 4 | Requêtes nommées, réécriture des requêtes d'après le schéma | à faire |
 
@@ -46,7 +48,7 @@ Limites assumées de cette étape :
 
 | Id | Limite |
 |---|---|
-| EF-INF-LIM-03 (révisée) | Les triplets déduits sont tenus à jour **tant que le processus vit**. Ils ne sont pas écrits sur disque : après un redémarrage, la première requête sous inférence les recalcule (étape 2). |
+| EF-INF-LIM-03 (révisée) | Les triplets déduits sont tenus à jour **tant que le processus vit**. Ils ne sont pas écrits sur disque : après un redémarrage, la première requête sous inférence les recalcule. **Levée par l'étape 2** ([I7](07-sauvegarde-des-triplets-deduits.md)) : dans un magasin durable, ils sont sauvegardés, et relus au redémarrage. |
 | EF-INF-LIM-06 | Le régime `d`, dont les fermetures ne sont pas gardées d'une requête à l'autre (EF-INF-LIM-05), n'est pas concerné : il recalcule à chaque requête, par le calcul semi-naïf (I6.4, « Premier calcul »). |
 | EF-INF-LIM-07 | Un graphe **incohérent** est recalculé à chaque écriture tant qu'il le reste : la contradiction, et le message qui la désigne, sont établis par le calcul complet. |
 | EF-INF-LIM-08 | Un retrait qui emporte une grande part du graphe, ou dont les conséquences sont très nombreuses, fait recalculer. Le coût est alors celui d'un calcul complet, précédé au pire d'une tentative de mise à jour qui en coûte à peu près autant. |
@@ -161,6 +163,9 @@ le journal ne rend que des suites complètes.
 La mise à jour est **paresseuse** : elle a lieu à la première requête qui demande la fermeture, non à
 l'écriture. Une écriture ne coûte donc que la copie de ses modifications dans le journal, et plusieurs
 écritures entre deux requêtes sont traitées d'un coup — un triplet ajouté puis retiré ne coûte rien.
+(Une exception depuis l'étape 2 : dans un magasin durable, l'écriture qui tronque le journal du magasin met à
+jour, avant de rendre la main, les fermetures dont le fichier serait sinon périmé —
+[I7.4](07-sauvegarde-des-triplets-deduits.md#i74-architecture).)
 
 ### Du journal au bilan d'un graphe
 
@@ -526,7 +531,8 @@ trois tours.
   (1,32 s contre 5,7 s).
 - **Un mot du vocabulaire RDFS employé pour la première fois, un graphe vidé d'un bloc, un graphe
   incohérent** : calcul complet, au prix du tableau « Premier calcul ».
-- **Au redémarrage** : rien n'est gardé sur disque.
+- **Au redémarrage** : à cette étape, rien n'est gardé sur disque. C'est ce que l'étape 2 a changé
+  ([I7.7](07-sauvegarde-des-triplets-deduits.md#i77-mesures)).
 
 ### Mémoire
 
@@ -580,7 +586,8 @@ cette étape passent toujours, parmi les 483 d'aujourd'hui, et les suites du W3C
 
 ## I6.9 Ce qui reste
 
-- **Au redémarrage, tout est à recalculer** : les triplets déduits ne sont pas sur disque. C'est l'étape 2.
+- **Au redémarrage, tout est à recalculer** : les triplets déduits ne sont pas sur disque. C'était l'objet de
+  l'étape 2, livrée depuis : [I7](07-sauvegarde-des-triplets-deduits.md).
 - **Les retraits de schéma restent coûteux** quand ils touchent beaucoup d'instances : il faut chercher une
   preuve à chacune de leurs conséquences. L'ordre d'examen des règles est celui de la table du régime ; un
   ordre choisi d'après le fait à prouver ferait mieux.

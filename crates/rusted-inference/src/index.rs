@@ -25,6 +25,9 @@ pub struct TripleSet {
 /// Octets occupés par un triplet d'un [`TripleSet`].
 pub const BYTES_PER_TRIPLE: usize = 3 * std::mem::size_of::<Triple>();
 
+/// Nombre de triplets à partir duquel [`TripleSet::from_sorted`] trie dans deux fils.
+const PARALLEL_SORT: usize = 1 << 16;
+
 fn merge_sorted(existing: &mut Vec<Triple>, mut added: Vec<Triple>) {
     if existing.is_empty() {
         *existing = added;
@@ -147,6 +150,39 @@ impl TripleSet {
         let mut set = Self::new();
         set.insert_all(triples);
         set
+    }
+
+    /// Construit l'ensemble à partir de ses triplets déjà triés dans l'ordre sujet,
+    /// prédicat, objet, sans répétition — ce que rend [`TripleSet::as_slice`] : c'est
+    /// ainsi qu'un ensemble écrit sur disque est relu. `None` s'ils ne le sont pas.
+    ///
+    /// Les deux autres ordres sont refaits par tri ; quand l'ensemble est grand, l'un
+    /// des deux l'est dans un second fil d'exécution.
+    pub fn from_sorted(spo: Vec<Triple>) -> Option<Self> {
+        if !spo.windows(2).all(|pair| pair[0] < pair[1]) {
+            return None;
+        }
+        let sorted = |order: fn(&Triple) -> Triple| -> Vec<Triple> {
+            let mut keys: Vec<Triple> = spo.iter().map(order).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let pos_order: fn(&Triple) -> Triple = |&[s, p, o]| [p, o, s];
+        let osp_order: fn(&Triple) -> Triple = |&[s, p, o]| [o, s, p];
+        let (pos, osp) = std::thread::scope(|scope| {
+            let helper = (spo.len() >= PARALLEL_SORT)
+                .then(|| std::thread::Builder::new().spawn_scoped(scope, || sorted(pos_order)).ok())
+                .flatten();
+            let osp = sorted(osp_order);
+            // Sans second fil (petit ensemble, ou création refusée), les deux tris se suivent.
+            let pos = match helper.map(|helper| helper.join()) {
+                Some(Ok(pos)) => pos,
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => sorted(pos_order),
+            };
+            (pos, osp)
+        });
+        Some(TripleSet { spo, pos, osp })
     }
 
     pub fn len(&self) -> usize {
@@ -526,6 +562,26 @@ mod tests {
             assert!(set.contains(triple));
         }
         assert!(!set.contains(&[10, 1, 1]));
+    }
+
+    #[test]
+    fn a_set_is_rebuilt_from_its_sorted_triples() {
+        let mut state = 0x0bad_cafe_1234_5678u64;
+        // De part et d'autre du seuil où le tri se fait dans deux fils.
+        for size in [0usize, 1, 2, 300, PARALLEL_SORT - 1, PARALLEL_SORT, PARALLEL_SORT + 4321] {
+            let span = 3 + (size as u64) / 40;
+            let triples: Vec<Triple> =
+                (0..size).map(|_| [1 + next(&mut state) % span, 1 + next(&mut state) % 7, 1 + next(&mut state) % span]).collect();
+            let set = TripleSet::from_triples(triples);
+            let rebuilt = TripleSet::from_sorted(set.as_slice().to_vec()).expect("triplets triés");
+            // Les trois ordres sont les mêmes : toute recherche répond de même.
+            assert_eq!(rebuilt, set, "{size} triplets tirés");
+        }
+        // Ni désordre, ni répétition.
+        assert_eq!(TripleSet::from_sorted(vec![[1, 2, 3], [1, 2, 2]]), None);
+        assert_eq!(TripleSet::from_sorted(vec![[1, 2, 3], [1, 2, 3]]), None);
+        assert_eq!(TripleSet::from_sorted(vec![[1, 2, 3], [2, 1, 1], [1, 9, 9]]), None);
+        assert_eq!(TripleSet::from_sorted(Vec::new()), Some(TripleSet::new()));
     }
 
     #[test]
