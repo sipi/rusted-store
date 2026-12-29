@@ -114,9 +114,9 @@ confrontation a fait écrire.
 | CI-N3 | Le travail `tests` de l'intégration continue les rejoue tous. | Qu'ils soient *inchangés* : aucun test ne le dit, l'historique du dépôt en fait foi. |
 | CI-N4, CI-V8 | `bench/compare_bench.py`, joué à chaque étape ; rapports dans [`mesures/`](mesures/). Depuis la consolidation, son verdict porte sur un intervalle de confiance, et il donne la moyenne géométrique que CI-N4 nomme — aucun outil ne la calculait (`bench/test_compare_bench.py`, **ajouté**). | L'intégration continue ne mesure pas les performances. |
 | CI-N5 | — | Une publication, non un test : [I5.5](05-planification.md#i55-mesures). |
-| CI-L1 | `the_memory_of_entailed_triples_is_capped` (plafond réglable ; 1 Gio par défaut : affirmation **ajoutée**) ; `maintained_closures_share_memory` (72 octets par triplet déduit : une borne haute, à un quart près). | — |
+| CI-L1 | `the_memory_of_entailed_triples_is_capped` (plafond réglable ; 1 Gio par défaut : affirmation **ajoutée**) ; `maintained_closures_share_memory` (72 octets par triplet déduit, à un huitième près, les triplets déduits étant comptés par les réponses : affirmation **resserrée** — la borne d'origine en admettait près du double). | — |
 | CI-L2 | `the_memory_of_entailed_triples_is_capped`. | — |
-| CI-L3 | `maintained_closures_share_memory` : ce que le plafond impute ne laisse pas place à une copie du graphe. | Une copie faite hors de l'imputation échapperait au test : c'est la structure du code qui l'exclut. Sous le moteur incrémental seulement. |
+| CI-L3 | `the_memory_of_entailed_triples_is_capped` (affirmation **ajoutée** — rien ne l'établissait : dix mille triplets entre deux cents termes, sous un plafond d'un seul ordre du graphe, 24 octets par triplet ; le régime `d`, qui recopie, y échoue, quand `rdfs` y calcule et en garde moins du quart) ; `maintained_closures_share_memory` (72 octets par triplet déduit : une copie d'un seul ordre n'y tiendrait pas). | Une copie faite hors de l'imputation échapperait aux tests : c'est la structure du code qui l'exclut. Sous le moteur de référence, dont le calcul demande davantage, seul ce qui est gardé est borné. |
 | CI-L4 | `the_deadline_covers_the_computation`, `reading_an_image_is_charged_and_bounded`. | — |
 | CI-L5 | `transitive_closure_of_a_chain` : cinq tours pour une chaîne de dix. | La borne générale tient au raisonnement (CI-R1), non à un test. |
 | CI-L6 | Une fermeture par graphe : `each_graph_is_closed_separately`. La part commune gardée une fois : `updated_closures_share_their_base_and_its_charge` ; `a_base_built_meanwhile_does_not_replace_the_one_held` et `concurrent_computations_of_the_same_closure_leave_one` (**ajoutés**, avec la correction décrite ci-dessous). | « Calculée une fois » ne vaut pas pour des requêtes simultanées : chacune peut la calculer (CI-P2). |
@@ -139,6 +139,11 @@ confrontation a fait écrire.
 **Ce qui manquait.** Quatre contraintes n'avaient aucun test : l'indépendance à l'ordre des règles (CI-J3),
 les deux contraintes de concurrence CI-P1 et CI-P2, et le cloisonnement des *crates* (CI-C4). Une cinquième,
 CI-C3, n'était vérifiée qu'à la main pour un magasin durable. Elles en ont un désormais.
+
+Deux autres étaient données pour établies par un essai qui ne les établissait pas — ce tableau l'a d'abord
+écrit à tort. La borne de mémoire de `maintained_closures_share_memory` laissait libre la moitié de ce
+qu'elle accordait : la place d'une copie entière du graphe (CI-L3), et de près de deux fois les 72 octets
+annoncés par triplet déduit (CI-L1). Elle est resserrée, et CI-L3 a son affirmation.
 
 **Un écart trouvé.** Le test de CI-P2 a montré que CI-L6 n'était pas tenue jusqu'au bout : deux requêtes qui
 calculaient ensemble les triplets déduits d'un même graphe laissaient en mémoire **deux** exemplaires de la

@@ -663,6 +663,21 @@ fn the_memory_of_entailed_triples_is_capped() {
     roomy.update(&format!("{PREFIXES}INSERT DATA {{ ex:s0 ex:p ex:autre }}")).unwrap();
     assert_eq!(count(&roomy, Entailment::Rdfs, "?s rdf:type rdfs:Resource . ?s ex:p ?o"), 401);
     assert!(roomy.entailment_memory().0 < 2 * used);
+    // CI-L3 : le graphe lui-même n'est pas recopié. Dix mille triplets entre deux cents
+    // termes, sous un plafond qui vaut un seul ordre du graphe — 24 octets par triplet.
+    const ONE_ORDER: u64 = 24 * 100 * 100;
+    let packed: String = (0..100).flat_map(|s| (0..100).map(move |o| format!("ex:s{s} ex:p ex:o{o} .\n"))).collect();
+    let subjects = "?x rdf:type rdfs:Resource . ?x ex:p ex:o0";
+    let dense = store_with_options(&packed, StoreOptions { entailment_memory: ONE_ORDER, ..StoreOptions::default() });
+    // Le régime D, qui recopie le graphe — littéraux ramenés à leur valeur —, n'y tient pas…
+    let outcome = dense.query_with(&format!("{PREFIXES}SELECT ?x WHERE {{ {subjects} }}"), &under(Entailment::D));
+    assert!(matches!(outcome, Err(Error::Evaluation(EvalError::EntailmentMemory))), "{outcome:?}");
+    // … quand `rdfs` y tient, calcul compris, et n'en garde pas le quart. Le moteur de
+    // référence demande davantage pendant son calcul : seul ce qu'il garde est borné ici.
+    let dense = if engine() == EntailmentEngine::Incremental { dense } else { store_with(&packed) };
+    assert_eq!(count(&dense, Entailment::Rdfs, subjects), 100);
+    let kept = dense.entailment_memory().0;
+    assert!(kept > 0 && kept < ONE_ORDER / 4, "{kept} octets imputés sous rdfs");
 }
 
 /// L'échéance d'une requête vaut aussi pour le calcul des triplets déduits.
@@ -1233,8 +1248,12 @@ fn maintained_closures_share_memory() {
     }
     let (triples, final_use) = (3100 + 150 * 60, store.entailment_memory().0);
     assert_eq!(count(&store, Entailment::Rdfs, resources), triples);
-    // Deux triplets déduits par triplet écrit, à peu de chose près ; 72 octets chacun.
-    assert!(final_use < 2 * 72 * triples as u64 * 5 / 4, "{final_use} octets pour {triples} triplets");
+    // CI-L1 : 72 octets par triplet déduit — trois ordres de 24 octets —, à un huitième
+    // près. Les triplets déduits sont comptés par les réponses : ce que `rdfs` rend de
+    // plus que le graphe. Une copie du graphe, fût-ce d'un seul ordre, n'y tiendrait pas
+    // (CI-L3).
+    let entailed = (count(&store, Entailment::Rdfs, "?s ?p ?o") - triples) as u64;
+    assert!(72 * entailed <= final_use && final_use < 72 * entailed * 9 / 8, "{final_use} octets pour {entailed} triplets déduits");
     let activity = store.entailment_activity();
     assert_eq!((activity.computed, activity.updated, activity.abandoned), (1, 160, 0));
 }
