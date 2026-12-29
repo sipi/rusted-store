@@ -33,6 +33,12 @@ d'elles n'est pas départagée ; sinon 0. L'écart d'ensemble n'y entre pas : à
 exécutions il établit un écart d'un pour cent, que le seul déplacement du code machine
 d'une construction à l'autre suffit à produire.
 
+L'intervalle garde du bruit de la machine, non du placement du code : une boucle courte
+va plus ou moins vite selon l'adresse où l'éditeur de liens la range, et cet écart-là
+est le même à chaque exécution. Une mesure de temps dégradée est donc à confirmer sur
+deux exécutables dont les fonctions sont alignées de la même façon (bench/README.md,
+« Placement du code ») ; le rapport le rappelle.
+
 Bibliothèque standard seulement.
 """
 import argparse
@@ -216,6 +222,8 @@ def report(samples, order, threshold):
     ]
     counts = {"dégradée": 0, "non départagée": 0, "tenue": 0}
     timed = []
+    # Mesures de temps dégradées : celles que le placement du code peut expliquer.
+    slower = 0
     for key in order:
         if key not in samples["before"] or key not in samples["after"]:
             continue
@@ -242,6 +250,8 @@ def report(samples, order, threshold):
                 low, high, _ = median_interval(ratios)
                 cell = "%.3f (%.3f – %.3f)" % (statistics.median(ratios), low, high)
                 verdict, state = judge(ratios, threshold, bearing)
+                if bearing and state == "dégradée":
+                    slower += 1
         if bearing:
             counts[state] += 1
         lines.append("| %s | %s | %s (%s – %s) | %s (%s – %s) | %s | %s |" % (
@@ -260,6 +270,12 @@ def report(samples, order, threshold):
         lines.append("")
         lines.append("Non départagée : ces exécutions ne disent ni que la mesure franchit le seuil, ni qu'elle le tient — "
                      "l'intervalle de confiance le contient, ou elles sont trop peu. Reprendre avec davantage d'exécutions (`--runs`).")
+    if slower:
+        lines.append("")
+        lines.append("Dégradée : l'écart est établi pour ces deux exécutables, non pour le code dont ils sont faits. Une boucle courte "
+                     "va plus ou moins vite selon l'adresse où l'éditeur de liens range son code machine, et une modification sans "
+                     "rapport la déplace. Avant de conclure, reprendre la comparaison sur deux exécutables construits avec "
+                     "`RUSTFLAGS=\"-C llvm-args=-align-all-functions=6\"` (bench/README.md, « Placement du code »).")
     code = 1 if counts["dégradée"] else 2 if counts["non départagée"] else 0
     return lines, code
 

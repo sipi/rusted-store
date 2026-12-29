@@ -343,6 +343,36 @@ d'ensemble n'entre pas dans le code de retour : à cent exécutions il établit 
 le seul déplacement du code machine d'une construction à l'autre suffit à produire — il est à lire, non à
 faire échouer une comparaison. Les essais du verdict sont dans `test_compare_bench.py`.
 
+**Placement du code.** L'intervalle garde du bruit de la machine. Il ne garde pas d'un écart qui tient aux
+deux exécutables eux-mêmes et se répète à chaque exécution, et le plus courant est le placement du code
+machine : une boucle courte va plus ou moins vite selon l'adresse où l'éditeur de liens la range, et toute
+modification, même sans rapport avec elle, déplace ce qui la suit. Le parcours complet d'un index (CP-04,
+CD-07) y est sensible : pendant la consolidation de l'inférence, il est sorti dégradé de 15 % en mode
+mémoire et de 18 % en mode disque, entre deux exécutables où son code était le même, instruction pour
+instruction, à 1 136 octets de distance
+([mesures](../docs/inference/mesures/sans-inference-consolidation.md)).
+
+Une mesure de temps *dégradée* se confirme donc avant de conclure, sur deux exécutables dont chaque
+fonction commence à une adresse multiple de 64 octets :
+
+```sh
+git worktree add /tmp/arbre-avant <révision d'avant>
+(cd /tmp/arbre-avant && RUSTFLAGS="-C llvm-args=-align-all-functions=6" CARGO_TARGET_DIR=/tmp/avant cargo build --release -p rusted-cli)
+RUSTFLAGS="-C llvm-args=-align-all-functions=6" CARGO_TARGET_DIR=/tmp/apres cargo build --release -p rusted-cli
+python3 bench/compare_bench.py /tmp/avant/release/rusted /tmp/apres/release/rusted --runs 30
+```
+
+Si l'écart disparaît, il tenait au placement et non au code. S'il demeure, le code devient le premier
+suspect, sans que ce soit acquis : l'alignement des fonctions n'efface qu'une part du placement — l'ordre
+des fonctions et l'adresse des boucles qu'elles contiennent diffèrent toujours d'un exécutable à l'autre.
+Dans les deux cas, l'exécutable ordinaire reste aussi lent qu'il a été mesuré : la vérification dit d'où
+vient l'écart, non qu'il n'existe pas.
+
+Cette option est passée telle quelle à LLVM, sans engagement du compilateur, et les exécutables qu'elle
+donne, plus gros de 2,5 %, ne servent qu'à cette comparaison : ce ne sont pas ceux que l'on publie. Le
+rapport rappelle la vérification, sous le tableau, dès qu'une mesure de temps porteuse d'un objectif est
+dégradée.
+
 ## Mesurer l'inférence
 
 Trois scripts de mesure et un générateur, hors du banc comparatif — Oxigraph, la référence, n'a pas d'inférence (voir
@@ -419,14 +449,16 @@ durées n'ont de sens que si la machine n'est pas suspendue pendant la mesure.
 ## Vérifier le banc lui-même
 
 ```sh
-python3 -m unittest discover -s bench     # 30 essais : lecture, forme canonique, isomorphisme, générateurs, verdict
+python3 -m unittest discover -s bench     # 53 essais : lecture, forme canonique, isomorphisme, générateurs, verdicts
 ```
 
 La comparaison de résultats est le cœur de la confiance dans le banc : ces essais vérifient qu'elle
 reconnaît deux graphes isomorphes, distingue deux graphes qui ne le sont pas, compare les nombres par
 valeur et les autres littéraux tels qu'ils sont écrits, et que les générateurs sont déterministes. Huit
 d'entre eux portent sur le verdict de `--fail-on-differences` : un écart donne le code 1, et une
-comparaison incomplète ou vide ne passe pas pour un accord.
+comparaison incomplète ou vide ne passe pas pour un accord. Vingt-trois portent sur la comparaison de deux
+exécutables (`test_compare_bench.py`) : les rangs de l'intervalle de confiance et le niveau qu'il tient sur
+des tirages, les rapports de coût, chaque verdict et son code de retour, l'écart d'ensemble.
 
 ## Limites
 

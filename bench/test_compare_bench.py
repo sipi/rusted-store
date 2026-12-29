@@ -137,6 +137,19 @@ class Verdict(unittest.TestCase):
         self.assertIn("**moins bon de 22 %** (de +19.0 à +30.0 %)", lines[3])
         self.assertIn("1.220 (1.190 – 1.300)", lines[3])
 
+    def test_an_established_loss_is_to_be_checked_against_code_placement(self):
+        # Une mesure de temps dégradée : le rapport dit comment écarter le placement du code.
+        lines, code = compare([("CD-04", WORSE)])
+        self.assertEqual(code, 1)
+        self.assertIn("-C llvm-args=-align-all-functions=6", lines[-1])
+        # Ni une mesure tenue, ni une mesure sans objectif n'appellent ce rappel ; ni une taille,
+        # même dégradée : elle ne doit rien à la vitesse du code.
+        size = ("CP-07", [1.25] * 3, "octets par triplet", False, 72.0)
+        for rows, expected in (([("CP-01", STEADY)], 0), ([("—", WORSE)], 0), ([size], 1)):
+            lines, code = compare(rows)
+            self.assertEqual(code, expected, rows)
+            self.assertFalse(any("align-all-functions" in line for line in lines), rows)
+
     def test_a_median_past_the_threshold_is_not_a_verdict(self):
         # L'ancien verdict, médiane contre médiane, aurait rendu 1.
         lines, code = compare([("CD-04", NOISY)])
