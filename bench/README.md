@@ -305,19 +305,73 @@ simultanée. Code de retour : 0 si toutes les bornes sont tenues, 1 sinon, 2 si 
 de dix fois le budget. Linux seulement. Des rapports sont versionnés dans
 [`docs/disque/mesures/`](../docs/disque/mesures/).
 
-**Comparaison de deux exécutables** (`compare_bench.py`). Lance tour à tour deux exécutables `rusted`
-sur `rusted bench`, plusieurs fois, et compare les médianes de chaque mesure ; sert à vérifier qu'un
-changement ne dégrade pas les performances (objectif CD-11 du mode disque : le mode mémoire ne perd pas
-plus de 10 % à l'ajout du mode disque) :
+**Comparaison de deux exécutables** (`compare_bench.py`). Lance deux exécutables `rusted` sur
+`rusted bench`, plusieurs fois, par paires — l'un juste après l'autre, dans un ordre alterné — ; sert à
+vérifier qu'un changement ne dégrade pas les performances (objectif CD-11 du mode disque : le mode mémoire
+ne perd pas plus de 10 % à l'ajout du mode disque) :
 
 ```sh
-python3 bench/compare_bench.py avant/rusted apres/rusted --runs 15
-python3 bench/compare_bench.py avant/rusted apres/rusted --runs 7 -- --storage disk
+python3 bench/compare_bench.py avant/rusted apres/rusted
+python3 bench/compare_bench.py avant/rusted apres/rusted --runs 25 -- --storage disk
 ```
 
-Code de retour : 1 si une mesure porteuse d'un objectif se dégrade de plus du seuil (`--threshold`,
-10 % par défaut). Sur une machine partagée, une seule exécution ne dit rien : le débit du parcours
-brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant la mise au point.
+Chaque mesure est donnée par sa médiane et son étendue, de chaque côté. L'écart est jugé paire par
+paire : chaque paire d'exécutions donne un rapport de coût, temps après sur temps avant (un débit est
+ramené à un temps) ; le tableau donne la médiane de ces rapports et son intervalle de confiance à 95 %,
+tiré des statistiques d'ordre — il ne suppose rien de la forme du bruit, et son niveau est exact.
+
+Le verdict porte sur l'intervalle, non sur la médiane : sur une machine partagée, une médiane franchit
+un seuil par hasard — une comparaison sur quatre l'a fait pendant la mise au point de la sauvegarde des
+triplets déduits ([mesures](../docs/inference/mesures/sans-inference-sauvegarde.md)), et le débit du
+parcours brut d'un index a varié de ± 25 % d'une exécution à l'autre pendant celle du mode disque. Une
+mesure porteuse d'un objectif est :
+
+- **dégradée** si tout l'intervalle est au-delà du seuil (`--threshold`, 10 % par défaut) ;
+- **non départagée** si l'intervalle contient le seuil — ces exécutions ne disent ni qu'elle le
+  franchit, ni qu'elle le tient ; c'est aussi le verdict sous six exécutions, où aucun intervalle
+  n'atteint 95 % ;
+- tenue sinon.
+
+Sous le tableau vient l'**écart d'ensemble** : la moyenne géométrique des rapports de coût de toutes les
+mesures de temps, prise paire par paire, avec le même intervalle. Elle est « dans le bruit » si
+l'intervalle contient 1. Le bruit propre à chaque mesure s'y compense : elle départage des écarts de
+quelques pour cent qu'aucune mesure ne départage seule.
+
+Code de retour : 1 si une mesure porteuse d'un objectif est dégradée ; sinon 2 si l'une d'elles n'est pas
+départagée — reprendre alors avec davantage d'exécutions (`--runs`, 15 par défaut) ; sinon 0. L'écart
+d'ensemble n'entre pas dans le code de retour : à cent exécutions il établit un écart d'un pour cent, que
+le seul déplacement du code machine d'une construction à l'autre suffit à produire — il est à lire, non à
+faire échouer une comparaison. Les essais du verdict sont dans `test_compare_bench.py`.
+
+**Placement du code.** L'intervalle garde du bruit de la machine. Il ne garde pas d'un écart qui tient aux
+deux exécutables eux-mêmes et se répète à chaque exécution, et le plus courant est le placement du code
+machine : une boucle courte va plus ou moins vite selon l'adresse où l'éditeur de liens la range, et toute
+modification, même sans rapport avec elle, déplace ce qui la suit. Le parcours complet d'un index (CP-04,
+CD-07) y est sensible : pendant la consolidation de l'inférence, il est sorti dégradé de 15 % en mode
+mémoire et de 18 % en mode disque, entre deux exécutables où son code était le même, instruction pour
+instruction, à 1 136 octets de distance
+([mesures](../docs/inference/mesures/sans-inference-consolidation.md)).
+
+Une mesure de temps *dégradée* se confirme donc avant de conclure, sur deux exécutables dont chaque
+fonction commence à une adresse multiple de 64 octets :
+
+```sh
+git worktree add /tmp/arbre-avant <révision d'avant>
+(cd /tmp/arbre-avant && RUSTFLAGS="-C llvm-args=-align-all-functions=6" CARGO_TARGET_DIR=/tmp/avant cargo build --release -p rusted-cli)
+RUSTFLAGS="-C llvm-args=-align-all-functions=6" CARGO_TARGET_DIR=/tmp/apres cargo build --release -p rusted-cli
+python3 bench/compare_bench.py /tmp/avant/release/rusted /tmp/apres/release/rusted --runs 30
+```
+
+Si l'écart disparaît, il tenait au placement et non au code. S'il demeure, le code devient le premier
+suspect, sans que ce soit acquis : l'alignement des fonctions n'efface qu'une part du placement — l'ordre
+des fonctions et l'adresse des boucles qu'elles contiennent diffèrent toujours d'un exécutable à l'autre.
+Dans les deux cas, l'exécutable ordinaire reste aussi lent qu'il a été mesuré : la vérification dit d'où
+vient l'écart, non qu'il n'existe pas.
+
+Cette option est passée telle quelle à LLVM, sans engagement du compilateur, et les exécutables qu'elle
+donne, plus gros de 2,5 %, ne servent qu'à cette comparaison : ce ne sont pas ceux que l'on publie. Le
+rapport rappelle la vérification, sous le tableau, dès qu'une mesure de temps porteuse d'un objectif est
+dégradée.
 
 ## Mesurer l'inférence
 
@@ -395,14 +449,16 @@ durées n'ont de sens que si la machine n'est pas suspendue pendant la mesure.
 ## Vérifier le banc lui-même
 
 ```sh
-python3 -m unittest discover -s bench     # 30 essais : lecture, forme canonique, isomorphisme, générateurs, verdict
+python3 -m unittest discover -s bench     # 53 essais : lecture, forme canonique, isomorphisme, générateurs, verdicts
 ```
 
 La comparaison de résultats est le cœur de la confiance dans le banc : ces essais vérifient qu'elle
 reconnaît deux graphes isomorphes, distingue deux graphes qui ne le sont pas, compare les nombres par
 valeur et les autres littéraux tels qu'ils sont écrits, et que les générateurs sont déterministes. Huit
 d'entre eux portent sur le verdict de `--fail-on-differences` : un écart donne le code 1, et une
-comparaison incomplète ou vide ne passe pas pour un accord.
+comparaison incomplète ou vide ne passe pas pour un accord. Vingt-trois portent sur la comparaison de deux
+exécutables (`test_compare_bench.py`) : les rangs de l'intervalle de confiance et le niveau qu'il tient sur
+des tirages, les rapports de coût, chaque verdict et son code de retour, l'écart d'ensemble.
 
 ## Limites
 

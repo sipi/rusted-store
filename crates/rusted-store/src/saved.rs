@@ -1,12 +1,14 @@
 //! Fermetures sauvegardées : les triplets déduits d'un graphe, écrits à côté du magasin.
 //!
 //! Chaque fermeture gardée sur disque l'est dans son fichier, `closure-<clé>.bin`, dans
-//! le répertoire du magasin. Le fichier dit pour quel régime, quels graphes et quel état
-//! du magasin il vaut — l'état est désigné par sa position dans le journal
-//! ([`JournalPosition`]) — puis porte l'image de la fermeture ([`Closure::write`]).
+//! le répertoire du magasin. Le fichier dit par quel code il a été écrit ([`SOURCES`]),
+//! pour quel régime, quels graphes et quel état du magasin il vaut — l'état est désigné
+//! par sa position dans le journal ([`JournalPosition`]) — puis porte l'image de la
+//! fermeture ([`Closure::write`]).
 //!
 //! ```text
 //! en-tête   « RSTDCLOS », format (u32)
+//!           empreinte des sources du logiciel (u64)
 //!           régime : longueur (u8), nom
 //!           graphes : nombre (u32), identifiants (u64 ; 0 : le graphe par défaut)
 //!           position dans le journal : fichier, longueur, condensé (u64 chacun)
@@ -17,10 +19,12 @@
 //!
 //! Un fichier est remplacé d'un coup : écrit sous un nom temporaire, synchronisé si le
 //! magasin synchronise son journal, puis renommé. Ce n'est jamais qu'une copie de ce qui
-//! se recalcule : un fichier absent, altéré, périmé ou étranger est ignoré, et la
-//! fermeture est recalculée. Les règles qui décident d'écrire et de relire sont dans
-//! [`crate::Inference`].
+//! se recalcule : un fichier absent, altéré, périmé, étranger ou écrit par un autre code
+//! est ignoré, et la fermeture est recalculée. Les règles qui décident d'écrire et de
+//! relire sont dans
+//! [`crate::closures::Inference`].
 
+use crate::inference;
 use rusted_sparql::{Closure, ClosureKey, Entailment};
 use rusted_storage::persist::crc32_update;
 use rusted_storage::{Id, JournalPosition, id};
@@ -29,12 +33,39 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"RSTDCLOS";
-const FORMAT: u32 = 1;
+/// Format du fichier : 2 depuis que l'en-tête porte l'empreinte des sources.
+const FORMAT: u32 = 2;
+/// Empreinte des sources dont dépend ce qu'un fichier contient, calculée à la
+/// construction (`build.rs`, `sources.rs`) : celles de cette *crate* et de toutes celles
+/// du dépôt dont elle dépend. Un fichier n'est relu que par une construction du logiciel
+/// qui a la même : ce qu'il porte ne vaut que pour le code qui l'a calculé.
+pub(crate) const SOURCES: u64 = hexadecimal(env!("RUSTED_STORE_SOURCES"));
+/// Octets du début de l'en-tête, de longueur fixe : marque, format, empreinte des
+/// sources, longueur du nom du régime.
+const FIXED: usize = 8 + 4 + 8 + 1;
 const PREFIX: &str = "closure-";
 const SUFFIX: &str = ".bin";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 /// Octets des tampons d'écriture et de lecture.
 const BUFFER: usize = 1 << 16;
+
+/// Valeur d'une suite de chiffres hexadécimaux, à la compilation.
+const fn hexadecimal(text: &str) -> u64 {
+    let digits = text.as_bytes();
+    assert!(!digits.is_empty() && digits.len() <= 16, "empreinte des sources mal formée");
+    let mut value = 0u64;
+    let mut at = 0;
+    while at < digits.len() {
+        let digit = match digits[at] {
+            byte @ b'0'..=b'9' => byte - b'0',
+            byte @ b'a'..=b'f' => byte - b'a' + 10,
+            _ => panic!("empreinte des sources mal formée"),
+        };
+        value = value << 4 | digit as u64;
+        at += 1;
+    }
+    value
+}
 
 /// Journal écrit depuis la sauvegarde d'une fermeture, en octets, à partir duquel elle
 /// est réécrite : autant que pèse son fichier — ce qu'il en coûte de la tenir sur disque
@@ -105,12 +136,13 @@ impl Header {
         ClosureKey { graphs: self.graphs.as_slice().into(), regime: self.regime }
     }
 
-    fn encode(key: &ClosureKey, position: &JournalPosition) -> io::Result<Vec<u8>> {
+    fn encode(key: &ClosureKey, position: &JournalPosition, sources: u64) -> io::Result<Vec<u8>> {
         let too_long = || io::Error::other("clé de fermeture trop longue");
         let name = key.regime.name().as_bytes();
         let mut header = Vec::with_capacity(64 + 8 * key.graphs.len());
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(&FORMAT.to_le_bytes());
+        header.extend_from_slice(&sources.to_le_bytes());
         header.push(u8::try_from(name.len()).map_err(|_| too_long())?);
         header.extend_from_slice(name);
         header.extend_from_slice(&u32::try_from(key.graphs.len()).map_err(|_| too_long())?.to_le_bytes());
@@ -143,18 +175,24 @@ impl Read for Reader {
 }
 
 impl Reader {
-    /// Ouvre le fichier et lit son en-tête ; `None` s'il manque ou si son en-tête n'est
-    /// pas celui d'un fichier de fermeture de ce format.
+    /// Ouvre le fichier et lit son en-tête ; `None` s'il manque, si son en-tête n'est pas
+    /// celui d'un fichier de fermeture de ce format, ou s'il a été écrit par un autre
+    /// code que celui-ci ([`SOURCES`]).
     pub(crate) fn open(path: &Path) -> Option<(Reader, Header)> {
         let file = File::open(path).ok()?;
         let bytes = file.metadata().ok()?.len();
         let mut reader = Reader { input: BufReader::with_capacity(BUFFER, file), crc: !0 };
-        let mut fixed = [0u8; 13];
+        let mut fixed = [0u8; FIXED];
         reader.read_exact(&mut fixed).ok()?;
         if fixed[..8] != MAGIC[..] || fixed[8..12] != FORMAT.to_le_bytes() {
             return None;
         }
-        let mut name = vec![0u8; usize::from(fixed[12])];
+        // Écrit par une autre construction du logiciel : ce que le fichier porte a été
+        // calculé par un autre code, et ne vaut pas pour celui-ci.
+        if fixed[12..20] != SOURCES.to_le_bytes() && !inference::mutation::is("save:sources-not-checked") {
+            return None;
+        }
+        let mut name = vec![0u8; usize::from(fixed[20])];
         reader.read_exact(&mut name).ok()?;
         let regime = Entailment::ALL.into_iter().find(|regime| regime.name().as_bytes() == name)?;
         let count = u64::from(reader.u32()?);
@@ -171,7 +209,7 @@ impl Reader {
         if reader.u32()? != computed {
             return None;
         }
-        let header_bytes = 13 + name.len() as u64 + 4 + 8 * count + 24 + 4;
+        let header_bytes = FIXED as u64 + name.len() as u64 + 4 + 8 * count + 24 + 4;
         let image = bytes.checked_sub(header_bytes + 4)?;
         Some((reader, Header { regime, graphs, position, image, bytes }))
     }
@@ -226,9 +264,22 @@ pub(crate) fn write(
     closure: &Closure,
     sync: bool,
 ) -> io::Result<u64> {
+    write_as(SOURCES, directory, key, position, closure, sync)
+}
+
+/// Comme [`write`], sous l'empreinte des sources `sources` : un fichier tel que
+/// l'écrirait une autre construction du logiciel (essais).
+pub(crate) fn write_as(
+    sources: u64,
+    directory: &Path,
+    key: &ClosureKey,
+    position: &JournalPosition,
+    closure: &Closure,
+    sync: bool,
+) -> io::Result<u64> {
     let temporary = directory.join(temporary_name(key));
     let written = (|| -> io::Result<u64> {
-        let header = Header::encode(key, position)?;
+        let header = Header::encode(key, position, sources)?;
         let mut out = BufWriter::with_capacity(BUFFER, Writer { file: File::create(&temporary)?, crc: !0, bytes: 0 });
         out.write_all(&header)?;
         closure.write(&mut out)?;
@@ -328,6 +379,17 @@ mod tests {
         assert_eq!(names.len(), keys.len());
         assert!(is_file_of(Path::new("/ailleurs/closure-99b48319f7c73c61.bin"), &default_graph));
         assert!(!is_file_of(Path::new("/ailleurs/closure-99b48319f7c73c61.bin"), &keys[1]));
+    }
+
+    /// L'empreinte des sources est lue, à la compilation, dans ce que le script de
+    /// construction a remis : seize chiffres hexadécimaux.
+    #[test]
+    fn the_fingerprint_of_the_sources_is_read_at_compile_time() {
+        assert_eq!(hexadecimal("0"), 0);
+        assert_eq!(hexadecimal("00ff"), 255);
+        assert_eq!(hexadecimal("0123456789abcdef"), 0x0123_4567_89AB_CDEF);
+        assert_eq!(hexadecimal("ffffffffffffffff"), u64::MAX);
+        assert_eq!(format!("{SOURCES:016x}"), env!("RUSTED_STORE_SOURCES"));
     }
 
     #[test]

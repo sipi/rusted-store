@@ -48,7 +48,7 @@ Avancement de la version optimisée :
 | EF-INF-SAU-01 | Dans un magasin durable (`--location`), sous le moteur incrémental, les triplets déduits de chaque graphe complété — un graphe, ou la fusion de plusieurs — sont sauvegardés dans le dossier du magasin, sous les régimes `rdf`, `rdfs` et `rhodf`. |
 | EF-INF-SAU-02 | Après un redémarrage — arrêt ordinaire ou arrêt brutal —, ils sont relus au lieu d'être recalculés, et portés à l'état courant du magasin par ce que son journal rapporte depuis leur écriture. |
 | EF-INF-SAU-03 | Les réponses sont celles d'un magasin qui recalcule tout : mêmes triplets, mêmes refus pour incohérence, mêmes messages. |
-| EF-INF-SAU-04 | Un fichier n'est jamais cru sur parole. Absent, tronqué, altéré, mal nommé, écrit par un autre magasin, par une autre version du logiciel, sous d'autres règles, ou pour un état que le journal ne relie plus à l'état courant : il est écarté, et les triplets déduits sont recalculés. Aucun fichier ne peut fausser une réponse ni faire échouer une requête. |
+| EF-INF-SAU-04 | Un fichier n'est jamais cru sur parole. Absent, tronqué, altéré, mal nommé, écrit par un autre magasin, par une autre construction du logiciel, sous d'autres règles, ou pour un état que le journal ne relie plus à l'état courant : il est écarté, et les triplets déduits sont recalculés. Aucun fichier ne peut fausser une réponse ni faire échouer une requête. |
 | EF-INF-SAU-05 | Un fichier ne désigne jamais un état que le magasin pourrait perdre : l'état pour lequel il vaut est durable avant lui. |
 | EF-INF-SAU-06 | Les triplets déduits sauvegardés traversent les points de contrôle et les compactages, demandés ou entraînés par une écriture, dans les deux modes de stockage. |
 | EF-INF-SAU-07 | L'exploitant peut désactiver la sauvegarde (`--entailment-save off`) : rien n'est alors écrit ni relu. Supprimer les fichiers d'un magasin fermé ne perd aucune donnée. |
@@ -66,7 +66,7 @@ Limites assumées de cette étape :
 | EF-INF-LIM-09 | **Écritures en mode disque.** Quand une écriture tronque le journal du magasin, les fichiers qu'elle périme sont réécrits dans la foulée, par le fil qui a validé : cette écriture attend. Sous un petit budget de stockage, où le journal est tronqué souvent, des écritures soutenues sont ralenties — à vingt universités sous un budget de 16 Mio, vingt écritures de 6 000 triplets prennent 2,5 s au lieu de 1,0 s ([I7.7](#i77-mesures)). |
 | EF-INF-LIM-10 | **Ce que la mémoire ne tient pas ne traverse pas une troncature entraînée par une écriture** : un fichier que le processus n'a pas relu est alors périmé, et ses triplets déduits sont recalculés à la première requête qui les demande. (`rusted serve` relit tout au démarrage ; un point de contrôle demandé relit d'abord.) De même après un arrêt brutal survenu entre la troncature et la réécriture. |
 | EF-INF-LIM-11 | **Démarrage et maintenance.** `rusted serve` relit avant d'écouter : son démarrage s'allonge du temps de la relecture. `rusted checkpoint` et `rusted optimize` relisent les fichiers, puis les réécrivent. |
-| EF-INF-LIM-12 | **Les fichiers ne passent pas d'une version du logiciel à l'autre** : ils sont alors écartés, et les triplets déduits recalculés une fois. Entre deux constructions qui portent le même numéro de version, ils sont gardés : voir « Ce que le fichier engage » ([I7.5](#i75-pourquoi-une-fermeture-relue-est-juste)). |
+| EF-INF-LIM-12 (révisée) | **Les fichiers ne passent pas d'une construction du logiciel à l'autre.** Un fichier n'est relu que par un exécutable fait des mêmes sources que celui qui l'a écrit ; sinon il est écarté, et les triplets déduits sont recalculés une fois. Toute modification des sources de `rusted-store` ou des *crates* dont elle dépend compte, même sans effet sur ce qui est déduit : voir « Ce que le fichier engage » ([I7.5](#i75-pourquoi-une-fermeture-relue-est-juste)). Jusqu'à la consolidation ([I7.10](#i710-consolidation)), seul un changement du numéro de version écartait les fichiers. |
 | EF-INF-LIM-13 | **Place sur disque** : 24 octets par triplet déduit, pour chaque graphe complété et chaque régime interrogés, en plus des données. |
 
 La limite EF-INF-LIM-04 demeure : les triplets déduits d'un graphe tiennent en mémoire. Le fichier est relu
@@ -173,7 +173,8 @@ Un fichier par fermeture, dans le dossier du magasin : `closure-<clé>.bin`, où
 64 bits du régime et des graphes (`closure-99b48319f7c73c61.bin` pour le graphe par défaut sous `rdfs`).
 
 ```text
-en-tête   « RSTDCLOS », format du fichier
+en-tête   « RSTDCLOS », format du fichier (2)
+          empreinte des sources du logiciel qui a écrit le fichier (I7.5)
           régime ; graphes (leurs identifiants ; 0 : le graphe par défaut)
           position de l'état dans le journal : fichier, longueur, condensé
           CRC-32 de l'en-tête
@@ -186,13 +187,14 @@ image     format de l'image ; version du logiciel ; régime
 fin       CRC-32 de tout ce qui précède
 ```
 
-Il pèse 24 octets par triplet déduit, plus quelque 150 octets : 2 133 482 octets pour les 88 889 triplets
+Il pèse 24 octets par triplet déduit, plus quelque 150 octets : 2 133 490 octets pour les 88 889 triplets
 déduits d'une université sous `rdfs`, 40 Mio pour les 1 755 668 de vingt universités. En mémoire, la même
 fermeture en occupe le triple : les trois ordres de tri. Le fichier n'en porte qu'un ; les deux autres sont
 refaits par tri à la relecture, l'un d'eux dans un second fil d'exécution quand la fermeture est grande.
 
 Le fichier ne contient ni les triplets explicites, ni la base du régime — quelques centaines de triplets,
-recalculés à chaque ouverture —, mais il porte l'**empreinte** de la théorie sous laquelle il a été écrit.
+recalculés à chaque ouverture —, mais il porte l'**empreinte** de la théorie sous laquelle il a été écrit,
+et, depuis la consolidation, celle des sources du logiciel qui l'a écrit.
 Les termes y sont désignés par leurs identifiants du dictionnaire, qui valent d'une ouverture à l'autre.
 
 Un fichier est remplacé d'un coup : écrit sous un nom temporaire (`closure-<clé>.tmp`), synchronisé sur le
@@ -386,24 +388,41 @@ fichier a été écrit, et à la mise à jour de la première étape.
 **Ce que le fichier engage.** La première condition suppose juste le logiciel qui a écrit le fichier.
 L'empreinte de la théorie détecte un changement de règles. Elle ne détecte pas une correction du *calcul* qui
 laisserait les règles intactes : un fichier écrit avant la correction porterait des triplets que le code
-corrigé ne déduirait plus. D'où deux garde-fous.
+corrigé ne déduirait plus, sans qu'aucune somme de contrôle le voie. Le numéro de version que porte l'image
+— celui du paquet, `0.1.0` aujourd'hui — n'y suffit pas : il ne change pas d'un commit à l'autre.
 
-- L'image porte le numéro de version du logiciel — celui du paquet, `0.1.0` aujourd'hui —, et n'est pas
-  relue sous un autre (EF-INF-LIM-12).
-- Ce numéro ne change pas d'un commit à l'autre. Entre deux constructions qui le partagent, c'est le numéro
-  de format de l'image qui fait foi (`IMAGE_FORMAT`, `crates/rusted-sparql/src/entailment.rs`) : **toute
-  modification de ce qui est déduit ou de ce que l'image contient doit l'augmenter.** Un essai épingle
-  l'image d'une fermeture connue (`the_image_of_a_known_closure_is_pinned`) : il échoue quand elle change,
-  et rappelle la règle. Il ne voit pas un changement sans effet sur son graphe d'essai.
+Chaque fichier porte donc, dans son en-tête, l'**empreinte des sources** du logiciel qui l'a écrit, et n'est
+relu que par un exécutable fait des mêmes sources (EF-INF-LIM-12).
 
-Le second garde-fou est une discipline, non une garantie : c'est le point faible du dispositif pour qui
-développe le moteur sur un magasin qui a déjà servi. En cas de doute, supprimer les fichiers `closure-*.bin`
-d'un magasin fermé est toujours sûr.
+- L'empreinte est calculée à la construction (`crates/rusted-store/build.rs`, `src/sources.rs`), sur les
+  chemins et les contenus de tous les fichiers des répertoires `src/` de `rusted-store` et des cinq *crates*
+  du dépôt dont elle dépend : `rusted-model`, `rusted-io`, `rusted-storage`, `rusted-inference`,
+  `rusted-sparql`. Le dépôt n'a aucune dépendance extérieure : c'est tout le code qui calcule une fermeture,
+  lit le magasin, ou décide pour quel état un fichier vaut. Un essai compare cette liste aux manifestes ; un
+  autre, l'empreinte compilée aux sources présentes.
+- Aucun tri n'est fait parmi ces sources. Dire lesquelles peuvent changer une fermeture demanderait d'en
+  juger à chaque modification : c'est la discipline que l'empreinte remplace. Le prix est que **toute**
+  modification — un commentaire, un essai unitaire rangé sous `src/`, un analyseur — écarte les fichiers :
+  les triplets déduits sont alors recalculés une fois, à la première requête qui les demande.
+- L'empreinte ne couvre ni le compilateur, ni les options de construction : deux exécutables faits des mêmes
+  sources se relisent l'un l'autre.
+- `rusted-store` ne se construit plus qu'à côté des autres *crates* du dépôt : ailleurs, la construction
+  échoue plutôt que de produire une empreinte qui ne couvrirait pas tout.
+
+Ce contrôle date de la consolidation qui a suivi cette étape ([I7.10](#i710-consolidation)). Avant elle,
+entre deux constructions de même numéro de version, le garde-fou était une discipline — augmenter le numéro
+de format de l'image (`IMAGE_FORMAT`, `crates/rusted-sparql/src/entailment.rs`) à chaque modification de ce
+qui est déduit —, et c'était le point faible du dispositif : un oubli, et un magasin qui avait déjà servi
+répondait faux, sans erreur. `IMAGE_FORMAT` ne dit plus que la forme de l'image. L'essai qui épingle l'image
+d'une fermeture connue (`the_image_of_a_known_closure_is_pinned`) demeure : il signale un changement de ce
+qui est déduit, voulu ou non ; plus rien ne dépend de ce qu'en fait la personne qui le lit.
+
+Supprimer les fichiers `closure-*.bin` d'un magasin fermé reste toujours sûr.
 
 **Ce que les contrôles ne font pas.** Ils protègent des accidents — panne, copie partielle, fichier d'un
 autre magasin, journal restauré —, non d'une altération délibérée : un CRC-32 et un condensé de 64 bits ne
-sont pas des empreintes cryptographiques. Qui peut écrire dans le dossier d'un magasin peut de toute façon
-en modifier les données.
+sont pas des empreintes cryptographiques, et l'empreinte des sources (FNV-1a, 64 bits) non plus. Qui peut
+écrire dans le dossier d'un magasin peut de toute façon en modifier les données.
 
 ## I7.6 Vérification
 
@@ -419,10 +438,11 @@ contrôle sans rien vérifier. Les essais comptent donc ce qui a été calculé,
 |---|---|---|
 | Stockage | Essais de `journal.rs` (étendus). | Les positions : le journal relu d'une position à un état est confronté à ce que l'observateur des validations a reçu, dans les deux modes, à travers réouvertures, points de contrôle et changements de segment. Un journal altéré, amputé ou retiré ne relie plus rien ; une fin de journal réécrite autrement, la position d'un autre magasin, ne sont pas reconnues ; un point de contrôle, demandé ou entraîné par une validation, est annoncé à l'observateur et périme les positions antérieures ; la distance entre deux positions est ce que le journal a reçu. |
 | Ensembles | `a_set_is_rebuilt_from_its_sorted_triples` (`index.rs`). | Un ensemble refait à partir de ses triplets triés est l'ensemble d'origine, ses trois ordres compris, de part et d'autre de la taille où le tri se partage entre deux fils ; des triplets mal triés ou répétés sont refusés. |
-| Image | Sept essais de `entailment.rs` (`rusted-sparql`). | L'image d'une fermeture connue est épinglée, octet pour octet hors version et empreinte : qui change ce qui est déduit ou écrit doit changer le numéro de format ([I7.5](#i75-pourquoi-une-fermeture-relue-est-juste)). Une fermeture relue de son image est celle qui a été écrite — triplets déduits, état propre, mesures — et se met à jour comme elle ; la contradiction d'un graphe incohérent est gardée ; une image tronquée à chaque longueur, suivie d'octets en trop, d'un autre format, d'une autre version, d'un autre régime, ou dont les triplets sont échangés, répétés ou nuls, n'est pas relue ; un décompte démesuré ne fait rien réserver ; une image n'est relue que sous sa théorie ; la relecture est imputée au budget avant de rien réserver et se plie à l'échéance ; une fermeture relue est portée à l'état courant, ou déclarée à recalculer. |
+| Image | Sept essais de `entailment.rs` (`rusted-sparql`). | L'image d'une fermeture connue est épinglée, octet pour octet hors version et empreinte : un changement de ce qui est déduit ou écrit se voit ([I7.5](#i75-pourquoi-une-fermeture-relue-est-juste)). Une fermeture relue de son image est celle qui a été écrite — triplets déduits, état propre, mesures — et se met à jour comme elle ; la contradiction d'un graphe incohérent est gardée ; une image tronquée à chaque longueur, suivie d'octets en trop, d'un autre format, d'une autre version, d'un autre régime, ou dont les triplets sont échangés, répétés ou nuls, n'est pas relue ; un décompte démesuré ne fait rien réserver ; une image n'est relue que sous sa théorie ; la relecture est imputée au budget avant de rien réserver et se plie à l'échéance ; une fermeture relue est portée à l'état courant, ou déclarée à recalculer. |
 | Fichier | Quatre essais de `saved.rs` ; `a_closure_file_says_what_it_holds`. | Noms stables d'une version à l'autre ; ce qui se sauvegarde et ce qui ne se sauvegarde pas ; seuil de réécriture ; recensement du dossier. Le fichier dit de quelle fermeture et de quel état il s'agit ; **un octet altéré, à chaque place du fichier tour à tour**, une troncature à chaque longueur, un octet de trop : il n'est plus relu. |
-| Dépôt | Sept essais de `rusted-store` (`lib.rs`). | Une requête attardée laisse en place le fichier d'un état plus récent, et ne dépose pas ce qu'elle calcule pour elle-même. Un fichier n'est réécrit qu'après son poids de journal : cent écritures, cent requêtes, de cinq à sept sauvegardes, de plus en plus espacées. Les points de contrôle, demandés ou entraînés par une validation, font réécrire les fichiers qu'ils dépassent, en mode disque aussi. **Arrêt à chaque étape d'une validation** du mode disque, que la transaction survive ou non, qu'elle tronque le journal ou non : le fichier est relu à bon escient, ou écarté. Après trois écritures de fichier manquées, le dépôt cesse d'essayer, et les requêtes n'en savent rien. **Lecture en échec** en mode disque, par un octet altéré dans chaque fichier d'index : la requête sous inférence échoue, aucun fichier n'est écrit, ni par elle, ni par la suivante, ni par un point de contrôle ; les fichiers d'index rétablis, le magasin rouvert recalcule et répond juste. |
-| Magasin | Quatorze scénarios (`tests/scenarios/inference/saved.rs`), joués dans les deux modes de stockage, sous les deux moteurs. | Voir ci-dessous. |
+| Empreinte des sources | Cinq des six essais de `sources.rs` ; `the_fingerprint_of_the_sources_is_read_at_compile_time` (`saved.rs`). Ajoutés à la consolidation ([I7.10](#i710-consolidation)). | L'empreinte ne dépend pas de l'ordre dans lequel le système énumère les fichiers ; un fichier ajouté, retiré, renommé, déplacé ou modifié — fût-ce d'un commentaire — la change ; un répertoire manquant est une erreur, non une empreinte partielle ; sa valeur est épinglée sur un arbre d'essai. L'empreinte compilée est celle des sources présentes. La liste des *crates* couvertes est comparée aux manifestes, de proche en proche : une dépendance ajoutée et oubliée fait échouer l'essai. |
+| Dépôt | Neuf essais de `rusted-store` (`closures.rs`), dont deux ajoutés à la consolidation. | Une requête attardée laisse en place le fichier d'un état plus récent, et ne dépose pas ce qu'elle calcule pour elle-même. Un fichier n'est réécrit qu'après son poids de journal : cent écritures, cent requêtes, de cinq à sept sauvegardes, de plus en plus espacées. Les points de contrôle, demandés ou entraînés par une validation, font réécrire les fichiers qu'ils dépassent, en mode disque aussi. **Arrêt à chaque étape d'une validation** du mode disque, que la transaction survive ou non, qu'elle tronque le journal ou non : le fichier est relu à bon escient, ou écarté. Après trois écritures de fichier manquées, le dépôt cesse d'essayer, et les requêtes n'en savent rien. **Lecture en échec** en mode disque, par un octet altéré dans chaque fichier d'index : la requête sous inférence échoue, aucun fichier n'est écrit, ni par elle, ni par la suivante, ni par un point de contrôle ; les fichiers d'index rétablis, le magasin rouvert recalcule et répond juste. **Lecture en échec hors d'un calcul** (ajouté) : le verrou de défaillance est armé alors qu'une fermeture est tenue, puis avant une relecture, puis avant un point de contrôle, un compactage et une relecture demandée — les réponses sont refusées, le fichier n'est jamais réécrit, et le magasin rouvert relit celui d'avant la défaillance, répond juste et sauvegarde de nouveau. **Fichier d'une autre construction** (ajouté) : un fichier forgé, valide en tout, qui porte une fermeture à laquelle il manque un triplet — sous l'empreinte de cette construction il est cru, et le magasin répond faux ; sous une autre il est écarté. |
+| Magasin | Quinze scénarios (`tests/scenarios/inference/saved.rs`) et deux de magasins abîmés (`damaged.rs`), joués dans les deux modes de stockage, sous les deux moteurs. Trois d'entre eux datent de la consolidation. | Voir ci-dessous. |
 | Exécutable | `entailment_save` (`rusted-cli`), dans les deux modes. | Rien n'est écrit sans inférence ni avec `--entailment-save off` ; la première requête calcule et écrit, la suivante relit et le dit ; une écriture par une commande sans inférence est rattrapée par le journal ; `checkpoint` et `optimize` relisent et réécrivent, et le disent ; sans la relecture — sauvegarde désactivée, plafond trop bas —, le fichier ne traverse pas le point de contrôle ; un fichier abîmé est écarté ; le serveur relit avant d'écouter, et le dit. |
 | W3C, étape 1 | Suites du W3C ; scénarios de la première étape. | Mêmes résultats, sous les deux moteurs, dans les deux modes — CA-INF-20. En mode disque, ces essais ouvrent des magasins durables : ils sauvegardent désormais leurs triplets déduits au fil de leurs écritures, sous des réglages où le journal est tronqué à presque chacune. Un scénario a dû être retouché pour cette raison : voir le bilan ([I7.8](#i78-bilan-des-critères-dacceptation)). |
 | Échelle | `bench/restart.py`. | Sur le jeu de type LUBM : après des écritures, un arrêt brutal (SIGKILL) et un redémarrage, le serveur qui relit ses triplets déduits et celui qui les recalcule rendent les mêmes triplets, par une empreinte indépendante de l'ordre — CA-INF-23. |
@@ -447,6 +467,8 @@ continue sur une copie de son dossier prise pendant qu'il était ouvert.
 | `identifiers_in_files_survive_abandoned_transactions` | Les identifiants que portent les fichiers valent encore quand une transaction abandonnée en a créé d'autres entre-temps. |
 | `nothing_is_written_unless_closures_are_kept` | Aucun fichier sans inférence, sous le régime `d`, pour un graphe que la requête est seule à nommer, ni sauvegarde désactivée. |
 | `closures_are_saved_while_readers_and_a_writer_work` | Des lecteurs interrogent pendant qu'un écrivain modifie et demande des points de contrôle : chaque réponse est celle d'un état que le magasin a eu ; ce qui reste sur disque vaut pour le dernier. |
+| `entailment_writes_nothing_into_the_store` | **[CI-C3](03-contraintes-techniques.md#i32-compatibilité).** Deux copies d'un même magasin, l'une interrogée sans inférence, l'autre sous les quatre régimes : leurs fichiers — ceux des fermetures exceptés — restent les mêmes octet pour octet, magasins ouverts, après un point de contrôle, puis fermés. Ajouté à la consolidation. |
+| `damaged_stores_answer_right_or_not_at_all_under_ordinary_settings`, `…_under_tight_settings` | **[CI-R3](03-contraintes-techniques.md#i36-robustesse), EF-INF-SAU-12.** Un magasin est arrêté brutalement, ses dernières écritures dans le journal seul ; chacun de ses fichiers — ceux des fermetures exceptés — est altéré tour à tour : un bit inversé à neuf places, deux troncatures. Le magasin abîmé refuse de s'ouvrir, ou rend sous chaque régime sauvegardé la fermeture de ce qu'il rend sans inférence — calculée à part par le moteur de référence —, ou une erreur. Puis ses fichiers sont remis en état, ceux des fermetures laissés tels que la session abîmée les a laissés : il répond comme s'il n'avait jamais été abîmé. Le tout pour des fichiers de fermetures en retard sur le journal, à jour, puis absents. Ajoutés à la consolidation. |
 
 Sous le moteur de référence, les mêmes scénarios vérifient l'inverse : rien n'est écrit ni relu, et chaque
 réouverture recalcule.
@@ -455,8 +477,10 @@ réouverture recalcule.
 jamais écrire ; ne pas réécrire après un point de contrôle ; ne pas remplacer le fichier d'une fermeture
 recalculée ; laisser une requête attardée remplacer un fichier plus récent ; ne pas comparer la clé de
 l'en-tête ; ne pas comparer l'empreinte de la théorie ; croire une position que le journal ne relie plus ; ne
-pas rejouer le journal ; ne pas vérifier la somme de contrôle ; écrire après une lecture en échec. Bilan
-courant : 265 mutations, toutes détectées ([`mesures/mutations.md`](mesures/mutations.md)).
+pas rejouer le journal ; ne pas vérifier la somme de contrôle ; écrire après une lecture en échec. Bilan à la
+livraison de l'étape : 265 mutations, toutes détectées. La consolidation en ajoute une douzième — relire le
+fichier d'une autre construction du logiciel —, et une au dépôt des fermetures ; bilan courant : 267
+mutations, toutes détectées ([`mesures/mutations.md`](mesures/mutations.md)).
 
 Deux campagnes ont laissé **la même survivante** : ne pas comparer la clé de l'en-tête. La première fois,
 l'essai rangeait bien un fichier sous le nom d'un autre, mais les deux graphes avaient des triplets déduits
@@ -493,10 +517,13 @@ fausse.
   code, non reproduit avant la correction. Le magasin refuse désormais d'écrire jusqu'à sa réouverture, comme
   le faisait déjà le mode disque ; correction livrée à part, avec son essai.
 
+La consolidation en a trouvé deux autres, par des essais écrits pour elle : [I7.10](#i710-consolidation).
+
 **Intégration continue.** Les tests jouent les scénarios sous le moteur par défaut, puis sous le moteur de
 référence. Le travail `tenue` des campagnes joue en outre `bench/restart.py` à une université, dans les deux
 modes de stockage, et échoue si le serveur qui relit et celui qui recalcule ne rendent pas les mêmes
-triplets.
+triplets. Depuis la consolidation, la campagne de mutations joue les scénarios dans les deux modes de
+stockage : en mode mémoire, aucune lecture ne peut échouer.
 
 ## I7.7 Mesures
 
@@ -683,18 +710,140 @@ Les 483 tests d'avant cette étape passent toujours, parmi les 544 d'aujourd'hui
   prêteraient bien.
 - **`rusted serve` relit avant d'écouter** (EF-INF-LIM-11). Il pourrait écouter d'abord et relire dans un fil
   à part ; seules les requêtes sous inférence attendraient.
-- **Les fichiers ne passent pas d'une version à l'autre** (EF-INF-LIM-12). Les garder demanderait de
-  s'engager sur la stabilité de ce qui est calculé, version après version ; un recalcul par montée de version
-  a paru préférable à cet engagement.
+- **Les fichiers ne passent pas d'une construction du logiciel à l'autre** (EF-INF-LIM-12). Les garder
+  demanderait de s'engager sur la stabilité de ce qui est calculé, version après version ; un recalcul par
+  mise à jour du logiciel a paru préférable à cet engagement. Depuis la consolidation, l'empreinte des
+  sources écarte aussi les fichiers pour une modification sans effet sur ce qui est déduit : la resserrer
+  demanderait de dire, source par source, ce qui peut changer une fermeture.
 - **Le serveur ne s'arrête que tué** : il ne reçoit pas les signaux. La sauvegarde n'en dépend pas — rien
   n'est écrit à l'arrêt —, mais un arrêt propre permettrait d'écrire les fichiers en retard, et d'épargner
   le rattrapage au redémarrage suivant.
 - Les compteurs (`Store::entailment_activity` : fermetures calculées, mises à jour, relues, fichiers écrits)
   ne sont toujours pas exposés par le serveur.
 - Aucune mesure n'a sollicité un disque lent, ni un jeu de données plus grand que la mémoire.
-- **Le seuil du banc comparatif se franchit par hasard.** `bench/compare_bench.py` compare des médianes de
-  25 exécutions à un seuil de 10 % : une mesure d'un tiers de milliseconde, relevée une fois par exécution,
-  l'a franchi dans une comparaison sur quatre sans que rien l'explique, et des écarts de 5 % n'y sont pas
-  départagés (I7.7). L'outil gagnerait à donner un intervalle de confiance, comme la reprise sur
-  100 exécutions de cette étape, dont le script n'est pas versé au dépôt ; et les écarts de 2 à 3 % que cette
-  reprise laisse sans cause, en mode disque, restent à expliquer.
+- **Les écarts de 2 à 3 % du banc sans inférence**, que la reprise sur 100 exécutions de cette étape laisse
+  sans cause en mode disque (I7.7), n'ont pas été remesurés. La consolidation a établi, sur ses propres
+  exécutables, que des écarts de cet ordre — et un de 15 à 18 % sur le parcours d'un index — tenaient au
+  placement du code machine et non au code ([I7.10](#i710-consolidation)) : c'est l'explication la plus
+  probable de ceux-ci, sans qu'elle soit vérifiée pour eux. Le placement lui-même n'est pas fixé : d'une
+  construction à l'autre, une boucle courte peut gagner ou perdre plus de 10 % sans qu'on y touche.
+
+## I7.10 Consolidation
+
+Avant la troisième étape, quatre points de cette étape et de la précédente ont été repris, sans fonction
+nouvelle. Les sections qui précèdent décrivent le logiciel tel qu'il est après cette reprise ; leurs
+décomptes et leurs mesures restent ceux de la livraison de l'étape, sauf là où la consolidation est nommée.
+
+**1. Un fichier ne vaut que pour le code qui l'a écrit.** C'était le point faible du dispositif : entre deux
+constructions de même numéro de version, rien n'écartait le fichier laissé par un code corrigé depuis, sinon
+une discipline de développement. Chaque fichier porte désormais l'empreinte des sources du logiciel, et
+n'est relu que par un exécutable fait des mêmes (I7.5, « Ce que le fichier engage »). Le format du fichier
+passe à 2, et son en-tête gagne huit octets.
+
+L'empreinte couvre toutes les sources des six *crates* dont dépend ce qui est déduit ou écrit — modèle,
+analyse, stockage, règles, SPARQL, façade —, commentaires et essais unitaires compris : plus large que le
+seul code d'inférence, parce que rien ne garantit qu'une retouche du stockage ou de l'analyse laisse une
+fermeture intacte. Pour l'exploitant, la conséquence est celle-ci : après **toute** mise à jour de
+l'exécutable dont ces sources diffèrent, les triplets déduits sont recalculés une fois, à la première
+requête qui les demande — au lieu de l'être seulement à un changement de numéro de version. Les fichiers
+écrits avant la consolidation sont écartés de même.
+
+Vérifié avec les exécutables eux-mêmes — celui de `main` et celui de la branche, tour à tour sur le même
+magasin d'une université (127 092 triplets, 88 889 déduits sous `rdfs`), dans chaque mode de stockage :
+chacun écarte le fichier de l'autre, recalcule (0,20 à 0,27 s) et réécrit — 2 133 482 octets pour `main`,
+2 133 490 pour la branche —, puis relit le sien en 0,008 à 0,010 s à la commande suivante. La réponse est la
+même partout.
+
+**2. Trois angles morts de la vérification.**
+
+- *Aucun essai n'abîmait le magasin lui-même sous inférence.* Les scénarios de fichiers douteux n'altèrent
+  que les fichiers de fermetures, et le défaut le plus grave de l'étape — une fermeture déduite d'une lecture
+  en échec, sauvegardée puis crue — avait été trouvé en relisant une contrainte, non par un essai. Deux
+  scénarios altèrent désormais, tour à tour, chaque fichier d'un magasin arrêté brutalement (`damaged.rs`,
+  [I7.6](#i76-vérification)), et un essai du dépôt arme le verrou de défaillance hors d'un calcul. Ils n'ont
+  trouvé aucun défaut de l'inférence ; ils en ont trouvé un du stockage (ci-dessous).
+- *La campagne de mutations ne jouait les scénarios qu'en mode mémoire*, où aucune lecture ne peut échouer.
+  Elle les joue désormais aussi en mode disque, en dernière batterie. Cette lacune ne cachait aucune
+  survivante : jouées batterie par batterie, les mutations de la sauvegarde et du dépôt étaient toutes
+  détectées sans elle. Mais « écrire après une lecture en échec » ne l'était que par un seul essai du dépôt,
+  et par aucun scénario ; elle l'est maintenant par deux essais du dépôt et, en mode disque, par les deux
+  scénarios de magasins abîmés.
+- *Les contraintes techniques n'avaient jamais été confrontées une à une aux tests.* Elles le sont :
+  [I3.9](03-contraintes-techniques.md#i39-ce-qui-établit-chaque-contrainte) dit, pour chacune des 35, quel
+  test échouerait si elle cessait d'être tenue, et ce qui reste hors des tests. Quatre n'en avaient aucun,
+  une cinquième n'était vérifiée qu'à la main, et deux autres — la mémoire par triplet déduit, le graphe
+  jamais recopié — ne l'étaient que par une borne deux fois trop large. Cinq tests ont été écrits, deux
+  tests existants affirment davantage, et l'un des nouveaux a trouvé un défaut (ci-dessous).
+
+**3. Le dépôt des fermetures a son module.** Le code qui garde les triplets déduits d'une requête à l'autre
+— le dépôt, la vue qu'en a une requête, les passes de sauvegarde, la relecture — occupait, avec ses essais,
+la moitié de `crates/rusted-store/src/lib.rs`, à la portée de toute la façade ; ses deux verrous et leurs
+règles avaient donné deux défauts de concurrence pendant l'étape ([I7.6](#i76-vérification) : la relecture
+et la sauvegarde concurrentes, la requête attardée). Il est dans `closures.rs`, déplacé tel quel, et ses
+verrous sont privés du module : `lib.rs` passe de 2 732 lignes à 1 312, sans changement de comportement.
+
+**4. Le banc comparatif donne un intervalle de confiance.** `bench/compare_bench.py` comparait deux médianes
+à un seuil : sur une machine bruitée, une médiane franchit un seuil par hasard (I7.7). L'écart est désormais
+jugé paire par paire — les deux exécutables sont lancés l'un juste après l'autre —, par la médiane des
+rapports de coût et son intervalle de confiance à 95 %, tiré des statistiques d'ordre : aucune hypothèse sur
+le bruit, aucun tirage. Une mesure porteuse d'un objectif est *dégradée* si tout l'intervalle est au-delà du
+seuil, *non départagée* s'il le contient — il faut alors davantage d'exécutions —, *tenue* sinon ; l'outil
+donne aussi l'écart d'ensemble, la moyenne géométrique que nomme
+[CI-N4](03-contraintes-techniques.md#i33-objectifs) et qu'aucun outil ne calculait
+([`bench/README.md`](../../bench/README.md)). Ce n'est pas la méthode de la reprise sur 100 exécutions de
+cette étape, dont les intervalles venaient d'un rééchantillonnage : celle-ci est exacte.
+
+Le banc sans inférence a été rejoué avec cet outil, avant et après la consolidation, sur 50 paires dans
+chaque mode ([`mesures/sans-inference-consolidation.md`](mesures/sans-inference-consolidation.md)) :
+
+- **l'outil déclare une mesure dégradée, le parcours de tous les triplets** : plus lent de 15 % en mode
+  mémoire (rapport de coût de 1,149, de 1,120 à 1,180) et de 18 % en mode disque (1,177, de 1,158 à 1,235).
+  Les autres mesures restent à moins de 3 % ; l'écart d'ensemble est de 1,7 % en mode mémoire, hors du bruit,
+  et dans le bruit en mode disque ;
+- **ce parcours n'a pourtant pas changé** : la consolidation ne modifie rien de ce qu'il exécute, et les deux
+  exécutables, désassemblés, portent pour lui le même code, instruction pour instruction — 1 136 octets plus
+  loin dans le second ;
+- **l'écart tient au placement du code** : entre deux exécutables faits des mêmes sources, mais dont chaque
+  fonction commence à une adresse multiple de 64 octets, il disparaît — 1,002 (de 0,960 à 1,050) en mode
+  mémoire, 1,008 (de 0,962 à 1,054) en mode disque —, et les écarts de 2 à 3 % du mode mémoire avec lui.
+
+Deux choses restent vraies. L'exécutable que cette machine construit de la branche parcourt bien un index
+moins vite que celui de `main`, et le suivant ira plus ou moins vite sans qu'on y touche : le placement n'a
+pas été fixé, et aucun réglage de construction n'a changé. Et à fonctions alignées, trois requêtes sans
+objectif du mode disque sortent plus lentes de 3 à 4 %, sans cause établie (rapport cité). L'hypothèse
+laissée en suspens à l'étape ([I7.7](#sans-inférence)) est ainsi vérifiée pour cette comparaison-ci ; les
+écarts de l'étape, eux, n'ont pas été remesurés. L'outil rappelle désormais cette vérification sous son
+tableau, dès qu'il déclare dégradée une mesure de temps.
+
+**Défauts trouvés**, tous deux par des essais écrits pour la consolidation, et corrigés :
+
+- **dans le stockage en mode disque, hors de l'inférence et antérieur à elle** : l'ouverture d'un magasin
+  dont un fichier d'index est abîmé s'interrompait, pendant le rejeu du journal, sur une assertion de mise
+  au point — un bloc illisible fait paraître absent ce qu'il porte, et le retrait d'un quad qui s'y trouve
+  ressemblait à une modification rejouée deux fois. Seules les constructions de mise au point ont ces
+  assertions : l'exécutable publié armait le verrou de défaillance, comme prévu. L'assertion admet
+  désormais une lecture en échec ; un essai du stockage rejoue le journal par-dessus des fichiers abîmés ;
+- **la base d'un régime était gardée deux fois** quand deux requêtes calculaient ensemble les triplets
+  déduits d'un même graphe : 13 Kio de trop sous `rdfs` pour la vie du magasin, sans effet sur les réponses
+  ([I3.9](03-contraintes-techniques.md#i39-ce-qui-établit-chaque-contrainte), contraintes CI-L6 et CI-P2).
+
+**Bilan.**
+
+| Contrôle | Avant la consolidation | Après |
+|---|---|---|
+| `cargo test --workspace` | 544 réussis, 1 ignoré | 566 réussis, 1 ignoré |
+| Scénarios d'inférence, deux modes de stockage, sous chaque moteur | 78 | 88 |
+| Suites du W3C, dans chaque mode | 2800 réussis, 30 ignorés | inchangé |
+| Mutations | 265, toutes détectées | 267, toutes détectées |
+| Essais du banc (`python3 -m unittest discover -s bench`) | 30 | 53 |
+
+**Ce qui n'a pas été repris**, en connaissance de cause :
+
+- l'attente des écritures du mode disque (EF-INF-LIM-09) : voir [I7.9](#i79-ce-qui-reste) ;
+- les écarts de 2 à 3 % relevés à l'étape (I7.7) : la mesure ci-dessus les rend attribuables au placement du
+  code, sans l'établir pour eux ;
+- la mise en forme et les lints (`rustfmt`, `clippy`), que l'intégration continue ne joue pas ;
+- **les erreurs d'écriture du stockage en mode mémoire.** Ce mode n'a pas de point d'injection de pannes,
+  à la différence du mode disque : aucun essai n'y fait échouer une écriture du journal ou d'un point de
+  contrôle. Un défaut de cette famille a été corrigé pendant l'étape, lu dans le code (I7.6). Une passe
+  d'essais sur ces chemins reste à faire, à part : elle touche au stockage, non à l'inférence.

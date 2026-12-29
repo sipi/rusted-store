@@ -9,6 +9,7 @@ use rusted_store::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod damaged;
 mod saved;
 
 const PREFIXES: &str = "PREFIX ex: <http://example.org/>
@@ -638,6 +639,9 @@ fn query_blank_nodes_and_multiplicity() {
 /// magasin reste utilisable.
 #[test]
 fn the_memory_of_entailed_triples_is_capped() {
+    // CI-L1 : sans réglage, le plafond est de 1 Gio.
+    assert_eq!(StoreOptions::default().entailment_memory, 1 << 30);
+    assert_eq!(store_with("").entailment_memory(), (0, 1 << 30));
     let data: String = (0..400).map(|i| format!("ex:s{i} ex:p ex:o{i} .\n")).collect();
     let options = StoreOptions { entailment_memory: 20_000, ..StoreOptions::default() };
     let store = store_with_options(&data, options);
@@ -659,6 +663,21 @@ fn the_memory_of_entailed_triples_is_capped() {
     roomy.update(&format!("{PREFIXES}INSERT DATA {{ ex:s0 ex:p ex:autre }}")).unwrap();
     assert_eq!(count(&roomy, Entailment::Rdfs, "?s rdf:type rdfs:Resource . ?s ex:p ?o"), 401);
     assert!(roomy.entailment_memory().0 < 2 * used);
+    // CI-L3 : le graphe lui-même n'est pas recopié. Dix mille triplets entre deux cents
+    // termes, sous un plafond qui vaut un seul ordre du graphe — 24 octets par triplet.
+    const ONE_ORDER: u64 = 24 * 100 * 100;
+    let packed: String = (0..100).flat_map(|s| (0..100).map(move |o| format!("ex:s{s} ex:p ex:o{o} .\n"))).collect();
+    let subjects = "?x rdf:type rdfs:Resource . ?x ex:p ex:o0";
+    let dense = store_with_options(&packed, StoreOptions { entailment_memory: ONE_ORDER, ..StoreOptions::default() });
+    // Le régime D, qui recopie le graphe — littéraux ramenés à leur valeur —, n'y tient pas…
+    let outcome = dense.query_with(&format!("{PREFIXES}SELECT ?x WHERE {{ {subjects} }}"), &under(Entailment::D));
+    assert!(matches!(outcome, Err(Error::Evaluation(EvalError::EntailmentMemory))), "{outcome:?}");
+    // … quand `rdfs` y tient, calcul compris, et n'en garde pas le quart. Le moteur de
+    // référence demande davantage pendant son calcul : seul ce qu'il garde est borné ici.
+    let dense = if engine() == EntailmentEngine::Incremental { dense } else { store_with(&packed) };
+    assert_eq!(count(&dense, Entailment::Rdfs, subjects), 100);
+    let kept = dense.entailment_memory().0;
+    assert!(kept > 0 && kept < ONE_ORDER / 4, "{kept} octets imputés sous rdfs");
 }
 
 /// L'échéance d'une requête vaut aussi pour le calcul des triplets déduits.
@@ -677,6 +696,87 @@ fn the_deadline_covers_the_computation() {
     // Sans échéance, le calcul aboutit et sa fermeture est gardée.
     assert!(ask(&store, Entailment::Rdfs, "ASK { ex:c0 rdfs:subClassOf ex:c40 }"));
     assert!(store.entailment_memory().0 > 100 * kept);
+}
+
+/// CI-P1 : le calcul des triplets déduits se fait dans le fil de la requête qui les
+/// demande, sur l'état qu'elle lit. Pendant qu'il dure, les écritures sont validées et
+/// les autres lectures répondent — sans inférence, et sous inférence pour un graphe dont
+/// les triplets déduits sont déjà tenus.
+#[test]
+fn a_computation_holds_up_neither_writers_nor_readers() {
+    // Une chaîne de 300 classes : 45 000 triplets de sous-classe à déduire, ce qui prend
+    // des centaines de fois le temps des écritures et des lectures faites entre-temps.
+    const CLASSES: usize = 300;
+    const ROUNDS: usize = 8;
+    let chain: String = (0..CLASSES).map(|i| format!("ex:c{i} rdfs:subClassOf ex:c{} .\n", i + 1)).collect();
+    let store = store_with(&chain);
+    load(&store, "ex:x ex:p ex:y .", Some("http://example.org/petit"));
+    let small = "SELECT ?t WHERE { GRAPH ex:petit { ex:p rdf:type ?t } }";
+    let warm = rows(&store, Entailment::Rdfs, small);
+    assert_eq!(warm, ["rdf:Property", "rdfs:Resource"]);
+    let held = store.entailment_memory().0;
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let computing = scope.spawn(|| {
+            let found = count(&store, Entailment::Rdfs, "ex:c0 rdfs:subClassOf ?d");
+            done.store(true, Ordering::Release);
+            found
+        });
+        // Le calcul a commencé quand sa part du plafond de mémoire grandit.
+        while store.entailment_memory().0 < held + (1 << 20) {
+            assert!(!done.load(Ordering::Acquire), "calcul terminé avant d'avoir été observé");
+            std::thread::yield_now();
+        }
+        for round in 0..ROUNDS {
+            store.update(&format!("{PREFIXES}INSERT DATA {{ ex:w{round} ex:q ex:o . GRAPH ex:petit {{ ex:w{round} ex:q ex:o }} }}")).unwrap();
+            assert_eq!(count(&store, Entailment::Simple, "?s ex:q ?o"), round + 1);
+            assert_eq!(rows(&store, Entailment::Rdfs, small), warm);
+            assert_eq!(count(&store, Entailment::Rdfs, "GRAPH ex:petit { ?s ex:q ?o }"), round + 1);
+        }
+        // Tout cela a abouti pendant le calcul : il n'a rien retenu.
+        assert!(!done.load(Ordering::Acquire), "le calcul a fini avant les écritures et les lectures qu'il ne devait pas retenir");
+        // Lui-même répond sur l'état qu'il lisait : c0, sous-classe d'elle-même, des 300
+        // autres, et de rdfs:Resource.
+        assert_eq!(computing.join().unwrap(), CLASSES + 2);
+    });
+    assert!(done.load(Ordering::Acquire));
+}
+
+/// CI-P2 : des requêtes qui demandent ensemble, sur le même état, des triplets déduits
+/// que personne ne tient encore peuvent les calculer chacune de son côté. Elles rendent
+/// la même réponse, et le magasin n'en garde qu'un exemplaire : sa mémoire est celle
+/// d'un magasin où une seule requête a calculé.
+#[test]
+fn concurrent_computations_of_the_same_closure_leave_one() {
+    const READERS: usize = 4;
+    let data: String = (0..150).map(|i| format!("ex:c{i} rdfs:subClassOf ex:c{} .\n", i + 1)).collect();
+    let pattern = "?c rdfs:subClassOf ex:c150";
+    // Témoin : une seule requête. Les 151 classes de la chaîne, la dernière comprise.
+    let alone = store_with(&data);
+    assert_eq!(count(&alone, Entailment::Rdfs, pattern), 151);
+    let kept = alone.entailment_memory();
+    assert_eq!((alone.entailment_stats().len(), alone.entailment_activity().computed), (1, 1));
+    let mut overlapped = false;
+    for _attempt in 0..5 {
+        let store = store_with(&data);
+        let barrier = std::sync::Barrier::new(READERS);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(count(&store, Entailment::Rdfs, pattern), 151);
+                });
+            }
+        });
+        // Un seul exemplaire gardé, quel que soit le nombre de calculs : les autres ont
+        // rendu leur part du plafond.
+        assert_eq!(store.entailment_stats().len(), 1);
+        assert_eq!(store.entailment_memory(), kept);
+        let computed = store.entailment_activity().computed;
+        assert!((1..=READERS as u64).contains(&computed), "{computed} calculs");
+        overlapped |= computed > 1;
+    }
+    assert!(overlapped, "aucun calcul concurrent en cinq essais : l'essai n'a rien montré");
 }
 
 /// Un écrivain fait entrer le vocabulaire RDFS, terme après terme, dans un graphe que
@@ -1148,8 +1248,12 @@ fn maintained_closures_share_memory() {
     }
     let (triples, final_use) = (3100 + 150 * 60, store.entailment_memory().0);
     assert_eq!(count(&store, Entailment::Rdfs, resources), triples);
-    // Deux triplets déduits par triplet écrit, à peu de chose près ; 72 octets chacun.
-    assert!(final_use < 2 * 72 * triples as u64 * 5 / 4, "{final_use} octets pour {triples} triplets");
+    // CI-L1 : 72 octets par triplet déduit — trois ordres de 24 octets —, à un huitième
+    // près. Les triplets déduits sont comptés par les réponses : ce que `rdfs` rend de
+    // plus que le graphe. Une copie du graphe, fût-ce d'un seul ordre, n'y tiendrait pas
+    // (CI-L3).
+    let entailed = (count(&store, Entailment::Rdfs, "?s ?p ?o") - triples) as u64;
+    assert!(72 * entailed <= final_use && final_use < 72 * entailed * 9 / 8, "{final_use} octets pour {entailed} triplets déduits");
     let activity = store.entailment_activity();
     assert_eq!((activity.computed, activity.updated, activity.abandoned), (1, 160, 0));
 }

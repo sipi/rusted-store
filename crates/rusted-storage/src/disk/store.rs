@@ -342,11 +342,22 @@ fn apply_record(
     for change in changes {
         check_change(&change)?;
         if segment >= markers[family_slot(change.family())] {
-            debug_assert!(is_normalized(&change, state), "modification rejouée deux fois : {change:?}");
+            // Un bloc d'index illisible fait paraître absent ce qu'il porte : le retrait
+            // d'un quad qui s'y trouve ressemble à une modification déjà appliquée. Ce
+            // n'est pas un rejeu fautif — la lecture en échec a armé le verrou de
+            // défaillance, et le magasin refusera de servir.
+            debug_assert!(is_normalized(&change, state) || a_read_has_failed(dictionary), "modification rejouée deux fois : {change:?}");
             change.apply(state)?;
         }
     }
     Ok(())
+}
+
+/// Vrai si une lecture a échoué depuis l'ouverture : le verrou de défaillance est armé.
+/// N'est consulté que par l'assertion de mise au point du rejeu : rien n'en reste dans
+/// une construction de livraison.
+fn a_read_has_failed(dictionary: &Dictionary) -> bool {
+    dictionary.disk.as_ref().is_some_and(|disk| disk.context.health().is_err())
 }
 
 /// Les modifications que porte la charge d'un enregistrement, sans rien interpréter de
@@ -1761,6 +1772,88 @@ mod tests {
         bytes[5] ^= 0x01;
         fs::write(copy.0.join(TRIPLES_FILE), &bytes).unwrap();
         assert!(matches!(open(&copy.0, &options), Err(StorageError::Corrupted(_))));
+    }
+
+    /// Contenu d'un magasin dont des fichiers sont peut-être illisibles : `None` dès
+    /// qu'un terme ne se lit pas.
+    fn readable_content(storage: &Storage) -> Option<Vec<String>> {
+        let snapshot = storage.snapshot();
+        let dictionary = snapshot.dictionary();
+        let mut lines = Vec::new();
+        for [s, p, o, g] in snapshot.state().quads() {
+            lines.push(format!("{} {} {} {:?}", dictionary.decode(s)?, dictionary.decode(p)?, dictionary.decode(o)?, dictionary.decode_graph(g)?));
+        }
+        for graph in snapshot.state().graph_names() {
+            lines.push(format!("graphe {:?}", dictionary.decode_graph(graph)?));
+        }
+        lines.sort();
+        Some(lines)
+    }
+
+    /// Le journal se rejoue aussi par-dessus des fichiers abîmés. Ce qu'un bloc illisible
+    /// porte paraît absent : le retrait d'un quad qui s'y trouve ressemble alors à une
+    /// modification déjà appliquée, ce que le rejeu tient, sous les assertions de mise au
+    /// point, pour une faute du programme. Ce n'en est pas une : la lecture en échec a
+    /// armé le verrou de défaillance. L'ouverture aboutit donc sans s'interrompre — elle
+    /// refuse, ou rend un magasin dont le verrou est armé, ou un magasin juste.
+    #[test]
+    fn the_journal_is_replayed_over_damaged_files() {
+        let dir = TempDir::new("disque-rejeu-abime");
+        let options = journal_only();
+        let mut model = Model::default();
+        {
+            let storage = open(&dir.0, &options).unwrap();
+            let mut tx = storage.transaction();
+            for n in 0..300 {
+                insert(&mut tx, &mut model, n);
+            }
+            tx.commit().unwrap();
+            assert!(storage.checkpoint().unwrap());
+            // Ce que seul le journal porte : des retraits de quads rangés dans les
+            // fichiers d'index, et des ajouts.
+            for round in 0..5 {
+                let mut tx = storage.transaction();
+                for n in (round * 60..round * 60 + 60).step_by(7) {
+                    remove(&mut tx, &mut model, n);
+                }
+                insert(&mut tx, &mut model, 1000 + round);
+                tx.commit().unwrap();
+            }
+            assert_eq!(content(&storage), model.lines());
+        }
+        let expected = model.lines();
+        let runs = run_files(&dir.0);
+        assert!(runs.len() >= 4, "{} fichiers de tranches seulement", runs.len());
+        let (mut refused, mut armed, mut right) = (0, 0, 0);
+        for run in runs {
+            let name = super::super::context::run_name(run);
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            for position in (0..bytes.len()).step_by((bytes.len() / 24).max(1)) {
+                let copy = TempDir::new("disque-rejeu-abime-copie");
+                copy_directory(&dir.0, &copy.0).unwrap();
+                let mut damaged = bytes.clone();
+                damaged[position] ^= 0x10;
+                fs::write(copy.0.join(&name), &damaged).unwrap();
+                match open(&copy.0, &options) {
+                    Err(_) => refused += 1,
+                    Ok(storage) => {
+                        let read = readable_content(&storage);
+                        match storage.health() {
+                            Err(_) => armed += 1,
+                            // Sans lecture en échec, le contenu est le bon : l'octet
+                            // altéré n'était lu par personne.
+                            Ok(()) => {
+                                assert_eq!(read.as_ref(), Some(&expected), "{name}, octet {position}");
+                                right += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Le cas visé s'est présenté : des magasins ouverts sur un fichier illisible,
+        // verrou armé.
+        assert!(armed > 0, "{refused} refus, {armed} verrous armés, {right} magasins justes");
     }
 
     #[test]

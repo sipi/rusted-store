@@ -111,7 +111,8 @@ fn closure_is_idempotent_and_monotone() {
     }
 }
 
-/// CI-J3 : la fermeture ne dépend ni de l'ordre des triplets ni du nom des nœuds anonymes.
+/// CI-J3 : la fermeture ne dépend ni de l'ordre des triplets ni du nom des nœuds anonymes
+/// (pour l'ordre des règles, voir `closure_ignores_rule_order`).
 #[test]
 fn closure_ignores_order_and_blank_node_names() {
     fn rename(term: &Term) -> Term {
@@ -244,6 +245,18 @@ impl Maintained {
         (Maintained { table, theory, program, base, explicit: TripleSet::new(), derived: LayeredSet::new() }, ids)
     }
 
+    /// La même fermeture, sous les mêmes règles rangées autrement : la fermeture du
+    /// graphe vide et le programme de maintenance sont refaits d'après la table
+    /// réordonnée.
+    fn with_rules_reordered(mut self, reorder: impl FnOnce(&mut [rusted_inference::rule::Rule])) -> Self {
+        reorder(&mut self.theory.rules);
+        let mut base = TripleSet::from_triples(self.theory.seed.clone());
+        Saturation { rules: &self.theory.rules, terms: &self.table, fixed: &[], ordinary: false }.run_to_completion(&mut base);
+        self.base = base;
+        self.program = Program::new(&self.theory.rules);
+        self
+    }
+
     /// Les `rdf:_n` qui apparaissent dans un ensemble de triplets, à toute profondeur.
     fn membership(&self, triples: &TripleSet) -> BTreeSet<rusted_inference::Term> {
         let mut found = BTreeSet::new();
@@ -340,6 +353,75 @@ impl Maintained {
     fn describe(&self, triples: &[Ids]) -> String {
         triples.iter().map(|&triple| format!("{}\n", self.table.describe_triple(triple))).collect()
     }
+}
+
+/// CI-J3 : la fermeture ne dépend pas de l'ordre des règles dans la table du régime — ni
+/// celle du graphe vide, ni celle que le moteur de référence calcule, ni celle que le
+/// moteur incrémental construit d'un coup ou tient à jour au fil des changements.
+#[test]
+fn closure_ignores_rule_order() {
+    // Chaque graine vaut cent huit comparaisons — trois formes de graphe, trois régimes,
+    // trois ordres, quatre états du graphe.
+    let cases = cases().div_ceil(9);
+    let (mut compared, mut states, mut derived) = (0u64, 0u64, 0u64);
+    for seed in 0..cases {
+        for (rank, profile) in [Profile::Free, Profile::Rdf11, Profile::RhoDf].into_iter().enumerate() {
+            let mut random = Random::new(seed * 13 + rank as u64 + 0x0D0E_0000);
+            let size = 12 + random.below(40);
+            let pool = random_graph(&mut random, profile, size);
+            for regime in [Regime::Rdf, Regime::Rdfs, Regime::RhoDf] {
+                let (mut reference, ids) = Maintained::new(regime, &pool);
+                // Trois autres ordres : renversé, et deux tirages.
+                let mut reordered = Vec::new();
+                for order in 0..3 {
+                    let (closure, same_ids) = Maintained::new(regime, &pool);
+                    assert_eq!(same_ids, ids, "les deux tables de termes se répondent");
+                    let closure = closure.with_rules_reordered(|rules| match order {
+                        0 => rules.reverse(),
+                        _ => random.shuffle(rules),
+                    });
+                    if reference.theory.rules.len() > 1 && order == 0 {
+                        assert_ne!(closure.theory.rules, reference.theory.rules, "l'ordre des règles a bien changé");
+                    }
+                    let (mut names, mut expected): (Vec<_>, Vec<_>) =
+                        (closure.theory.rules.iter().map(|rule| rule.name).collect(), reference.theory.rules.iter().map(|rule| rule.name).collect());
+                    names.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(names, expected, "ce sont les mêmes règles");
+                    reordered.push(closure);
+                }
+                let context = |step: usize, order: usize, what: &str| format!("graine {seed}, {profile:?}, {regime:?}, étape {step}, ordre {order} : {what}");
+                for step in 0..4 {
+                    let present: Vec<Ids> = reference.explicit.iter().collect();
+                    let (added, removed): (Vec<Ids>, Vec<Ids>) = match step {
+                        0 => (ids.iter().copied().filter(|_| random.chance(60)).collect(), Vec::new()),
+                        _ => (
+                            ids.iter().copied().filter(|_| random.chance(20)).collect(),
+                            present.iter().copied().filter(|_| random.chance(25)).collect(),
+                        ),
+                    };
+                    reference.change(&added, &removed);
+                    let base: Vec<Ids> = reference.base.iter().collect();
+                    let maintained: Vec<Ids> = reference.derived.iter().collect();
+                    let (recomputed, built) = (reference.recomputed(), reference.built());
+                    for (order, closure) in reordered.iter_mut().enumerate() {
+                        closure.change(&added, &removed);
+                        assert_eq!(closure.base.iter().collect::<Vec<Ids>>(), base, "{}", context(step, order, "fermeture du graphe vide"));
+                        assert_eq!(closure.recomputed(), recomputed, "{}", context(step, order, "moteur de référence"));
+                        assert_eq!(closure.built(), built, "{}", context(step, order, "construction"));
+                        assert_eq!(closure.derived.iter().collect::<Vec<Ids>>(), maintained, "{}", context(step, order, "maintenance"));
+                        compared += 1;
+                    }
+                    states += 1;
+                    derived += maintained.len() as u64;
+                }
+            }
+        }
+    }
+    // L'essai n'est pas vide : des fermetures ont été comparées, et elles déduisaient —
+    // dix triplets par état du graphe au moins, en moyenne.
+    assert_eq!(compared, 108 * cases);
+    assert!(derived >= 10 * states, "{derived} triplets déduits pour {states} états");
 }
 
 /// CA-INF-10 : la fermeture maintenue au fil des ajouts et des retraits est, après

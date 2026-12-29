@@ -1,6 +1,6 @@
 # Campagne de mutations de l'inférence
 
-265 mutations, 265 détectées, 0 survivantes.
+267 mutations, 267 détectées, 0 survivantes.
 
 | Mutation | Détectée par |
 |---|---|
@@ -248,6 +248,7 @@
 | `cache:unknown-changes` | dépôt des fermetures |
 | `cache:journal-trimmed-too-far` | dépôt des fermetures |
 | `cache:journal-start-ignored` | dépôt des fermetures |
+| `cache:base-always-replaced` | dépôt des fermetures |
 | `maintain:deletion-not-propagated` | tests unitaires |
 | `maintain:removed-not-rederived` | tests unitaires |
 | `maintain:explicit-kept-derived` | tests unitaires |
@@ -264,6 +265,7 @@
 | `save:lineage-not-checked` | scénarios |
 | `save:later-file-replaced` | dépôt des fermetures |
 | `save:key-not-checked` | scénarios |
+| `save:sources-not-checked` | dépôt des fermetures |
 | `save:theory-not-checked` | jonction SPARQL |
 | `save:position-not-checked` | dépôt des fermetures |
 | `save:journal-not-replayed` | dépôt des fermetures |

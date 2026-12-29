@@ -92,6 +92,7 @@ mod enabled {
         "cache:unknown-changes",
         "cache:journal-trimmed-too-far",
         "cache:journal-start-ignored",
+        "cache:base-always-replaced",
         // Maintenance des fermetures.
         "maintain:deletion-not-propagated",
         "maintain:removed-not-rederived",
@@ -110,6 +111,7 @@ mod enabled {
         "save:lineage-not-checked",
         "save:later-file-replaced",
         "save:key-not-checked",
+        "save:sources-not-checked",
         "save:theory-not-checked",
         "save:position-not-checked",
         "save:journal-not-replayed",

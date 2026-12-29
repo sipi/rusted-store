@@ -15,11 +15,11 @@ use rusted_store::EntailmentActivity;
 use std::path::{Path, PathBuf};
 
 /// Régimes dont les fermetures sont gardées d'une requête à l'autre.
-const REGIMES: [Entailment; 3] = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
+pub(super) const REGIMES: [Entailment; 3] = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
 
 /// Réglages de stockage d'un magasin durable.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Profile {
+pub(super) enum Profile {
     /// Ceux de l'exécutable : le journal du magasin retient des milliers d'écritures.
     Standard,
     /// Réglages d'essai : le journal est tronqué à presque chaque écriture — par un point
@@ -31,16 +31,20 @@ fn options() -> StoreOptions {
     StoreOptions { entailment_engine: engine(), ..StoreOptions::default() }
 }
 
-fn saving() -> bool {
+pub(super) fn saving() -> bool {
     engine() == EntailmentEngine::Incremental
 }
 
-fn open_under(profile: Profile, path: &Path, options: StoreOptions) -> Store {
-    let opened = match profile {
+pub(super) fn open_under(profile: Profile, path: &Path, options: StoreOptions) -> Store {
+    try_open_under(profile, path, options).expect("ouverture du magasin durable")
+}
+
+/// Comme [`open_under`] ; l'ouverture peut échouer (répertoire abîmé).
+pub(super) fn try_open_under(profile: Profile, path: &Path, options: StoreOptions) -> Result<Store, Error> {
+    match profile {
         Profile::Standard => crate::open_standard(path, options),
         Profile::Tight => crate::open_with(path, StoreOptions { checkpoint_wal_bytes: 200, ..options }),
-    };
-    opened.expect("ouverture du magasin durable")
+    }
 }
 
 /// Fichiers du répertoire dont le nom commence par `prefix`, triés.
@@ -61,7 +65,7 @@ fn closure_files(directory: &Path) -> Vec<PathBuf> {
 
 /// Copie du répertoire d'un magasin : prise pendant qu'il est ouvert, c'est ce qu'un
 /// arrêt brutal du processus laisserait.
-fn copy_of(directory: &Path, label: &str) -> TempDir {
+pub(super) fn copy_of(directory: &Path, label: &str) -> TempDir {
     let copy = TempDir::new(label);
     for entry in std::fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
@@ -75,16 +79,16 @@ fn copy_of(directory: &Path, label: &str) -> TempDir {
 /// Ce que l'inférence a coûté : fermetures calculées, mises à jour, abandonnées, relues
 /// du disque, écrites sur disque.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Cost {
-    computed: u64,
-    updated: u64,
-    abandoned: u64,
-    reloaded: u64,
-    saved: u64,
+pub(super) struct Cost {
+    pub(super) computed: u64,
+    pub(super) updated: u64,
+    pub(super) abandoned: u64,
+    pub(super) reloaded: u64,
+    pub(super) saved: u64,
 }
 
 impl Cost {
-    fn of(store: &Store) -> Cost {
+    pub(super) fn of(store: &Store) -> Cost {
         let EntailmentActivity { computed, updated, abandoned, reloaded, saved } = store.entailment_activity();
         Cost { computed, updated, abandoned, reloaded, saved }
     }
@@ -199,12 +203,12 @@ fn assert_answers_alike(durable: &Durable, reference: &Store, context: &str) {
     }
 }
 
-const LIBRARY: &str = "ex:Article rdfs:subClassOf ex:Publication . ex:Publication rdfs:subClassOf ex:Document .
+pub(super) const LIBRARY: &str = "ex:Article rdfs:subClassOf ex:Publication . ex:Publication rdfs:subClassOf ex:Document .
 ex:publishes rdfs:range ex:Publication ; rdfs:domain ex:Publisher ; rdfs:subPropertyOf ex:produces .
 ex:book1 rdf:type ex:Publication . ex:book2 rdf:type ex:Article . ex:MITPress ex:publishes ex:book3 .
 ex:book1 ex:title \"Titre\" ; rdf:_1 ex:chapter1 .";
 
-const SHELF: &str = "ex:Novel rdfs:subClassOf ex:Publication . ex:book4 rdf:type ex:Novel . ex:Elsevier ex:publishes ex:book5 .";
+pub(super) const SHELF: &str = "ex:Novel rdfs:subClassOf ex:Publication . ex:book4 rdf:type ex:Novel . ex:Elsevier ex:publishes ex:book5 .";
 
 /// Un magasin, trois graphes : le graphe par défaut et deux graphes nommés.
 fn library(durable: &Durable, reference: &Store) {
@@ -816,6 +820,90 @@ fn nothing_is_written_unless_closures_are_kept() {
     assert_eq!(rows(durable.store(), Entailment::Rdfs, publications).len(), 4);
     assert_eq!(durable.session(), Cost { computed: 1, ..Cost::default() });
     assert_eq!(durable.store().reload_entailments(), 0);
+}
+
+/// CI-C3 : l'inférence n'écrit rien dans les données — ni triplet déduit, ni terme dans
+/// le dictionnaire. Deux copies d'un même magasin durable sont rouvertes ; l'une n'est
+/// interrogée que sans inférence, l'autre l'est sous tous les régimes, par les mêmes
+/// requêtes. Les fichiers du magasin restent les mêmes dans les deux, octet pour octet :
+/// pendant qu'ils servent, après un point de contrôle — qui écrit ce que la mémoire
+/// tient, dictionnaire compris —, et une fois fermés. Seuls les fichiers de fermetures,
+/// rangés à côté, les distinguent.
+#[test]
+fn entailment_writes_nothing_into_the_store() {
+    // Fichiers du magasin — tous, sauf ceux des fermetures — et leur contenu.
+    fn store_files(directory: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut found: Vec<(String, Vec<u8>)> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+            .filter(|(name, _)| !name.starts_with("closure-"))
+            .collect();
+        found.sort();
+        found
+    }
+    fn assert_same_files(plain: &Path, entailed: &Path, context: &str) {
+        let (plain, entailed) = (store_files(plain), store_files(entailed));
+        let names = |files: &[(String, Vec<u8>)]| files.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&entailed), names(&plain), "{context} : fichiers du magasin");
+        for ((name, entailed), (_, plain)) in entailed.iter().zip(&plain) {
+            assert!(entailed == plain, "{context} : {name} diffère ({} octets contre {})", entailed.len(), plain.len());
+        }
+        assert!(!plain.is_empty(), "{context} : aucun fichier comparé");
+    }
+    // Des requêtes qui nomment du vocabulaire et des termes que le magasin ne connaît pas.
+    const QUERIES: [&str; 6] = [
+        "SELECT ?x WHERE { ?x rdf:type ex:Publication }",
+        "SELECT ?p WHERE { ?p rdf:type rdf:Property }",
+        "SELECT ?t WHERE { ex:inconnu rdf:type ?t }",
+        "SELECT ?c WHERE { rdfs:Datatype rdfs:subClassOf ?c }",
+        "SELECT ?x WHERE { GRAPH ex:rayon { ?x rdf:type ?c . ?c rdfs:subClassOf rdfs:Container } }",
+        "SELECT ?p WHERE { ?p rdf:type rdfs:ContainerMembershipProperty }",
+    ];
+    for profile in [Profile::Standard, Profile::Tight] {
+        let source = TempDir::new("donnees-source");
+        {
+            let store = open_under(profile, &source.0, options());
+            load(&store, LIBRARY, None);
+            load(&store, SHELF, Some("http://example.org/rayon"));
+            store.optimize().unwrap();
+            load(&store, "ex:Thesis rdfs:subClassOf ex:Article . ex:book7 rdf:type ex:Thesis . ex:shelf rdf:_3 ex:book7 .", None);
+        }
+        let (plain, entailed_copy) = (copy_of(&source.0, "donnees-simples"), copy_of(&source.0, "donnees-inference"));
+        let without = open_under(profile, &plain.0, options());
+        let with = open_under(profile, &entailed_copy.0, options());
+        for regime in [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf, Entailment::D] {
+            let mut inferred = 0;
+            for query in QUERIES {
+                let explicit = rows(&without, Entailment::Simple, query);
+                inferred += usize::from(rows(&with, regime, query) != explicit);
+            }
+            assert!(inferred >= 1, "{regime:?} : aucune réponse ne doit rien à l'inférence");
+            let explicit = entailed(&without, Entailment::Simple).unwrap();
+            if regime != Entailment::D {
+                assert!(entailed(&with, regime).unwrap().len() > explicit.len(), "{regime:?} : rien de déduit");
+            }
+            assert_eq!(entailed(&with, Entailment::Simple).unwrap(), explicit);
+        }
+        with.reload_entailments();
+        without.reload_entailments();
+        // L'inférence a bien travaillé, et écrit à côté des données quand elle garde.
+        assert!(Cost::of(&with).computed + Cost::of(&with).reloaded >= 6, "{:?}", Cost::of(&with));
+        assert_eq!(Cost::of(&without), Cost::default());
+        assert_eq!(closure_files(&entailed_copy.0).len(), if saving() { 6 } else { 0 }, "{profile:?}");
+        assert!(closure_files(&plain.0).is_empty());
+        assert_same_files(&plain.0, &entailed_copy.0, &format!("{profile:?}, magasins ouverts"));
+        assert_eq!((with.len(), with.stats().strings), (without.len(), without.stats().strings), "{profile:?}");
+        // Un point de contrôle écrit ce que la mémoire tient : le dictionnaire n'a rien reçu.
+        without.checkpoint().unwrap();
+        with.checkpoint().unwrap();
+        assert_same_files(&plain.0, &entailed_copy.0, &format!("{profile:?}, après un point de contrôle"));
+        without.health().unwrap();
+        with.health().unwrap();
+        drop((without, with));
+        assert_same_files(&plain.0, &entailed_copy.0, &format!("{profile:?}, magasins fermés"));
+    }
 }
 
 /// Des lecteurs interrogent pendant qu'un écrivain modifie le graphe et demande des

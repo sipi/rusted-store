@@ -23,8 +23,8 @@ externe : tout le code exécuté, des analyseurs au serveur HTTP, est dans ce d�
 | Conformité | **2800 tests W3C réussis sur 2800 exécutés** (RDF 1.1 et 1.2 — syntaxe et sémantique —, SPARQL 1.0, 1.1 et 1.2, régimes d'inférence RDF, RDFS et D, protocoles HTTP), dans chacun des deux modes de stockage ; 30 tests ignorés : ils demandent un régime OWL ou RIF. Détail et tolérances du harnais : [`docs/conformite.md`](docs/conformite.md). |
 | Performances | Sur 2 cœurs virtuels : chargement à plus d'un million de triplets par seconde, requête ponctuelle en 15 µs, 72 octets d'index par triplet. Sept objectifs sur huit atteints ; la réouverture d'un magasin durable est plus lente que visé. Mesures : [`docs/performances.md`](docs/performances.md). |
 | Mode disque | Mémoire tenue sous la borne annoncée dans toutes les phases mesurées : sous un budget de 16 Mio et 227 Mio de fichiers, 26 Mio résidents après le corpus de requêtes du banc, 31 Mio au plus haut sous 16 clients. À 10 millions de triplets sous 256 Mio : chargement à 343 000 triplets par seconde, ouverture en moins d'une milliseconde, 84 octets par triplet sur disque. Onze objectifs sur douze atteints : **la requête ponctuelle coûte 1,5 fois celle du mode mémoire quand les données tiennent dans le cache, 5 à 7 fois quand elles n'y tiennent pas** (visé : 3 fois au plus). Le mode mémoire a gardé ses performances à quelques pour cent près : requêtes ponctuelles plus lentes de 3 % environ ; parcours brut de l'index mesuré de 2 à 7 % plus lent sur une machine, sans écart sur une autre. Aucune mesure n'a sollicité un vrai disque. État et mesures : [`docs/disque/05-planification.md`](docs/disque/05-planification.md). |
-| Inférence | Les triplets déduits de chaque graphe interrogé sont calculés à la première requête, gardés en mémoire, puis **tenus à jour** à partir de ce que chaque écriture change — première étape de la version optimisée — et, dans un magasin durable, **sauvegardés** puis relus au redémarrage — deuxième étape. La version **simple**, qui les recalcule par un point fixe naïf après chaque écriture, reste disponible : c'est le moteur de référence, auquel l'autre est comparé. Sur un jeu de type LUBM de 2,6 millions de triplets, sous `rdfs` : 1,8 million de triplets déduits, calculés en 5,7 s (18 s pour la version simple) ; ensuite, la requête qui suit l'écriture de quelques triplets répond en 10 ms au lieu de 18 s, celle qui suit le retrait de 30 000 triplets en 1,3 s ; un serveur en mode disque tué puis relancé répond à sa première requête sous inférence 0,35 s après son lancement, au lieu de 9 s. Vérifiée par les 117 tests d'inférence du W3C, par un contrôle des fermetures contre les conditions sémantiques de la norme, par un second calcul confié au moteur SPARQL, par la comparaison des deux moteurs au fil d'écritures tirées au sort, par celle d'un magasin rouvert sans cesse et d'un magasin qui recalcule tout, et par 265 mutations, toutes détectées. Conception, limites et mesures : [`docs/inference/`](docs/inference/01-specifications-fonctionnelles.md). |
-| Tests | 544 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. Tests et suites du W3C sont rejoués à chaque pull request par l'[intégration continue](#intégration-continue). |
+| Inférence | Les triplets déduits de chaque graphe interrogé sont calculés à la première requête, gardés en mémoire, puis **tenus à jour** à partir de ce que chaque écriture change — première étape de la version optimisée — et, dans un magasin durable, **sauvegardés** puis relus au redémarrage — deuxième étape. La version **simple**, qui les recalcule par un point fixe naïf après chaque écriture, reste disponible : c'est le moteur de référence, auquel l'autre est comparé. Sur un jeu de type LUBM de 2,6 millions de triplets, sous `rdfs` : 1,8 million de triplets déduits, calculés en 5,7 s (18 s pour la version simple) ; ensuite, la requête qui suit l'écriture de quelques triplets répond en 10 ms au lieu de 18 s, celle qui suit le retrait de 30 000 triplets en 1,3 s ; un serveur en mode disque tué puis relancé répond à sa première requête sous inférence 0,35 s après son lancement, au lieu de 9 s. Vérifiée par les 117 tests d'inférence du W3C, par un contrôle des fermetures contre les conditions sémantiques de la norme, par un second calcul confié au moteur SPARQL, par la comparaison des deux moteurs au fil d'écritures tirées au sort, par celle d'un magasin rouvert sans cesse et d'un magasin qui recalcule tout, et par 267 mutations, toutes détectées. Conception, limites et mesures : [`docs/inference/`](docs/inference/01-specifications-fonctionnelles.md). |
+| Tests | 566 tests (`cargo test --workspace`), dont des tests d'entrées hostiles, de plafond de mémoire et de reprise après incident ; les scénarios d'intégration sont joués dans les deux modes de stockage, et le mode disque est éprouvé dans un processus confiné à 32 Mio. Tests et suites du W3C sont rejoués à chaque pull request par l'[intégration continue](#intégration-continue). |
 | Comparaison | Face à [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13, sur les mêmes données : mêmes réponses à 221 requêtes écrites, 3 000 requêtes et 600 mises à jour aléatoires ; 278 sondes de fonctionnalités réussies sur 285 (Oxigraph : 277). Sur un million de quads, latences médianes de 70 requêtes 3,5 fois (Oxigraph en mémoire) à 7,7 fois (sur disque) plus courtes en moyenne géométrique, très inégalement selon la requête ; écritures unitaires plus lentes, ouverture plus lente en mode mémoire. Le mode disque donne les mêmes réponses et, sur ce jeu qui tient dans son cache, des latences 1,19 fois celles du mode mémoire. Rapport et réserves : [`docs/banc-comparatif.md`](docs/banc-comparatif.md). |
 | Version | 0.1.0. Formats de fichiers et API peuvent encore changer. |
 
@@ -118,9 +118,10 @@ Ce qu'il faut savoir :
 - Dans un magasin durable (`--location`), les triplets déduits sont aussi **sauvegardés** : un fichier
   `closure-….bin` par graphe complété et par régime, dans le dossier du magasin, 24 octets par triplet déduit.
   Après un redémarrage — arrêt brutal compris —, ils sont relus puis mis à jour d'après le journal du magasin,
-  au lieu d'être recalculés ; `rusted serve` les relit avant d'écouter, et le dit. Un fichier absent, abîmé ou
-  dépassé est simplement écarté. `--entailment-save off` désactive la sauvegarde ; supprimer ces fichiers
-  d'un magasin fermé ne perd rien. Ne sont pas sauvegardés : le régime `d`, le moteur de référence.
+  au lieu d'être recalculés ; `rusted serve` les relit avant d'écouter, et le dit. Un fichier absent, abîmé,
+  dépassé, ou écrit par une autre construction du logiciel, est simplement écarté : les triplets déduits sont
+  recalculés. `--entailment-save off` désactive la sauvegarde ; supprimer ces fichiers d'un magasin fermé ne
+  perd rien. Ne sont pas sauvegardés : le régime `d`, le moteur de référence.
 - Les réponses sont celles de la norme : une variable ne prend que des termes du graphe ou du vocabulaire
   RDFS (les réponses sont donc finies), jamais un littéral en sujet. Un motif sans variable est jugé tel
   quel : `ASK { rdf:_7 a rdf:Property }` répond vrai.
@@ -287,7 +288,7 @@ Toutes les crates interdisent `unsafe` (`#![forbid(unsafe_code)]`).
 ## Tests et conformité
 
 ```sh
-cargo test --workspace                                     # 544 tests
+cargo test --workspace                                     # 566 tests
 scripts/fetch-w3c-tests.sh                                 # télécharge w3c/rdf-tests à la révision épinglée
 cargo run -p rusted-testsuite -- all                       # 2800 réussis, 0 échec, 30 ignorés
 cargo run -p rusted-testsuite -- --storage disk all        # les mêmes suites, magasins en mode disque : même décompte
@@ -298,7 +299,7 @@ scripts/benchmark.sh --quick                               # banc comparatif fac
 python3 bench/inference.py --universities 1                # coût de l'inférence sur un jeu de type LUBM
 python3 bench/maintenance.py --universities 1              # écritures puis requêtes sous inférence, moteur incrémental et moteur de référence
 python3 bench/restart.py --universities 1                  # arrêt brutal puis redémarrage : triplets déduits relus, ou recalculés
-scripts/inference-mutations.sh                             # altérations de l'inférence, que les tests doivent détecter (6 minutes)
+scripts/inference-mutations.sh                             # altérations de l'inférence, que les tests doivent détecter (7 minutes)
 ```
 
 Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Un test de
@@ -376,8 +377,9 @@ passé ; les performances, trop variables d'une machine partagée à l'autre ; d
     ils n'évitent que le recalcul. En mode disque, l'écriture qui tronque le journal du magasin attend que
     ces fichiers soient réécrits : des écritures soutenues sont ralenties, surtout sous un petit budget de
     stockage (2,4 fois sur la suite mesurée, sous 16 Mio). Le démarrage du serveur s'allonge de la relecture.
-    Les fichiers ne passent pas d'une version du logiciel à l'autre : les triplets déduits sont alors
-    recalculés une fois ([I7.2](docs/inference/07-sauvegarde-des-triplets-deduits.md#i72-exigences)).
+    Les fichiers ne passent pas d'une construction du logiciel à l'autre — toute modification de ses
+    sources compte, même sans effet sur ce qui est déduit — : les triplets déduits sont alors recalculés une
+    fois ([I7.2](docs/inference/07-sauvegarde-des-triplets-deduits.md#i72-exigences)).
   - *Recalcul dans certains cas* : un graphe vidé d'un bloc, un retrait de plus de 4096 triplets qui emporte
     plus d'un vingt-quatrième du graphe, un retrait dont les conséquences sont trop nombreuses, un mot du
     vocabulaire RDFS employé pour la première fois, un graphe incohérent. Retirer coûte plus qu'ajouter : il
