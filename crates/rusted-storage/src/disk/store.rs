@@ -339,7 +339,6 @@ fn apply_record(
     if !reader.is_at_end() {
         return Err(corrupted("journal : enregistrement trop long"));
     }
-    let context = &dictionary.disk.as_ref().expect("dictionnaire en mode disque").context;
     for change in changes {
         check_change(&change)?;
         if segment >= markers[family_slot(change.family())] {
@@ -347,11 +346,18 @@ fn apply_record(
             // d'un quad qui s'y trouve ressemble à une modification déjà appliquée. Ce
             // n'est pas un rejeu fautif — la lecture en échec a armé le verrou de
             // défaillance, et le magasin refusera de servir.
-            debug_assert!(is_normalized(&change, state) || context.health().is_err(), "modification rejouée deux fois : {change:?}");
+            debug_assert!(is_normalized(&change, state) || a_read_has_failed(dictionary), "modification rejouée deux fois : {change:?}");
             change.apply(state)?;
         }
     }
     Ok(())
+}
+
+/// Vrai si une lecture a échoué depuis l'ouverture : le verrou de défaillance est armé.
+/// N'est consulté que par l'assertion de mise au point du rejeu : rien n'en reste dans
+/// une construction de livraison.
+fn a_read_has_failed(dictionary: &Dictionary) -> bool {
+    dictionary.disk.as_ref().is_some_and(|disk| disk.context.health().is_err())
 }
 
 /// Les modifications que porte la charge d'un enregistrement, sans rien interpréter de
