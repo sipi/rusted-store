@@ -104,6 +104,16 @@ mod enabled {
         "maintain:stated-axiom-lost",
         "maintain:axioms-not-withdrawn",
         "maintain:axioms-not-added",
+        // Chaînage arrière.
+        "backward:single-pass",
+        "backward:facts-concluded",
+        "backward:interrupted-kept",
+        "backward:whole-ignored",
+        "backward:general-not-filtered",
+        "backward:nothing-acquired",
+        "backward:everything-acquired",
+        "backward:forward-order",
+        "backward:bare-reads-ordinary",
         // Sauvegarde des fermetures.
         "save:always",
         "save:never",
