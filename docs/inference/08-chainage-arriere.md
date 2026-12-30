@@ -527,6 +527,12 @@ campagne de cette étape s'est arrêtée, sans rien conclure. Sous une mutation 
 rendent donc la main sans rien affirmer (`mutation::alters_tables`) ; les 198 mutations de table restent
 jugées par tous les autres, et la campagne dit pour chacune lequel l'a détectée.
 
+Il reste un essai lent sous cette même mutation, que cette étape n'a pas touché : celui du contrôle
+sémantique qui retire une règle (`semantics::tests::a_missing_rule_is_reported`). Les tests unitaires y
+durent 100 s avec les sources d'avant l'étape et 106 s avec celles-ci, sur cette machine, pour un délai de
+300 s par batterie. Sur une machine trois fois plus lente, la campagne s'arrêterait de nouveau à cet endroit,
+en le disant (code de retour 2).
+
 ## I8.7 Mesures
 
 Jeu de type LUBM ([I2.6](02-etat-de-l-art.md#i26-mesurer--lubm)), 2 cœurs virtuels, 3,8 Gio de mémoire ;
@@ -698,11 +704,11 @@ vérifié pour ceux-ci. Une mesure du mode mémoire, une jointure, est déclaré
 
 | Id | Critère | Résultat |
 |---|---|---|
-| CA-INF-24 | Moteur : la recherche de preuves rend ce que contient la fermeture du moteur naïf, ou demande la fermeture | ✅ `proved_answers_are_the_closure`, sous les trois régimes, les trois formes de graphes et les trois façons de généraliser : à chaque exécution des tests, 42 807 buts comparés triplet pour triplet — 31 412 réponses — et 11 193 qui demandent la fermeture ; dans une exécution longue (6 000 cas), 854 560 buts, 624 641 réponses, 225 440 demandes. Aucun écart |
+| CA-INF-24 | Moteur : la recherche de preuves rend ce que contient la fermeture du moteur naïf, ou demande la fermeture | ✅ `proved_answers_are_the_closure`, sous les trois régimes, les trois formes de graphes et les trois façons de généraliser, les tables servant d'un but au suivant : à chaque exécution des tests, 42 807 buts comparés triplet pour triplet — 31 412 réponses — et 11 193 qui demandent la fermeture ; dans une exécution longue (6 000 cas), 854 560 buts, 624 641 réponses, 225 440 demandes. Aucun écart |
 | CA-INF-25 | Requêtes : mêmes lignes, mêmes refus, mêmes messages que le moteur de référence | ✅ `proved_answers_are_recomputed_answers` : à chaque exécution des tests, 21 600 comparaisons — 255 567 lignes, 3 591 refus, 408 états anciens, 7 813 relevés ; dans une exécution longue (3 000 cas), 540 000 comparaisons — 6 531 257 lignes, 82 960 refus, 10 668 états anciens, 197 746 relevés. Aucun écart |
 | CA-INF-26 | Tests du W3C et scénarios des étapes précédentes, sous le moteur arrière, deux modes | ✅ les 40 tests `sparql11/entailment` sous chacun des trois moteurs, dans chaque mode ; 2800 réussis, 0 échec, 30 ignorés dans chaque mode ; les 44 scénarios des étapes précédentes sous `backward`, deux modes : 88 réussis — comme sous `incremental` et sous `reference`. **Trois scénarios et le décompte de ceux de la sauvegarde ont été retouchés** ([I8.6](#i86-vérification)) : ils affirmaient de tout moteur ce qui ne vaut que pour ceux qui gardent une fermeture |
 | CA-INF-27 | Rien n'est gardé | ✅ `the_backward_engine_keeps_no_entailed_triple`, `the_backward_engine_writes_and_reads_no_file`, deux modes : un relevé par régime et par état, aucun triplet déduit ; aucun fichier écrit ni lu à travers points de contrôle, compactages, arrêts et arrêts brutaux ; aucune fermeture comptée. La comparaison des requêtes le vérifie après chacune : la mémoire imputée est celle des relevés |
-| CA-INF-28 | Mutations | ✅ 281 mutations, toutes détectées, dont les 14 de cette étape. Cinq d'entre elles ne faussent aucune réponse des comparaisons au sort — deux parce que les tables de RDFS sont redondantes — et sont détectées par d'autres affirmations ([I8.6](#i86-vérification)). Trois essais de coût ne sont pas joués sous une mutation de table |
+| CA-INF-28 | Mutations | ✅ 281 mutations, toutes détectées, dont les 14 de cette étape. Cinq d'entre elles ne faussent aucune réponse des comparaisons au sort — trois ne changent que le travail, deux ne faussent rien sous les tables de RDFS — et sont détectées par d'autres affirmations ([I8.6](#i86-vérification)). Trois essais de coût ne sont pas joués sous une mutation de table |
 | CA-INF-29 | Sans inférence, rien ne change | ✅ aucun des 566 tests d'avant n'a été retiré ; trois scénarios, le décompte de ceux de la sauvegarde et un essai de la ligne de commande ont été retouchés (CA-INF-26) ; tous passent, avec les 17 de cette étape : 583. Même décompte du W3C. Au banc, 30 paires par mode de stockage : aucune mesure porteuse d'un objectif dégradée, aucune non départagée, écart d'ensemble dans le bruit dans les deux modes ; deux mesures du mode disque sont déclarées moins bonnes sous le seuil, de 1,4 % et de 4,1 %, **sans que la cause en ait été cherchée** ([I8.7](#sans-inférence)) |
 | CA-INF-30 | Apport et coût mesurés et publiés, avec les cas sans gain ; mêmes réponses à l'échelle | ✅ [I8.7](#i87-mesures), [`mesures/chainage-arriere.md`](mesures/chainage-arriere.md) : une, cinq et vingt universités ; les cas sans gain y ont leur section — relations entières lues souvent, questions qui demandent la fermeture, preuves sujet par sujet, mémoire résidente. Mêmes nombres de lignes pour 32 requêtes et 12 commandes, mêmes triplets après douze écritures — 3 671 654 à vingt universités |
 
