@@ -17,6 +17,22 @@ pub const fn is(_name: &str) -> bool {
     false
 }
 
+/// Vrai si la mutation active altère une table de règles.
+///
+/// Une table altérée peut donner à un graphe une fermeture sans commune mesure avec
+/// lui : une tête de règle inversée suffit à ranger toute ressource dans toute classe.
+/// Deux cents triplets en ont alors 186 000 déduits (`table:rdfs:head-reverse:rdfs11`),
+/// ou une fermeture que le calcul de référence n'a pas établie en vingt-cinq secondes
+/// (`table:rdfs:head-reverse:rdfs7`). Les essais qui portent sur des graphes de
+/// quelques centaines de triplets, pour mesurer un coût et non pour juger une réponse,
+/// ne sont donc pas joués sous une mutation de table : ils n'y apprendraient rien, et
+/// n'y finiraient pas.
+#[cfg(not(feature = "mutation"))]
+#[inline(always)]
+pub const fn alters_tables() -> bool {
+    false
+}
+
 #[cfg(feature = "mutation")]
 pub use enabled::*;
 
@@ -36,6 +52,11 @@ mod enabled {
     /// Vrai si la mutation de code `name` est active.
     pub fn is(name: &str) -> bool {
         active() == Some(name)
+    }
+
+    /// Vrai si la mutation active altère une table de règles.
+    pub fn alters_tables() -> bool {
+        active().is_some_and(|name| name.starts_with("table:"))
     }
 
     /// Mutations de code : chacune est consultée, par son nom, à l'endroit qu'elle altère.
