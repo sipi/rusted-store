@@ -340,7 +340,9 @@ fn delete_insert(
     // sont recalculées.
     let entailment = options.entailment.filter(|_| !rusted_inference::mutation::is("sparql:update-explicit")).map(
         |entailment| match entailment.engine {
-            EntailmentEngine::Incremental => entailment,
+            // Le moteur arrière ne prend rien au dépôt pour un état de travail : il en
+            // dresse le relevé, sans fermeture.
+            EntailmentEngine::Incremental | EntailmentEngine::Backward => entailment,
             EntailmentEngine::Reference => EntailmentOptions { cache: None, ..entailment },
         },
     );

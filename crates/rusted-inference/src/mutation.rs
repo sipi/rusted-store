@@ -85,6 +85,12 @@ mod enabled {
         "sparql:update-keeps-hidden",
         "sparql:pending-ignored",
         "sparql:pending-shared",
+        // Jonction avec SPARQL : moteur arrière.
+        "sparql:dictionary-read-once",
+        "sparql:survey-without-membership",
+        "sparql:survey-without-verdict",
+        "sparql:survey-any-ill-typed",
+        "sparql:whole-with-seed",
         // Dépôt des fermetures.
         "cache:stale",
         "cache:regime-ignored",

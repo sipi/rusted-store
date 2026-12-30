@@ -99,6 +99,28 @@ jobs:
           fi
           exit "$code"
 
+      # Et sous le moteur arrière, qui ne garde aucun triplet déduit et prouve à la demande
+      # ceux qu'un motif demande : les mêmes scénarios, les mêmes réponses.
+      - name: Scénarios d'inférence sous le moteur arrière
+        env:
+          RUSTED_ENTAILMENT_ENGINE: backward
+        run: |
+          code=0
+          cargo test -p rusted-store --test store --test store_on_disk --locked inference 2>&1 | tee "$RUNNER_TEMP/backward.txt" || code=$?
+          bilan="$(awk '/^test result:/ { n += 1; ok += $4; ko += $6 }
+            END { if (n) printf "réussis : %d ; en échec : %d", ok, ko; else printf "aucun scénario exécuté" }' "$RUNNER_TEMP/backward.txt")"
+          reussis="$(awk '/^test result:/ { ok += $4 } END { printf "%d", ok }' "$RUNNER_TEMP/backward.txt")"
+          if [ "$code" -eq 0 ] && [ "$reussis" -eq 0 ]; then
+            bilan="aucun scénario exécuté : le filtre « inference » ne désigne plus rien"
+            code=1
+          fi
+          if [ "$code" -eq 0 ]; then
+            echo "::notice title=Scénarios d'inférence sous le moteur arrière::$bilan"
+          else
+            echo "::error title=Scénarios d'inférence sous le moteur arrière::$bilan"
+          fi
+          exit "$code"
+
       - name: Suites du W3C par le harnais, dans les deux modes de stockage
         run: |
           echec=0

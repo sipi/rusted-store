@@ -16,6 +16,13 @@
 //! ([`Closure::update`]), tant que c'est possible — sinon, et toujours sous le moteur de
 //! référence ([`EntailmentEngine::Reference`]), elle est recalculée ([`Closure::build`]).
 //!
+//! Sous le moteur arrière ([`EntailmentEngine::Backward`]), il n'y a pas de fermeture
+//! du tout : les triplets déduits qui répondent à un motif sont **prouvés à la
+//! demande**, à partir des triplets explicites ([`rusted_inference::backward`]). Il ne
+//! reste d'un graphe qu'un **relevé** ([`Closure::survey`]) — ses `rdf:_n`, les axiomes
+//! qu'il énonce lui-même, son verdict de cohérence —, et la fermeture entière n'est
+//! calculée, pour une requête, que si un motif la demande toute.
+//!
 //! Une fermeture peut aussi être **sauvegardée** : [`Closure::write`] en écrit une image,
 //! que [`Closure::read`] relit et que [`Closure::resume`] porte à un état plus récent du
 //! magasin, d'après ce que son journal rapporte. Ce module ne sait rien des fichiers :
@@ -23,10 +30,12 @@
 //! dans `rusted-store`.
 //!
 //! La conception est décrite dans `docs/inference/04-architecture-et-specifications-techniques.md`,
-//! dans `docs/inference/06-maintenance-incrementale.md` et dans
-//! `docs/inference/07-sauvegarde-des-triplets-deduits.md`.
+//! dans `docs/inference/06-maintenance-incrementale.md`, dans
+//! `docs/inference/07-sauvegarde-des-triplets-deduits.md` et dans
+//! `docs/inference/08-chainage-arriere.md`.
 
 use crate::error::EvalError;
+use rusted_inference::backward::{Answers, Limits, Proofs, Prover, Stop, Tables};
 use rusted_inference::consistency::{self, Contradiction};
 use rusted_inference::datatype::{Datatype, Interpretation, Recognized, interpret, is_xsd_string};
 use rusted_inference::engine::{Progress, Saturation};
@@ -43,8 +52,8 @@ use rusted_storage::{Change, Dictionary, GraphSelector, State, TermDict};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 type Triple = [Id; 3];
@@ -143,19 +152,25 @@ pub enum EntailmentEngine {
     #[default]
     Incremental,
     /// Point fixe naïf, recalculé de zéro après chaque écriture. C'est la version de
-    /// référence : celle à laquelle l'autre est comparée, triplet pour triplet.
+    /// référence : celle à laquelle les autres sont comparées, triplet pour triplet.
     Reference,
+    /// Chaînage arrière : aucune fermeture. Les triplets déduits qui répondent à un
+    /// motif sont prouvés à la demande ; rien n'est gardé d'une requête à l'autre, rien
+    /// n'est à tenir à jour ni à sauvegarder. La fermeture entière n'est calculée, pour
+    /// la requête, que si un motif la demande toute.
+    Backward,
 }
 
 impl EntailmentEngine {
     /// Tous les moteurs.
-    pub const ALL: [EntailmentEngine; 2] = [EntailmentEngine::Incremental, EntailmentEngine::Reference];
+    pub const ALL: [EntailmentEngine; 3] = [EntailmentEngine::Incremental, EntailmentEngine::Reference, EntailmentEngine::Backward];
 
-    /// Nom du moteur dans les options : `incremental`, `reference`.
+    /// Nom du moteur dans les options : `incremental`, `reference`, `backward`.
     pub const fn name(self) -> &'static str {
         match self {
             EntailmentEngine::Incremental => "incremental",
             EntailmentEngine::Reference => "reference",
+            EntailmentEngine::Backward => "backward",
         }
     }
 
@@ -182,6 +197,21 @@ pub struct Budget {
     abandoned: AtomicU64,
     reloaded: AtomicU64,
     saved: AtomicU64,
+    surveyed: AtomicU64,
+    proved: AtomicU64,
+    escalated: AtomicU64,
+}
+
+/// Ce que le moteur arrière a fait pour les requêtes imputées à un [`Budget`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProofActivity {
+    /// Relevés de graphes : un par état interrogé d'un graphe.
+    pub surveyed: u64,
+    /// Motifs dont les triplets déduits ont été établis par recherche de preuves.
+    pub proved: u64,
+    /// Fermetures entières calculées pour une requête, parce qu'un motif la demandait
+    /// toute, puis abandonnées avec elle.
+    pub escalated: u64,
 }
 
 /// Ce que les fermetures imputées à un [`Budget`] ont coûté de calculs.
@@ -213,6 +243,18 @@ impl Budget {
             abandoned: AtomicU64::new(0),
             reloaded: AtomicU64::new(0),
             saved: AtomicU64::new(0),
+            surveyed: AtomicU64::new(0),
+            proved: AtomicU64::new(0),
+            escalated: AtomicU64::new(0),
+        }
+    }
+
+    /// Ce que le moteur arrière a fait depuis la création du budget.
+    pub fn proofs(&self) -> ProofActivity {
+        ProofActivity {
+            surveyed: self.surveyed.load(Ordering::Relaxed),
+            proved: self.proved.load(Ordering::Relaxed),
+            escalated: self.escalated.load(Ordering::Relaxed),
         }
     }
 
@@ -428,6 +470,12 @@ pub struct Base {
     theory: Theory,
     /// Les règles de la théorie, préparées pour le moteur de maintenance.
     program: Program,
+    /// Les mêmes, préparées pour la recherche de preuves.
+    proofs: Proofs,
+    /// Termes des types de données reconnus.
+    datatype_terms: Vec<Id>,
+    /// Ce que le dictionnaire du magasin contient de `rdf:_n` et de chaînes mal formées.
+    dictionary: Mutex<DictionaryScan>,
     names: TheoryNames,
     triples: TripleSet,
     /// Termes des types `xsd:string`, `rdf:langString`, `rdf:dirLangString` (0 si le
@@ -437,6 +485,17 @@ pub struct Base {
     /// relue que sous la théorie qui l'a produite ([`Closure::read`]).
     fingerprint: u64,
     _charge: Charge,
+}
+
+/// Ce qu'une lecture du dictionnaire du magasin a relevé, et jusqu'où elle est allée.
+#[derive(Debug, Default)]
+struct DictionaryScan {
+    /// Marque où la lecture reprendra ([`rusted_storage::Dictionary::scan_strings`]).
+    mark: u64,
+    /// IRI dont le texte est celui d'un `rdf:_n`.
+    membership: Vec<Id>,
+    /// Littéraux simples dont le texte n'est pas une forme valide de `xsd:string`.
+    ill_formed: Vec<Id>,
 }
 
 /// Empreinte d'une théorie et de la fermeture du graphe vide : ses règles, ses axiomes,
@@ -475,8 +534,21 @@ impl Base {
         // pouvoir être refusée.
         charge.set(triples.bytes() as u64);
         let program = Program::new(&theory.rules);
+        let proofs = Proofs::new(&theory.rules);
+        let datatype_terms = theory.datatypes.iter().map(|&(_, term)| term).collect();
         let fingerprint = theory_fingerprint(&theory, &triples);
-        Base { theory, program, names: setup.names, triples, string_types, fingerprint, _charge: charge }
+        Base {
+            theory,
+            program,
+            proofs,
+            datatype_terms,
+            dictionary: Mutex::new(DictionaryScan::default()),
+            names: setup.names,
+            triples,
+            string_types,
+            fingerprint,
+            _charge: charge,
+        }
     }
 
     /// Vrai si la base a été construite avec les identifiants que le dictionnaire
@@ -484,6 +556,28 @@ impl Base {
     /// porte un identifiant du magasin, que les triplets explicites emploient.
     fn matches(&self, dict: &TermDict<'_>) -> bool {
         self.names.private.iter().all(|(_, text)| dict.global().lookup_iri(text).is_none())
+    }
+
+    /// Les `rdf:_n` et les chaînes mal formées que le dictionnaire du magasin contient :
+    /// les seuls termes qu'un graphe puisse avoir à signaler à l'inspection.
+    ///
+    /// Le dictionnaire ne fait que croître : seules les chaînes entrées depuis le dernier
+    /// appel sont lues. Une chaîne sert de texte à une IRI comme à un littéral ; c'est
+    /// dans le graphe que se voit lequel y figure.
+    fn candidates(&self, dict: &TermDict<'_>) -> (Vec<Id>, Vec<Id>) {
+        let mut scan = self.dictionary.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !(rusted_inference::mutation::is("sparql:dictionary-read-once") && scan.mark > 0) {
+            let DictionaryScan { mark, membership, ill_formed } = &mut *scan;
+            *mark = dict.global().scan_strings(*mark, &mut |string, text| {
+                if container_membership_index(text).is_some() {
+                    membership.push(id::iri(string, false));
+                }
+                if !is_xsd_string(text) {
+                    ill_formed.push(id::string(string, false));
+                }
+            });
+        }
+        (scan.membership.clone(), scan.ill_formed.clone())
     }
 
     /// Base du régime, prise au dépôt si elle y est encore valable.
@@ -632,6 +726,120 @@ impl<'s> Explicit<'s> {
     }
 }
 
+/// Parmi des termes donnés, ceux qui figurent dans un objet terme-triplet du graphe ;
+/// cherchés au premier besoin, par un seul parcours de ces objets.
+struct Nested {
+    /// Les termes cherchés.
+    wanted: FastSet<Id>,
+    found: Option<FastSet<Id>>,
+}
+
+impl Explicit<'_> {
+    /// Comme [`Explicit::mentions`], pour une suite de termes : les objets
+    /// termes-triplets ne sont parcourus qu'une fois, pour tous.
+    fn mentions_with(&self, dict: &TermDict<'_>, term: Id, nested: &mut Nested) -> bool {
+        let found = |s: Id, p: Id, o: Id| !self.scan(s, p, o, &mut |_| false);
+        found(term, id::NONE, id::NONE) || found(id::NONE, term, id::NONE) || found(id::NONE, id::NONE, term) || self.nested(dict, nested).contains(&term)
+    }
+
+    /// Ceux des termes cherchés qui figurent dans un objet terme-triplet du graphe.
+    fn nested<'n>(&self, dict: &TermDict<'_>, nested: &'n mut Nested) -> &'n FastSet<Id> {
+        let wanted = &nested.wanted;
+        nested.found.get_or_insert_with(|| {
+            let mut found = FastSet::default();
+            let mut pending: Vec<Id> = Vec::new();
+            self.scan_objects(TRIPLE_TERMS.0, TRIPLE_TERMS.1, &mut |[_, _, object]| {
+                pending.push(object);
+                while let Some(term) = pending.pop() {
+                    match id::kind(term) {
+                        id::KIND_TRIPLE => pending.extend(dict.triple_components(term).into_iter().flatten()),
+                        _ if wanted.contains(&term) => {
+                            found.insert(term);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            });
+            found
+        })
+    }
+
+    /// Place du premier triplet du graphe où le terme figure en objet — ou dans un objet
+    /// terme-triplet —, dans l'ordre d'un parcours complet : graphe après graphe, puis
+    /// sujet, prédicat, objet.
+    fn first_occurrence(&self, dict: &TermDict<'_>, term: Id, nested: &mut Nested) -> Option<(usize, Triple)> {
+        let within = self.nested(dict, nested).contains(&term);
+        for (index, &selector) in self.selectors.iter().enumerate() {
+            // Par objet, les triplets viennent dans l'ordre de leur sujet, puis de leur prédicat.
+            let mut first: Option<Triple> = self.state.scan(selector, id::NONE, id::NONE, term).next().map(|[s, p, o, _]| [s, p, o]);
+            if within {
+                for [s, p, o, _] in self.state.scan_objects(selector, TRIPLE_TERMS.0, TRIPLE_TERMS.1) {
+                    if appears_in(dict, o, term) && first.is_none_or(|known| [s, p, o] < known) {
+                        first = Some([s, p, o]);
+                    }
+                }
+            }
+            if let Some(triple) = first {
+                return Some((index, triple));
+            }
+        }
+        None
+    }
+}
+
+/// Les triplets de typage qu'un contrôle de cohérence lit, établis par recherche de
+/// preuves ([`Closure::survey`]).
+///
+/// Le contrôle demande, pour chaque type reconnu, les termes qui y sont rangés, et, pour
+/// certains, s'ils le sont aussi dans un autre. Les premiers sont rendus dans l'ordre de
+/// leurs identifiants, comme les rend une fermeture — la contradiction désignée est donc
+/// la même — et sans ceux que seule la valeur d'un littéral y range, que le contrôle
+/// ignore ([`Tables::answer_bare`]).
+struct Typed<'a, 'c> {
+    prover: &'a Prover<'a>,
+    tables: RefCell<Tables>,
+    control: RefCell<&'c mut dyn FnMut() -> Result<(), EvalError>>,
+    charge: RefCell<&'c mut Charge>,
+    /// La recherche qui n'a pas abouti : ce que le contrôle a lu ne vaut alors rien.
+    stop: RefCell<Option<Stop<EvalError>>>,
+}
+
+impl Typed<'_, '_> {
+    fn ask<T>(&self, work: impl FnOnce(&mut Tables, &mut Limits<'_, EvalError>) -> Result<T, Stop<EvalError>>) -> Option<T> {
+        if self.stop.borrow().is_some() {
+            return None;
+        }
+        let (mut tables, mut control, mut charge) = (self.tables.borrow_mut(), self.control.borrow_mut(), self.charge.borrow_mut());
+        let mut check = |progress: &Progress| {
+            (*control)()?;
+            if charge.set(progress.bytes as u64) { Ok(()) } else { Err(EvalError::EntailmentMemory) }
+        };
+        match work(&mut tables, &mut Limits { control: &mut check, effort: u64::MAX }) {
+            Ok(answer) => Some(answer),
+            Err(stop) => {
+                *self.stop.borrow_mut() = Some(stop);
+                None
+            }
+        }
+    }
+}
+
+impl Source for Typed<'_, '_> {
+    fn scan(&self, s: Id, p: Id, o: Id, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        let bare = s == 0 && p != 0 && o != 0;
+        let answers: Option<Answers> = self.ask(|tables, limits| {
+            if bare { tables.answer_bare(self.prover, [s, p, o], limits) } else { tables.answer(self.prover, [s, p, o], limits) }
+        });
+        // Rien n'est tenu des tables pendant la visite : elle pose d'autres questions.
+        answers.is_some_and(|answers| answers.as_slice().iter().all(|&triple| visit(triple)))
+    }
+
+    fn contains(&self, triple: &Triple) -> bool {
+        self.ask(|tables, limits| tables.proves(self.prover, *triple, limits)).unwrap_or(false)
+    }
+}
+
 /// Vrai si `term` apparaît dans `within` : il est `within`, ou l'un de ses composants à
 /// toute profondeur.
 fn appears_in(dict: &TermDict<'_>, within: Id, term: Id) -> bool {
@@ -694,6 +902,9 @@ pub struct Closure {
     /// Les `rdf:_n` que le graphe mentionne (triés) : leurs axiomes sont l'amorce propre
     /// au graphe. Vide sous les régimes sans types de données.
     membership: Vec<Id>,
+    /// Vrai pour un **relevé** ([`Closure::survey`]) : `derived` ne tient que l'amorce
+    /// propre au graphe, et les autres triplets déduits sont prouvés à la demande.
+    proved: bool,
     stats: ClosureStats,
     /// Travail du dernier calcul complet de la fermeture, en triplets visités : la
     /// mesure de ce qu'il en coûterait de la recalculer.
@@ -922,8 +1133,10 @@ impl Closure {
             EntailmentEngine::Reference => {
                 Saturation { rules: &theory.rules, terms: &terms, fixed: &fixed, ordinary: false }.run(&mut derived, &mut progress)?
             }
-            // Le même ensemble, chaque fait n'étant confronté aux règles qu'une fois.
-            EntailmentEngine::Incremental => {
+            // Le même ensemble, chaque fait n'étant confronté aux règles qu'une fois. Sous
+            // le moteur arrière, seul le régime D passe ici : il recopie le graphe, et
+            // ferme sa copie à chaque requête.
+            EntailmentEngine::Incremental | EntailmentEngine::Backward => {
                 let maintenance = Maintenance {
                     program: &base.program,
                     terms: &terms,
@@ -975,11 +1188,167 @@ impl Closure {
             canonical,
             contradiction,
             membership,
+            proved: false,
             stats,
             effort: saturated.visited,
             main_charge: Arc::new(charge),
             own_charge,
         })
+    }
+
+    /// Dresse le **relevé** de la fusion des graphes `graphs` de `state` : ce que le
+    /// moteur arrière retient d'un graphe au lieu de sa fermeture.
+    ///
+    /// Tout ce qu'une fermeture établit hors de ses triplets déduits y est, et s'obtient
+    /// sans les calculer ni parcourir le graphe :
+    ///
+    /// * les `rdf:_n` que le graphe mentionne, et le premier littéral mal formé — parmi
+    ///   les seuls candidats que le dictionnaire du magasin contient ([`Base::candidates`]),
+    ///   chacun cherché dans les index ;
+    /// * les axiomes que le graphe énonce lui-même ;
+    /// * le verdict de cohérence, par recherche de preuves : le même contrôle
+    ///   ([`consistency::check`]), lisant des preuves au lieu d'une fermeture.
+    ///
+    /// Si ce contrôle demande toute la fermeture — un schéma qui range toute ressource
+    /// dans un type de données, par exemple —, elle est calculée, consultée, et
+    /// abandonnée.
+    pub(crate) fn survey(
+        dict: &TermDict<'_>,
+        state: &State,
+        graphs: &[Id],
+        options: &EntailmentOptions<'_>,
+        control: &mut dyn FnMut() -> Result<(), EvalError>,
+    ) -> Result<Closure, EvalError> {
+        let started = Instant::now();
+        let regime = options.regime;
+        debug_assert!(regime != Entailment::D, "le régime D recopie le graphe");
+        let base = Base::obtain(dict, options);
+        let theory = &base.theory;
+        let explicit = Explicit::new(state, graphs);
+        let has_datatypes = regime.regime().has_datatypes();
+        let mutated = rusted_inference::mutation::is;
+
+        // Inspection : au lieu de parcourir le graphe à la recherche de ses `rdf:_n` et
+        // de ses chaînes mal formées, chercher dans le graphe ceux du dictionnaire.
+        let (mut membership, mut ill_typed): (Vec<Id>, Option<Id>) = (Vec::new(), None);
+        if has_datatypes {
+            let (members, ill_formed) = base.candidates(dict);
+            let mut nested = Nested { wanted: members.iter().chain(&ill_formed).copied().collect(), found: None };
+            for (count, member) in members.into_iter().enumerate() {
+                if explicit.mentions_with(dict, member, &mut nested) && !mutated("sparql:survey-without-membership") {
+                    membership.push(member);
+                }
+                if count % 256 == 255 {
+                    control()?;
+                }
+            }
+            membership.sort_unstable();
+            // Le premier littéral mal formé, dans l'ordre où un parcours du graphe le
+            // rencontrerait : graphe après graphe, triplet après triplet.
+            let mut first: Option<((usize, Triple), Id)> = None;
+            for (count, literal) in ill_formed.into_iter().enumerate() {
+                if let Some(place) = explicit.first_occurrence(dict, literal, &mut nested) {
+                    // Mutation : le dernier rencontré, au lieu du premier.
+                    let earlier = |known: (usize, Triple)| if mutated("sparql:survey-any-ill-typed") { place > known } else { place < known };
+                    if first.is_none_or(|(known, _)| earlier(known)) {
+                        first = Some((place, literal));
+                    }
+                }
+                if count % 256 == 255 {
+                    control()?;
+                }
+            }
+            ill_typed = first.map(|(_, literal)| literal);
+        }
+
+        // Amorce propre au graphe : les axiomes de ses rdf:_n.
+        let mut seed: Vec<Triple> = membership.iter().flat_map(|&property| theory.membership_axioms(property)).collect();
+        seed.retain(|triple| !explicit.contains(triple) && !base.triples.contains(triple));
+        let mut derived = TripleSet::from_triples(seed);
+        derived.shrink_to_fit();
+        // Triplets de la base que le graphe énonce lui-même : ils ne sont rendus qu'une fois.
+        let mut hidden: Vec<Triple> = base.triples.iter().filter(|triple| explicit.contains(triple)).collect();
+        hidden.sort_unstable();
+
+        let terms = StoreTerms { dict, string_types: base.string_types, literal_types: None, datatypes: &theory.datatypes };
+        let mut charge = Charge::new(options.budget);
+        let contradiction = if has_datatypes {
+            let unhidden = Unhidden { base: &base.triples, hidden: &hidden };
+            let found = match ill_typed.filter(|_| !mutated("consistency:ill-typed")) {
+                Some(literal) => Some(Contradiction::IllTyped { literal }),
+                None if mutated("sparql:survey-without-verdict") => None,
+                None => {
+                    let facts: [&dyn Source; 3] = [&explicit, &base.triples, &derived];
+                    let prover = Prover { proofs: &base.proofs, terms: &terms, facts: &facts, datatypes: &base.datatype_terms };
+                    let typed = Typed { prover: &prover, tables: RefCell::new(Tables::new()), control: RefCell::new(&mut *control), charge: RefCell::new(&mut charge), stop: RefCell::new(None) };
+                    let found = consistency::check(theory, &[&explicit, &unhidden, &derived, &typed], &terms);
+                    let stop = typed.stop.borrow_mut().take();
+                    match stop {
+                        None => found,
+                        Some(Stop::Failed(error)) => return Err(error),
+                        // Le contrôle demande toute la fermeture : elle est calculée pour
+                        // lui, et abandonnée.
+                        Some(Stop::Whole | Stop::Effort) => {
+                            let mut whole = TripleSet::from_triples(derived.iter().collect());
+                            let maintenance = Maintenance {
+                                program: &base.program,
+                                terms: &terms,
+                                explicit: &explicit,
+                                axioms: &base.triples,
+                                ordinary: false,
+                                removal_effort: u64::MAX,
+                            };
+                            maintenance.build(&mut whole, &mut |progress: &Progress| {
+                                control()?;
+                                if charge.set(progress.bytes as u64) { Ok(()) } else { Err(EvalError::EntailmentMemory) }
+                            })?;
+                            if let Some(budget) = options.budget {
+                                budget.escalated.fetch_add(1, Ordering::Relaxed);
+                            }
+                            consistency::check(theory, &[&explicit, &unhidden, &whole], &terms)
+                        }
+                    }
+                }
+            };
+            found.map(|contradiction| contradiction.message(&|term| describe(dict, &base.names, term)))
+        } else {
+            None
+        };
+        // Les tables de travail du contrôle ne sont pas gardées.
+        charge.set(derived.bytes() as u64);
+        let mut own_charge = Charge::new(options.budget);
+        own_charge.set(own_bytes(&hidden, &membership));
+        if let Some(budget) = options.budget {
+            budget.surveyed.fetch_add(1, Ordering::Relaxed);
+        }
+        let stats = ClosureStats {
+            derived: derived.len(),
+            base: base.triples.len(),
+            rounds: 0,
+            micros: started.elapsed().as_micros() as u64,
+            updates: 0,
+            reloaded: false,
+        };
+        Ok(Closure {
+            regime,
+            base,
+            derived: LayeredSet::from_set(derived),
+            hidden,
+            canonical: None,
+            contradiction,
+            membership,
+            proved: true,
+            stats,
+            effort: 0,
+            main_charge: Arc::new(charge),
+            own_charge,
+        })
+    }
+
+    /// Vrai pour un relevé ([`Closure::survey`]) : les triplets déduits n'y sont pas,
+    /// ils sont prouvés à la demande.
+    pub fn is_survey(&self) -> bool {
+        self.proved
     }
 
     /// Met à jour `old`, la fermeture des mêmes graphes dans un état antérieur du
@@ -1015,7 +1384,7 @@ impl Closure {
         let base = &old.base;
         let theory = &base.theory;
         let mutated = rusted_inference::mutation::is;
-        if regime == Entailment::D || old.regime != regime || old.canonical.is_some() {
+        if regime == Entailment::D || old.regime != regime || old.canonical.is_some() || old.proved {
             return Ok(None);
         }
         if old.contradiction.is_some() && !mutated("sparql:update-from-inconsistent") {
@@ -1157,6 +1526,7 @@ impl Closure {
             canonical: None,
             contradiction: None,
             membership,
+            proved: false,
             stats,
             effort: old.effort,
             main_charge,
@@ -1189,7 +1559,7 @@ impl Closure {
     /// régime D ne le peuvent pas : leurs littéraux sont propres à la requête qui les a
     /// calculées.
     pub fn is_storable(&self) -> bool {
-        self.regime != Entailment::D && self.canonical.is_none()
+        self.regime != Entailment::D && self.canonical.is_none() && !self.proved
     }
 
     /// Écrit l'**image** de la fermeture : de quoi la reconstituer telle quelle
@@ -1342,6 +1712,7 @@ impl Closure {
             canonical: None,
             contradiction,
             membership,
+            proved: false,
             stats,
             effort,
             main_charge: Arc::new(charge),
@@ -1805,19 +2176,38 @@ impl<'a> Views<'a> {
         // Le dépôt vaut pour un état publié : une transaction qui a écrit ne lui prend
         // que de quoi calculer ses propres fermetures.
         let published = matches!(self.pending, Pending::Nothing);
-        let closure = match cache.filter(|_| published).and_then(|cache| cache.get(&closure_key)) {
+        let deadline = self.deadline;
+        let mut control = || match deadline {
+            Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
+            _ => Ok(()),
+        };
+        // Le calcul n'échoue que par dépassement de l'échéance ou manque de mémoire.
+        let failure = |error: EvalError| match error {
+            EvalError::Timeout => ViewFailure::Timeout,
+            _ => ViewFailure::Memory,
+        };
+        if options.engine == EntailmentEngine::Backward && options.regime != Entailment::D {
+            // Moteur arrière : pas de fermeture, un relevé du graphe dans cet état. Il ne
+            // dépend que de l'état lu : rien n'est à reprendre d'un état antérieur, et
+            // l'état de travail d'une transaction a le sien, qui n'est pas déposé.
+            let held = cache.filter(|_| published).and_then(|cache| cache.get(&closure_key)).filter(|closure| closure.proved);
+            let survey = match held {
+                Some(survey) => survey,
+                None => {
+                    let survey = Arc::new(Closure::survey(self.dict, self.state, graphs, options, &mut control).map_err(failure)?);
+                    match cache.filter(|_| published) {
+                        Some(cache) => Some(cache.insert(closure_key, Arc::clone(&survey))).filter(|kept| kept.proved).unwrap_or(survey),
+                        None => survey,
+                    }
+                }
+            };
+            let proving = Proving::new(options, deadline, Explicit::new(self.state, graphs).len());
+            return Ok(Rc::new(GraphView::bind(survey, self.dict, Some(proving))));
+        }
+        // Un relevé déposé par le moteur arrière n'est pas une fermeture.
+        let closure = match cache.filter(|_| published).and_then(|cache| cache.get(&closure_key)).filter(|closure| !closure.proved) {
             Some(closure) => closure,
             None => {
-                let deadline = self.deadline;
-                let mut control = || match deadline {
-                    Some(deadline) if Instant::now() > deadline => Err(EvalError::Timeout),
-                    _ => Ok(()),
-                };
-                // Le calcul n'échoue que par dépassement de l'échéance ou manque de mémoire.
-                let failure = |error: EvalError| match error {
-                    EvalError::Timeout => ViewFailure::Timeout,
-                    _ => ViewFailure::Memory,
-                };
                 // Une fermeture d'un état antérieur est mise à jour plutôt que recalculée.
                 let mut updated = None;
                 if let (Some(cache), EntailmentEngine::Incremental) = (cache, options.engine) {
@@ -1869,12 +2259,12 @@ impl<'a> Views<'a> {
                 // Mutation : la fermeture d'un état de travail est déposée comme celle d'un
                 // état publié.
                 match cache.filter(|_| published || rusted_inference::mutation::is("sparql:pending-shared")) {
-                    Some(cache) => cache.insert(closure_key, closure),
+                    Some(cache) => Some(cache.insert(closure_key, Arc::clone(&closure))).filter(|kept| !kept.proved).unwrap_or(closure),
                     None => closure,
                 }
             }
         };
-        Ok(Rc::new(GraphView::bind(closure, self.dict)))
+        Ok(Rc::new(GraphView::bind(closure, self.dict, None)))
     }
 
     /// Rend la vue, sauf si son graphe est incohérent et que la requête doit alors être refusée.
@@ -1912,7 +2302,10 @@ impl<'a> Views<'a> {
     /// que les triplets explicites. Zéro si la fermeture ne peut pas être obtenue —
     /// l'évaluation dira pourquoi.
     pub(crate) fn count_derived(&self, key: Id, pattern: Triple) -> usize {
-        self.view(key).map_or(0, |view| view.count_derived(pattern))
+        self.view(key).map_or(0, |view| match &view.proving {
+            None => view.count_derived(pattern),
+            Some(_) => view.estimate_derived(self.dict, self.state, self.graphs(&key), pattern),
+        })
     }
 }
 
@@ -1926,6 +2319,182 @@ pub(crate) struct GraphView {
     /// Vrai si la traduction porte aussi sur des identifiants du magasin employés par la
     /// fermeture (voir [`GraphView::bind`]).
     renamed: bool,
+    /// Moteur arrière : de quoi prouver à la demande, pour cette évaluation, les triplets
+    /// déduits que le relevé ne tient pas.
+    proving: Option<RefCell<Proving>>,
+}
+
+/// Ce qu'une évaluation tient pour prouver à la demande les triplets déduits d'un graphe.
+/// Rien n'en est gardé après elle.
+struct Proving {
+    /// Tables des buts déjà résolus : elles valent pour l'état que lit l'évaluation.
+    tables: Tables,
+    /// La fermeture entière — les triplets déduits du graphe, amorce comprise —, quand
+    /// un motif l'a demandée toute : elle répond alors à tous les suivants.
+    whole: Option<Rc<TripleSet>>,
+    /// Part du budget prise par les tables, ou par la fermeture.
+    charge: Charge,
+    /// Une recherche a échoué : l'évaluation échoue, et n'en tente plus.
+    failure: Option<ViewFailure>,
+    deadline: Option<Instant>,
+    budget: Option<Arc<Budget>>,
+}
+
+/// Travail, par triplet explicite, au-delà duquel les buts que seule la fermeture
+/// généraliserait la font calculer : ce qu'elle coûte à peu près.
+const WHOLE_EFFORT_PER_TRIPLE: u64 = 16;
+/// Travail en deçà duquel ils ne la font jamais calculer.
+const WHOLE_EFFORT_FLOOR: u64 = 1 << 16;
+/// Travail accordé à l'estimation, pour le planificateur, du nombre de triplets déduits
+/// d'un motif ; c'est aussi le nombre annoncé quand il ne suffit pas.
+const ESTIMATE_EFFORT: u64 = 4096;
+
+impl Proving {
+    fn new(options: &EntailmentOptions<'_>, deadline: Option<Instant>, explicit: usize) -> Self {
+        let whole_after = (explicit as u64).saturating_mul(WHOLE_EFFORT_PER_TRIPLE).max(WHOLE_EFFORT_FLOOR);
+        Proving {
+            tables: Tables::new().whole_after(whole_after),
+            whole: None,
+            charge: Charge::new(options.budget),
+            failure: None,
+            deadline,
+            budget: options.budget.cloned(),
+        }
+    }
+}
+
+/// Triplets déduits d'un motif, établis à la demande.
+enum Proven {
+    /// Par recherche de preuves : hors des triplets explicites, de la base et de l'amorce.
+    Answers(Answers),
+    /// Par la fermeture entière, amorce comprise : à lire par motif.
+    Whole(Rc<TripleSet>),
+}
+
+/// La couche des triplets déduits qu'un relevé ne tient pas : chaque lecture d'un motif
+/// les établit, par recherche de preuves ou, s'il le faut, par la fermeture entière.
+struct Demand<'a> {
+    proving: &'a RefCell<Proving>,
+    base: &'a Base,
+    terms: &'a StoreTerms<'a, 'a>,
+    explicit: &'a dyn Source,
+    /// Amorce propre au graphe : une couche à part de la vue.
+    seed: &'a LayeredSet,
+    /// Travail permis à une recherche ; `u64::MAX` hors des estimations.
+    effort: u64,
+}
+
+impl Demand<'_> {
+    /// Triplets déduits du motif. `Err(None)` : le travail permis n'y a pas suffi, ou il
+    /// y faudrait la fermeture entière et ce travail est compté ; `Err(Some(_))` : la
+    /// recherche a échoué, et avec elle l'évaluation.
+    fn proven(&self, goal: Triple) -> Result<Proven, Option<Stop<()>>> {
+        let mut guard = self.proving.borrow_mut();
+        let proving = &mut *guard;
+        if proving.failure.is_some() {
+            return Err(Some(Stop::Failed(())));
+        }
+        let deadline = proving.deadline;
+        let overdue = move || deadline.is_some_and(|deadline| Instant::now() > deadline);
+        if proving.whole.is_none() {
+            let facts: [&dyn Source; 3] = [self.explicit, &self.base.triples, self.seed];
+            let prover = Prover { proofs: &self.base.proofs, terms: self.terms, facts: &facts, datatypes: &self.base.datatype_terms };
+            let mut emptied = false;
+            loop {
+                let Proving { tables, charge, .. } = &mut *proving;
+                let mut control = |progress: &Progress| {
+                    if overdue() {
+                        Err(ViewFailure::Timeout)
+                    } else if charge.set(progress.bytes as u64) {
+                        Ok(())
+                    } else {
+                        Err(ViewFailure::Memory)
+                    }
+                };
+                match tables.answer(&prover, goal, &mut Limits { control: &mut control, effort: self.effort }) {
+                    Ok(answers) => {
+                        if let Some(budget) = &proving.budget {
+                            budget.proved.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(Proven::Answers(answers));
+                    }
+                    // Les tables ont rempli le budget : elles sont abandonnées, une fois.
+                    Err(Stop::Failed(ViewFailure::Memory)) if !emptied => {
+                        emptied = true;
+                        tables.clear();
+                        charge.set(0);
+                    }
+                    Err(Stop::Failed(failure)) => {
+                        proving.failure = Some(failure);
+                        return Err(Some(Stop::Failed(())));
+                    }
+                    Err(Stop::Effort) => return Err(None),
+                    Err(Stop::Whole) if self.effort != u64::MAX => return Err(Some(Stop::Whole)),
+                    Err(Stop::Whole) => break,
+                }
+            }
+            // Le motif demande toute la fermeture : elle est calculée pour l'évaluation,
+            // par le calcul avant, et les tables n'ont plus d'emploi.
+            proving.tables.clear();
+            proving.charge.set(0);
+            let mut derived = TripleSet::from_triples(self.seed.iter().collect());
+            let maintenance = Maintenance {
+                program: &self.base.program,
+                terms: self.terms,
+                explicit: self.explicit,
+                axioms: &self.base.triples,
+                ordinary: false,
+                removal_effort: u64::MAX,
+            };
+            let charge = &mut proving.charge;
+            let built = maintenance.build(&mut derived, &mut |progress: &Progress| {
+                if overdue() {
+                    Err(ViewFailure::Timeout)
+                } else if charge.set(progress.bytes as u64) {
+                    Ok(())
+                } else {
+                    Err(ViewFailure::Memory)
+                }
+            });
+            if let Err(failure) = built {
+                proving.charge.set(0);
+                proving.failure = Some(failure);
+                return Err(Some(Stop::Failed(())));
+            }
+            derived.shrink_to_fit();
+            proving.charge.set(derived.bytes() as u64);
+            proving.whole = Some(Rc::new(derived));
+            if let Some(budget) = &proving.budget {
+                budget.escalated.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        match &proving.whole {
+            Some(whole) => Ok(Proven::Whole(Rc::clone(whole))),
+            None => Err(Some(Stop::Failed(()))),
+        }
+    }
+}
+
+impl Source for Demand<'_> {
+    fn scan(&self, s: Id, p: Id, o: Id, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        // Rien n'est tenu de `proving` pendant la visite : l'évaluation y lit d'autres motifs.
+        match self.proven([s, p, o]) {
+            Ok(Proven::Answers(answers)) => answers.as_slice().iter().all(|&triple| visit(triple)),
+            // L'amorce est une autre couche de la vue : un triplet n'est rendu qu'une fois.
+            Ok(Proven::Whole(whole)) => whole.scan(s, p, o, &mut |triple| {
+                (self.seed.contains(&triple) && !rusted_inference::mutation::is("sparql:whole-with-seed")) || visit(triple)
+            }),
+            Err(_) => false,
+        }
+    }
+
+    fn contains(&self, triple: &Triple) -> bool {
+        match self.proven(*triple) {
+            Ok(Proven::Answers(answers)) => !answers.is_empty(),
+            Ok(Proven::Whole(whole)) => whole.contains(triple) && !self.seed.contains(triple),
+            Err(_) => false,
+        }
+    }
 }
 
 /// Position d'un motif, vue de la fermeture.
@@ -1940,7 +2509,7 @@ enum Position {
 
 impl GraphView {
     /// Lie la fermeture au dictionnaire d'une requête.
-    pub(crate) fn bind(closure: Arc<Closure>, dict: &TermDict<'_>) -> GraphView {
+    fn bind(closure: Arc<Closure>, dict: &TermDict<'_>, proving: Option<Proving>) -> GraphView {
         let mut inbound = FastMap::default();
         let mut outbound = FastMap::default();
         for (private, text) in &closure.base.names.private {
@@ -1966,7 +2535,7 @@ impl GraphView {
                 }
             }
         }
-        GraphView { closure, inbound, outbound, renamed }
+        GraphView { closure, inbound, outbound, renamed, proving: proving.map(RefCell::new) }
     }
 
     fn position(&self, term: Id) -> Position {
@@ -2054,10 +2623,20 @@ impl GraphView {
             None => &explicit,
         };
         let unhidden = Unhidden { base: &base.triples, hidden: &closure.hidden };
-        let layers: [&dyn Source; 2] = [&unhidden, &closure.derived];
         let terms =
             StoreTerms { dict, string_types: base.string_types, literal_types: None, datatypes: &base.theory.datatypes };
-        let view = View { theory: &base.theory, terms: &terms, explicit: explicit_source, derived: &layers };
+        // Moteur arrière : une troisième couche, celle de ce qui est prouvé à la demande.
+        let demand = self.proving.as_ref().map(|proving| Demand {
+            proving,
+            base,
+            terms: &terms,
+            explicit: explicit_source,
+            seed: &closure.derived,
+            effort: u64::MAX,
+        });
+        let all: [&dyn Source; 3] = [&unhidden, &closure.derived, demand.as_ref().map_or(&closure.derived as &dyn Source, |demand| demand)];
+        let layers = &all[..if demand.is_some() { 3 } else { 2 }];
+        let view = View { theory: &base.theory, terms: &terms, explicit: explicit_source, derived: layers };
         let mut failure: Option<EvalError> = None;
         let mut emit = |triple: Triple| -> bool {
             match visit(triple.map(|term| self.to_query(term))) {
@@ -2078,6 +2657,15 @@ impl GraphView {
             // sujet peut encore avoir des réponses, par son témoin.
             let unknown = |position: Position| position == Position::Unknown;
             if unknown(positions[1]) || (unknown(positions[0]) && !subject_iri) {
+                break 'scan true;
+            }
+            // Un triplet rendu a une IRI ou un nœud anonyme pour sujet, une IRI pour
+            // prédicat : sous le moteur arrière, un motif qui l'exclut n'a rien à prouver.
+            let improper = |position: Position, kinds: &[u64]| matches!(position, Position::Known(term) if !kinds.contains(&id::kind(term)));
+            if demand.is_some()
+                && (improper(positions[0], &[id::KIND_IRI, id::KIND_BNODE]) || improper(positions[1], &[id::KIND_IRI]))
+                && !rusted_inference::mutation::is("view:generalized-triples")
+            {
                 break 'scan true;
             }
             let absent = if unknown(positions[0]) {
@@ -2111,10 +2699,52 @@ impl GraphView {
             }
             view.scan_derived(cs, cp, co, &mut emit)
         };
-        match failure {
-            Some(error) => Err(error),
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        // Une recherche de preuves qui a échoué a interrompu la lecture.
+        match self.proving.as_ref().and_then(|proving| proving.borrow().failure) {
+            Some(ViewFailure::Timeout) => Err(EvalError::Timeout),
+            Some(ViewFailure::Memory) => Err(EvalError::EntailmentMemory),
             None => Ok(completed),
         }
+    }
+
+    /// Nombre approché de triplets déduits correspondant au motif, sous le moteur
+    /// arrière : sans fermeture, il n'y a rien à compter.
+    ///
+    /// La recherche de preuves est tentée avec un petit budget. Si elle aboutit, le
+    /// nombre est exact, et ses tables serviront à l'évaluation. Sinon le motif est tenu
+    /// pour large : autant de triplets déduits que le budget, ou que le graphe a de
+    /// triplets explicites quand il y faudrait toute la fermeture.
+    fn estimate_derived(&self, dict: &TermDict<'_>, state: &State, graphs: &[Id], pattern: Triple) -> usize {
+        let positions = pattern.map(|term| self.position(term));
+        if positions.contains(&Position::Unknown) {
+            return 0;
+        }
+        let [s, p, o] = positions.map(|position| match position {
+            Position::Known(term) => term,
+            _ => 0,
+        });
+        let closure = &*self.closure;
+        let base = &*closure.base;
+        let stored = closure.derived.count(s, p, o) + base.triples.count(s, p, o);
+        let Some(proving) = &self.proving else { return stored };
+        if let Some(whole) = &proving.borrow().whole {
+            return base.triples.count(s, p, o) + whole.count(s, p, o);
+        }
+        let explicit = Explicit::new(state, graphs);
+        let terms =
+            StoreTerms { dict, string_types: base.string_types, literal_types: None, datatypes: &base.theory.datatypes };
+        let demand = Demand { proving, base, terms: &terms, explicit: &explicit, seed: &closure.derived, effort: ESTIMATE_EFFORT };
+        stored
+            + match demand.proven([s, p, o]) {
+                Ok(Proven::Answers(answers)) => answers.len(),
+                Ok(Proven::Whole(whole)) => whole.count(s, p, o),
+                Err(Some(Stop::Whole)) => explicit.len(),
+                Err(None) => ESTIMATE_EFFORT as usize,
+                Err(Some(_)) => 0,
+            }
     }
 }
 

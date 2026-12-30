@@ -90,7 +90,9 @@ pub(super) struct Cost {
 impl Cost {
     pub(super) fn of(store: &Store) -> Cost {
         let EntailmentActivity { computed, updated, abandoned, reloaded, saved } = store.entailment_activity();
-        Cost { computed, updated, abandoned, reloaded, saved }
+        // Sous le moteur arrière, ce qui est établi de zéro pour un graphe dans un état
+        // n'est pas une fermeture mais un relevé : il est compté à la même place.
+        Cost { computed: computed + store.entailment_proofs().surveyed, updated, abandoned, reloaded, saved }
     }
 
     fn plus(self, other: Cost) -> Cost {
@@ -820,6 +822,60 @@ fn nothing_is_written_unless_closures_are_kept() {
     assert_eq!(rows(durable.store(), Entailment::Rdfs, publications).len(), 4);
     assert_eq!(durable.session(), Cost { computed: 1, ..Cost::default() });
     assert_eq!(durable.store().reload_entailments(), 0);
+}
+
+/// EF-INF-ARR-04 : sous le moteur arrière, il n'y a rien à sauvegarder ni à relire. Un
+/// magasin durable n'écrit aucun fichier de triplets déduits, ne lit pas ceux qu'un autre
+/// moteur y a laissés, et répond après chaque redémarrage — arrêt brutal compris — sans
+/// rien recalculer : ce que rend la référence.
+#[test]
+fn the_backward_engine_writes_and_reads_no_file() {
+    let backward = StoreOptions { entailment_engine: EntailmentEngine::Backward, ..StoreOptions::default() };
+    let incremental = StoreOptions { entailment_engine: EntailmentEngine::Incremental, ..StoreOptions::default() };
+    for profile in [Profile::Standard, Profile::Tight] {
+        let mut durable = Durable::with_options("moteur-arriere", profile, backward.clone());
+        let reference = reference();
+        library(&durable, &reference);
+        let publications = "SELECT ?x WHERE { ?x rdf:type ex:Publication }";
+        let check = |durable: &Durable, context: &str| {
+            for regime in [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf] {
+                for query in [publications, "SELECT ?x ?c WHERE { ?x rdf:type ?c }", "SELECT ?p ?o WHERE { ex:book2 ?p ?o }"] {
+                    assert_eq!(rows(durable.store(), regime, query), rows(&reference, regime, query), "{profile:?}, {context}, {regime:?} : {query}");
+                }
+            }
+            assert!(closure_files(durable.path()).is_empty(), "{profile:?}, {context} : {:?}", closure_files(durable.path()));
+            assert_eq!(durable.store().entailment_activity(), EntailmentActivity::default(), "{profile:?}, {context}");
+        };
+        check(&durable, "première ouverture");
+        // Écritures, point de contrôle, compactage, arrêts : toujours aucun fichier.
+        for (rank, change) in ["INSERT DATA { ex:book8 a ex:Article }", "DELETE DATA { ex:Article rdfs:subClassOf ex:Publication }"].iter().enumerate() {
+            for store in [durable.store(), &*reference] {
+                store.update(&format!("{PREFIXES}{change}")).unwrap();
+            }
+            check(&durable, change);
+            durable.store().checkpoint().unwrap();
+            durable.store().optimize().unwrap();
+            if rank == 0 { durable.restart() } else { durable.crash() }
+            assert_eq!(durable.store().reload_entailments(), 0);
+            check(&durable, "après redémarrage");
+        }
+        // Un autre moteur a servi ce magasin, et y a laissé ses fichiers : le moteur
+        // arrière ne les lit pas, et n'y touche pas.
+        durable.restart_with(incremental.clone());
+        assert_eq!(rows(durable.store(), Entailment::Rdfs, publications), rows(&reference, Entailment::Rdfs, publications));
+        let left = closure_files(durable.path());
+        assert_eq!(left.len(), 1, "{:?}", closure_files(durable.path()));
+        let content = std::fs::read(&left[0]).unwrap();
+        durable.restart_with(backward.clone());
+        assert_eq!(durable.store().reload_entailments(), 0);
+        for store in [durable.store(), &*reference] {
+            store.update(&format!("{PREFIXES}INSERT DATA {{ ex:book9 a ex:Publication }}")).unwrap();
+        }
+        assert_eq!(rows(durable.store(), Entailment::Rdfs, publications), rows(&reference, Entailment::Rdfs, publications));
+        assert_eq!(durable.store().entailment_activity(), EntailmentActivity::default());
+        assert_eq!(closure_files(durable.path()), left);
+        assert_eq!(std::fs::read(&left[0]).unwrap(), content);
+    }
 }
 
 /// CI-C3 : l'inférence n'écrit rien dans les données — ni triplet déduit, ni terme dans
