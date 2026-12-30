@@ -483,6 +483,44 @@ impl StringFile {
         Self::record(self.page(page)?, offset, id)
     }
 
+    /// Parcourt les chaînes publiées à partir de la position `from`, dans l'ordre du
+    /// fichier — celui de leur création — : chacune est présentée avec son identifiant
+    /// et son texte. Rend la position où un parcours ultérieur reprendra : la fin de ce
+    /// qui est publié.
+    ///
+    /// `from` vaut zéro, ou ce qu'un parcours précédent a rendu. Les pages lues ne
+    /// passent pas par le cache de blocs : un parcours de tout le fichier n'en chasse rien.
+    pub fn scan_from(&self, from: u64, visit: &mut dyn FnMut(u64, &str)) -> Result<u64, StorageError> {
+        let (tail_page, tail_text) = {
+            let tail = self.tail.read().unwrap_or_else(|e| e.into_inner());
+            (tail.page, tail.text.clone())
+        };
+        let end = tail_page * PAGE as u64 + tail_text.as_bytes().len() as u64;
+        if from >= end {
+            return Ok(end);
+        }
+        let mut page = from / PAGE as u64;
+        let mut offset = (from % PAGE as u64) as usize;
+        while page < tail_page {
+            let text = match self.context.cache().get(CACHE_FILE, page) {
+                Some(Block::Text(text)) => text,
+                _ => self.load(page)?,
+            };
+            let bytes = text.as_bytes();
+            if offset < bytes.len() {
+                for_each_record(page * PAGE as u64 + offset as u64, &bytes[offset..], &mut *visit)?;
+            }
+            // Un bloc long occupe plusieurs pages entières.
+            page += bytes.len().div_ceil(PAGE).max(1) as u64;
+            offset = 0;
+        }
+        let bytes = tail_text.as_bytes();
+        if page == tail_page && offset < bytes.len() {
+            for_each_record(page * PAGE as u64 + offset as u64, &bytes[offset..], &mut *visit)?;
+        }
+        Ok(end)
+    }
+
     /// Comme [`StringFile::read`], mais une lecture qui échoue arme le verrou de
     /// défaillance et rend un texte vide.
     pub fn read_or_fail(&self, id: u64) -> SharedStr {
@@ -599,6 +637,58 @@ mod tests {
         let page = std::str::from_utf8(&bytes[..PAGE]).unwrap();
         assert_eq!(&page[PAGE - 8..], std::str::from_utf8(&hex_crc(&bytes[..PAGE - 8])).unwrap());
         assert!(page[3 * 5003..PAGE - 8].bytes().all(|b| b == 0), "remplissage nul");
+    }
+
+    #[test]
+    fn published_strings_are_scanned_in_order_from_a_mark() {
+        let directory = TempDir::new("textes-parcourus");
+        let context = test_context(&directory, 1024, 1 << 20);
+        let (strings, mut writer) = StringFile::create(&context).unwrap();
+        let scan = |from: u64| -> (Vec<(u64, String)>, u64) {
+            let mut seen = Vec::new();
+            let mark = strings.scan_from(from, &mut |id, text| seen.push((id, text.to_owned()))).unwrap();
+            (seen, mark)
+        };
+        assert_eq!(scan(0), (Vec::new(), 0), "fichier vide");
+        // Des textes courts sur plusieurs pages, des blocs longs, le texte vide.
+        let mut written: Vec<(u64, String)> = Vec::new();
+        let append = |writer: &mut StringWriter, written: &mut Vec<(u64, String)>, text: String| {
+            let id = strings.append(writer, &text).unwrap();
+            written.push((id, text));
+        };
+        for i in 0..2500 {
+            append(&mut writer, &mut written, format!("http://example.org/r/{i}/é{}", "x".repeat(i % 37)));
+            if i % 900 == 450 {
+                append(&mut writer, &mut written, "é€".repeat(9_000 + i));
+                append(&mut writer, &mut written, String::new());
+            }
+        }
+        // Ce qui n'est pas publié n'est pas présenté : seules les pages pleines le sont.
+        let (before, _) = scan(0);
+        assert!(!before.is_empty() && before.len() < written.len());
+        assert_eq!(before[..], written[..before.len()]);
+        strings.publish(&mut writer);
+        let (all, mark) = scan(0);
+        assert_eq!(all, written);
+        assert_eq!(mark, writer.end());
+        // Depuis la marque : rien, puis ce qui est entré depuis — la page de fin d'alors
+        // complétée, les suivantes, un bloc long.
+        assert_eq!(scan(mark), (Vec::new(), mark));
+        let known = written.len();
+        for i in 0..1200 {
+            append(&mut writer, &mut written, format!("suite-{i}"));
+        }
+        append(&mut writer, &mut written, "z".repeat(3 * PAGE));
+        append(&mut writer, &mut written, "fin".to_owned());
+        strings.publish(&mut writer);
+        let (fresh, next) = scan(mark);
+        assert_eq!(fresh[..], written[known..]);
+        assert_eq!(next, writer.end());
+        // Chaque identifiant présenté se relit.
+        for (id, text) in fresh.iter().step_by(97) {
+            assert_eq!(&*strings.read(*id).unwrap(), text.as_str());
+        }
+        assert!(context.health().is_ok());
     }
 
     #[test]
