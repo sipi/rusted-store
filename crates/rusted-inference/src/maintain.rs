@@ -288,6 +288,9 @@ pub(crate) struct Search<'a> {
     pub(crate) memo: Option<&'a Memo>,
     /// Ce que certaines prémisses n'ont à chercher que parmi les premières couches.
     pub(crate) narrowed: Narrowed,
+    /// Pour une estimation : la dernière prémisse-triplet à établir n'est pas parcourue,
+    /// son motif est remis à cette fonction, qui compte ce qui y correspond.
+    pub(crate) counted: Option<&'a dyn Fn(&Triple)>,
 }
 
 /// Prémisses d'une recherche qui n'ont pas à consulter toutes les couches de faits.
@@ -514,6 +517,15 @@ impl Search<'_> {
             debug_assert!(false, "inspection d'une variable que rien ne lie");
             return true;
         };
+        if let Some(count) = self.counted {
+            // Estimation : les premières prémisses sont établies — ce sont les questions
+            // posées au schéma — ; la dernière est comptée, sans être parcourue.
+            let left = premises.iter().enumerate().filter(|&(other, premise)| pending(other) && matches!(premise, Premise::Triple(_))).count();
+            if left == 1 {
+                count(&instantiate(&pattern, bindings));
+                return true;
+            }
+        }
         self.solve_triple(premises, index, remaining & !(1 << index), &pattern, bindings, found)
     }
 
@@ -836,7 +848,7 @@ impl Maintenance<'_> {
     /// ne sont pas déjà des faits.
     fn propose<D: Derived, E>(&self, derived: &D, fact: &Triple, fresh: &mut Fresh, watch: &mut Watch<'_, E>) -> Result<(), E> {
         let layers: [&dyn Source; 3] = [self.explicit, self.axioms, derived];
-        let search = Search { terms: self.terms, layers: &layers, excluded: None, visited: &watch.visited, memo: Some(&watch.memo), narrowed: Narrowed::NOTHING };
+        let search = Search { terms: self.terms, layers: &layers, excluded: None, visited: &watch.visited, memo: Some(&watch.memo), narrowed: Narrowed::NOTHING, counted: None };
         for trigger in &self.program.triggers {
             search.fire(trigger, fact, &mut |head| {
                 // Le fait lui-même (toute propriété est sous-propriété d'elle-même) est connu.
@@ -1096,7 +1108,7 @@ impl<D: Derived> Deletion<'_, D> {
         // Les faits déjà réfutés comptent : celui qui s'appuyait sur deux faits réfutés
         // doit être examiné quel que soit l'ordre dans lequel ils le sont. Ces faits-là
         // ne changent pas de tout le traitement des retraits.
-        let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: Some(memo), narrowed: Narrowed::NOTHING };
+        let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: Some(memo), narrowed: Narrowed::NOTHING, counted: None };
         for trigger in &maintenance.program.triggers {
             search.fire(trigger, fact, &mut |head| {
                 if self.derived.contains(&head) && !self.asserted(&head) {
@@ -1117,7 +1129,7 @@ impl<D: Derived> Deletion<'_, D> {
             }
             let Deletion { maintenance, proved, checked, delayed, .. } = self;
             let layers: [&dyn Source; 1] = [&*proved];
-            let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: None, narrowed: Narrowed::NOTHING };
+            let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: None, narrowed: Narrowed::NOTHING, counted: None };
             for trigger in &maintenance.program.triggers {
                 search.fire(trigger, &fact, &mut |head| {
                     if !checked.contains(&head) {
@@ -1136,7 +1148,7 @@ impl<D: Derived> Deletion<'_, D> {
     fn load(&self, frame: &mut Frame, visited: &Cell<u64>) {
         let maintenance = self.maintenance;
         let layers: [&dyn Source; 4] = [maintenance.explicit, maintenance.axioms, self.former, self.derived];
-        let search = Search { terms: maintenance.terms, layers: &layers, excluded: Some(&self.disproved), visited, memo: None, narrowed: Narrowed::NOTHING };
+        let search = Search { terms: maintenance.terms, layers: &layers, excluded: Some(&self.disproved), visited, memo: None, narrowed: Narrowed::NOTHING, counted: None };
         let fact = frame.fact;
         let (mut skipped, mut taken) = (0, 0);
         let mut premises = std::mem::take(&mut frame.premises);

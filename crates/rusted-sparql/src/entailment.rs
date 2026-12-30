@@ -709,6 +709,12 @@ impl<'s> Explicit<'s> {
         Explicit { state, selectors: graphs.iter().map(|&graph| selector(graph)).collect() }
     }
 
+    /// Nombre de triplets des graphes fusionnés qui correspondent au motif (un composant
+    /// nul est libre), ceux que plusieurs graphes contiennent étant comptés autant de fois.
+    fn count(&self, s: Id, p: Id, o: Id) -> usize {
+        self.selectors.iter().map(|&selector| self.state.count(selector, s, p, o)).sum()
+    }
+
     /// Nombre de triplets des graphes fusionnés, ceux que plusieurs contiennent étant
     /// comptés autant de fois.
     fn len(&self) -> usize {
@@ -1279,7 +1285,7 @@ impl Closure {
                 None if mutated("sparql:survey-without-verdict") => None,
                 None => {
                     let facts: [&dyn Source; 3] = [&explicit, &base.triples, &derived];
-                    let prover = Prover { proofs: &base.proofs, terms: &terms, facts: &facts, datatypes: &base.datatype_terms };
+                    let prover = Prover { proofs: &base.proofs, terms: &terms, facts: &facts, datatypes: &base.datatype_terms, count: None };
                     let typed = Typed { prover: &prover, tables: RefCell::new(Tables::new()), control: RefCell::new(&mut *control), charge: RefCell::new(&mut charge), stop: RefCell::new(None) };
                     let found = consistency::check(theory, &[&explicit, &unhidden, &derived, &typed], &terms);
                     let stop = typed.stop.borrow_mut().take();
@@ -2346,7 +2352,8 @@ const WHOLE_EFFORT_PER_TRIPLE: u64 = 16;
 /// Travail en deçà duquel ils ne la font jamais calculer.
 const WHOLE_EFFORT_FLOOR: u64 = 1 << 16;
 /// Travail accordé à l'estimation, pour le planificateur, du nombre de triplets déduits
-/// d'un motif ; c'est aussi le nombre annoncé quand il ne suffit pas.
+/// d'un motif — elle ne coûte que des questions posées au schéma ; c'est aussi le nombre
+/// annoncé quand il ne suffit pas.
 const ESTIMATE_EFFORT: u64 = 4096;
 
 impl Proving {
@@ -2380,25 +2387,23 @@ struct Demand<'a> {
     explicit: &'a dyn Source,
     /// Amorce propre au graphe : une couche à part de la vue.
     seed: &'a LayeredSet,
-    /// Travail permis à une recherche ; `u64::MAX` hors des estimations.
-    effort: u64,
 }
 
 impl Demand<'_> {
-    /// Triplets déduits du motif. `Err(None)` : le travail permis n'y a pas suffi, ou il
-    /// y faudrait la fermeture entière et ce travail est compté ; `Err(Some(_))` : la
-    /// recherche a échoué, et avec elle l'évaluation.
-    fn proven(&self, goal: Triple) -> Result<Proven, Option<Stop<()>>> {
+    /// Triplets déduits du motif ; `None` si la recherche a échoué, et avec elle
+    /// l'évaluation ([`Proving::failure`]).
+    fn proven(&self, goal: Triple) -> Option<Proven> {
         let mut guard = self.proving.borrow_mut();
         let proving = &mut *guard;
         if proving.failure.is_some() {
-            return Err(Some(Stop::Failed(())));
+            return None;
         }
         let deadline = proving.deadline;
         let overdue = move || deadline.is_some_and(|deadline| Instant::now() > deadline);
         if proving.whole.is_none() {
             let facts: [&dyn Source; 3] = [self.explicit, &self.base.triples, self.seed];
-            let prover = Prover { proofs: &self.base.proofs, terms: self.terms, facts: &facts, datatypes: &self.base.datatype_terms };
+            let prover =
+                Prover { proofs: &self.base.proofs, terms: self.terms, facts: &facts, datatypes: &self.base.datatype_terms, count: None };
             let mut emptied = false;
             loop {
                 let Proving { tables, charge, .. } = &mut *proving;
@@ -2411,12 +2416,12 @@ impl Demand<'_> {
                         Err(ViewFailure::Memory)
                     }
                 };
-                match tables.answer(&prover, goal, &mut Limits { control: &mut control, effort: self.effort }) {
+                match tables.answer(&prover, goal, &mut Limits { control: &mut control, effort: u64::MAX }) {
                     Ok(answers) => {
                         if let Some(budget) = &proving.budget {
                             budget.proved.fetch_add(1, Ordering::Relaxed);
                         }
-                        return Ok(Proven::Answers(answers));
+                        return Some(Proven::Answers(answers));
                     }
                     // Les tables ont rempli le budget : elles sont abandonnées, une fois.
                     Err(Stop::Failed(ViewFailure::Memory)) if !emptied => {
@@ -2426,15 +2431,15 @@ impl Demand<'_> {
                     }
                     Err(Stop::Failed(failure)) => {
                         proving.failure = Some(failure);
-                        return Err(Some(Stop::Failed(())));
+                        return None;
                     }
-                    Err(Stop::Effort) => return Err(None),
-                    Err(Stop::Whole) if self.effort != u64::MAX => return Err(Some(Stop::Whole)),
-                    Err(Stop::Whole) => break,
+                    // Le motif demande toute la fermeture (aucune borne de travail n'est
+                    // posée ici : il n'y a pas d'autre arrêt).
+                    Err(Stop::Whole | Stop::Effort) => break,
                 }
             }
-            // Le motif demande toute la fermeture : elle est calculée pour l'évaluation,
-            // par le calcul avant, et les tables n'ont plus d'emploi.
+            // Elle est calculée pour l'évaluation, par le calcul avant, et les tables n'ont
+            // plus d'emploi.
             proving.tables.clear();
             proving.charge.set(0);
             let mut derived = TripleSet::from_triples(self.seed.iter().collect());
@@ -2459,7 +2464,7 @@ impl Demand<'_> {
             if let Err(failure) = built {
                 proving.charge.set(0);
                 proving.failure = Some(failure);
-                return Err(Some(Stop::Failed(())));
+                return None;
             }
             derived.shrink_to_fit();
             proving.charge.set(derived.bytes() as u64);
@@ -2468,10 +2473,30 @@ impl Demand<'_> {
                 budget.escalated.fetch_add(1, Ordering::Relaxed);
             }
         }
-        match &proving.whole {
-            Some(whole) => Ok(Proven::Whole(Rc::clone(whole))),
-            None => Err(Some(Stop::Failed(()))),
+        proving.whole.as_ref().map(|whole| Proven::Whole(Rc::clone(whole)))
+    }
+
+    /// Nombre approché de triplets déduits du motif, sans les établir : les règles qui
+    /// peuvent y répondre sont suivies jusqu'à leur dernière prémisse, que `count`
+    /// compte parmi les triplets explicites ([`Tables::estimate`]). Une estimation ne
+    /// fait jamais calculer la fermeture, et son échec n'est pas celui de l'évaluation.
+    fn estimate(&self, [s, p, o]: Triple, count: &dyn Fn(&Triple) -> usize) -> Result<usize, Stop<()>> {
+        let mut guard = self.proving.borrow_mut();
+        let proving = &mut *guard;
+        if proving.failure.is_some() {
+            return Err(Stop::Failed(()));
         }
+        if let Some(whole) = &proving.whole {
+            return Ok(whole.count(s, p, o));
+        }
+        let facts: [&dyn Source; 3] = [self.explicit, &self.base.triples, self.seed];
+        let prover =
+            Prover { proofs: &self.base.proofs, terms: self.terms, facts: &facts, datatypes: &self.base.datatype_terms, count: Some(count) };
+        let Proving { tables, charge, deadline, .. } = proving;
+        let mut control = |progress: &Progress| {
+            if deadline.is_some_and(|deadline| Instant::now() > deadline) || !charge.set(progress.bytes as u64) { Err(()) } else { Ok(()) }
+        };
+        tables.estimate(&prover, [s, p, o], &mut Limits { control: &mut control, effort: ESTIMATE_EFFORT })
     }
 }
 
@@ -2479,20 +2504,20 @@ impl Source for Demand<'_> {
     fn scan(&self, s: Id, p: Id, o: Id, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
         // Rien n'est tenu de `proving` pendant la visite : l'évaluation y lit d'autres motifs.
         match self.proven([s, p, o]) {
-            Ok(Proven::Answers(answers)) => answers.as_slice().iter().all(|&triple| visit(triple)),
+            Some(Proven::Answers(answers)) => answers.as_slice().iter().all(|&triple| visit(triple)),
             // L'amorce est une autre couche de la vue : un triplet n'est rendu qu'une fois.
-            Ok(Proven::Whole(whole)) => whole.scan(s, p, o, &mut |triple| {
+            Some(Proven::Whole(whole)) => whole.scan(s, p, o, &mut |triple| {
                 (self.seed.contains(&triple) && !rusted_inference::mutation::is("sparql:whole-with-seed")) || visit(triple)
             }),
-            Err(_) => false,
+            None => false,
         }
     }
 
     fn contains(&self, triple: &Triple) -> bool {
         match self.proven(*triple) {
-            Ok(Proven::Answers(answers)) => !answers.is_empty(),
-            Ok(Proven::Whole(whole)) => whole.contains(triple) && !self.seed.contains(triple),
-            Err(_) => false,
+            Some(Proven::Answers(answers)) => !answers.is_empty(),
+            Some(Proven::Whole(whole)) => whole.contains(triple) && !self.seed.contains(triple),
+            None => false,
         }
     }
 }
@@ -2632,7 +2657,6 @@ impl GraphView {
             terms: &terms,
             explicit: explicit_source,
             seed: &closure.derived,
-            effort: u64::MAX,
         });
         let all: [&dyn Source; 3] = [&unhidden, &closure.derived, demand.as_ref().map_or(&closure.derived as &dyn Source, |demand| demand)];
         let layers = &all[..if demand.is_some() { 3 } else { 2 }];
@@ -2713,10 +2737,11 @@ impl GraphView {
     /// Nombre approché de triplets déduits correspondant au motif, sous le moteur
     /// arrière : sans fermeture, il n'y a rien à compter.
     ///
-    /// La recherche de preuves est tentée avec un petit budget. Si elle aboutit, le
-    /// nombre est exact, et ses tables serviront à l'évaluation. Sinon le motif est tenu
-    /// pour large : autant de triplets déduits que le budget, ou que le graphe a de
-    /// triplets explicites quand il y faudrait toute la fermeture.
+    /// Les règles qui peuvent répondre au motif sont suivies jusqu'à leur dernière
+    /// prémisse, comptée parmi les triplets explicites au lieu d'être parcourue : cela ne
+    /// coûte que les questions posées au schéma, dont les tables serviront à
+    /// l'évaluation. S'il y faudrait toute la fermeture, le motif est tenu pour aussi
+    /// large que le graphe.
     fn estimate_derived(&self, dict: &TermDict<'_>, state: &State, graphs: &[Id], pattern: Triple) -> usize {
         let positions = pattern.map(|term| self.position(term));
         if positions.contains(&Position::Unknown) {
@@ -2730,21 +2755,19 @@ impl GraphView {
         let base = &*closure.base;
         let stored = closure.derived.count(s, p, o) + base.triples.count(s, p, o);
         let Some(proving) = &self.proving else { return stored };
-        if let Some(whole) = &proving.borrow().whole {
-            return base.triples.count(s, p, o) + whole.count(s, p, o);
-        }
         let explicit = Explicit::new(state, graphs);
         let terms =
             StoreTerms { dict, string_types: base.string_types, literal_types: None, datatypes: &base.theory.datatypes };
-        let demand = Demand { proving, base, terms: &terms, explicit: &explicit, seed: &closure.derived, effort: ESTIMATE_EFFORT };
-        stored
-            + match demand.proven([s, p, o]) {
-                Ok(Proven::Answers(answers)) => answers.len(),
-                Ok(Proven::Whole(whole)) => whole.count(s, p, o),
-                Err(Some(Stop::Whole)) => explicit.len(),
-                Err(None) => ESTIMATE_EFFORT as usize,
-                Err(Some(_)) => 0,
-            }
+        let demand = Demand { proving, base, terms: &terms, explicit: &explicit, seed: &closure.derived };
+        let count = |&[s, p, o]: &Triple| explicit.count(s, p, o);
+        match demand.estimate([s, p, o], &count) {
+            // Sous une fermeture calculée pour la requête, l'amorce y est comprise.
+            Ok(counted) if proving.borrow().whole.is_some() => base.triples.count(s, p, o) + counted,
+            Ok(counted) => stored + counted,
+            Err(Stop::Whole) => stored + explicit.len(),
+            Err(Stop::Effort) => stored + ESTIMATE_EFFORT as usize,
+            Err(Stop::Failed(())) => stored,
+        }
     }
 }
 

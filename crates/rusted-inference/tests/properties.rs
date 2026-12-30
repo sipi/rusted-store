@@ -552,7 +552,7 @@ fn proved_answers_are_the_closure() {
                 let proofs = Proofs::new(&closure.theory.rules);
                 let datatypes: Vec<u64> = closure.theory.datatypes.iter().map(|&(_, term)| term).collect();
                 let facts: [&dyn Source; 2] = [&closure.explicit, &acquired];
-                let prover = Prover { proofs: &proofs, terms: &closure.table, facts: &facts, datatypes: &datatypes };
+                let prover = Prover { proofs: &proofs, terms: &closure.table, facts: &facts, datatypes: &datatypes, count: None };
                 let terms = rusted_inference::entail::terms_of(&closure.table, &closure.sources());
                 let generalise = [Generalise::Adaptive, Generalise::Never, Generalise::Always][((seed + rank as u64) % 3) as usize];
                 let mut tables = Tables::new().generalising(generalise);

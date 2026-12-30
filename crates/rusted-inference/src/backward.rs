@@ -250,6 +250,10 @@ pub struct Prover<'a> {
     /// Termes des types de données reconnus : les seuls qu'une prémisse « type de
     /// données » puisse donner ([`Terms::datatypes`]).
     pub datatypes: &'a [Term],
+    /// Nombre de faits acquis qui correspondent à un motif (un composant nul est libre),
+    /// à peu de chose près : sert aux estimations ([`Tables::estimate`]). Sans elle, elles
+    /// ne comptent rien.
+    pub count: Option<&'a dyn Fn(&Triple) -> usize>,
 }
 
 impl Prover<'_> {
@@ -337,9 +341,12 @@ pub struct TableStats {
 #[derive(Debug)]
 struct Table {
     goal: Triple,
-    /// Vrai pour une table établie sans les règles qui lisent le type d'un littéral sur
-    /// le littéral lui-même ([`Tables::answer_bare`]).
-    bare: bool,
+    /// Table ordinaire, table établie sans les règles qui lisent le type d'un littéral
+    /// sur le littéral lui-même ([`Tables::answer_bare`]), ou estimation
+    /// ([`Tables::estimate`]).
+    kind: Kind,
+    /// Estimation : ce que chaque façon de conclure compte.
+    counts: Vec<usize>,
     /// Réponses : dans l'ordre de leur arrivée pendant la recherche, triées ensuite.
     answers: Rc<Vec<Triple>>,
     /// Les mêmes, pour écarter les répétitions, au-delà de quelques réponses.
@@ -376,8 +383,18 @@ const MAX_TABLES: usize = 1 << 11;
 const KEPT_ANSWERS: usize = 64;
 
 impl Table {
-    fn new(goal: Triple, bare: bool) -> Self {
-        Table { goal, bare, answers: Rc::new(Vec::new()), seen: None, dirty: u64::MAX, stacked: true, readers: Vec::new(), reused: false }
+    fn new(goal: Triple, kind: Kind) -> Self {
+        Table {
+            goal,
+            kind,
+            counts: Vec::new(),
+            answers: Rc::new(Vec::new()),
+            seen: None,
+            dirty: u64::MAX,
+            stacked: true,
+            readers: Vec::new(),
+            reused: false,
+        }
     }
 
     fn is_ground(&self) -> bool {
@@ -415,7 +432,18 @@ impl Table {
     }
 }
 
-type Key = (Triple, bool);
+/// Ce qu'une table établit de son but.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    /// Ses réponses.
+    Answers,
+    /// Ses réponses, sans les règles intrinsèques.
+    Bare,
+    /// Leur nombre, à peu près.
+    Count,
+}
+
+type Key = (Triple, Kind);
 
 /// Forme de buts : travail dépensé à les prouver un à un, et seuil de la prochaine
 /// tentative de but général.
@@ -453,10 +481,10 @@ struct Inner {
 }
 
 impl Inner {
-    fn open(&mut self, goal: Triple, bare: bool) -> u32 {
+    fn open(&mut self, goal: Triple, kind: Kind) -> u32 {
         let id = self.tables.len() as u32;
-        self.tables.push(Table::new(goal, bare));
-        self.index.insert((goal, bare), id);
+        self.tables.push(Table::new(goal, kind));
+        self.index.insert((goal, kind), id);
         self.stack.push(id);
         self.opened += 1;
         id
@@ -465,7 +493,7 @@ impl Inner {
     /// Abandonne les tables de rang `from` et au-delà : les dernières ouvertes.
     fn discard(&mut self, from: usize) {
         for table in self.tables.drain(from..) {
-            self.index.remove(&(table.goal, table.bare));
+            self.index.remove(&(table.goal, table.kind));
             self.answers -= table.answers.len();
         }
         self.stack.retain(|&id| (id as usize) < from);
@@ -540,7 +568,7 @@ impl Proved<'_> {
             }
             return Some(Lookup::Table(own));
         }
-        if let Some(&id) = inner.index.get(&(goal, false)) {
+        if let Some(&id) = inner.index.get(&(goal, Kind::Answers)) {
             let table = &mut inner.tables[id as usize];
             if id as usize >= start {
                 if !table.readers.contains(&current) {
@@ -553,14 +581,14 @@ impl Proved<'_> {
         }
         // La table complète d'un but plus général — le même, sujet libre — répond aussi.
         if goal[0] != 0 {
-            if let Some(&id) = inner.index.get(&([0, goal[1], goal[2]], false)).filter(|&&id| (id as usize) < start) {
+            if let Some(&id) = inner.index.get(&([0, goal[1], goal[2]], Kind::Answers)).filter(|&&id| (id as usize) < start) {
                 inner.tables[id as usize].reused = true;
                 let rows = &inner.tables[id as usize].answers;
                 let range = if crate::mutation::is("backward:general-not-filtered") { 0..rows.len() } else { subject_range(rows, goal[0]) };
                 return Some(Lookup::Rows(id, range));
             }
         }
-        let id = inner.open(goal, false);
+        let id = inner.open(goal, Kind::Answers);
         inner.tables[id as usize].readers.push(current);
         Some(Lookup::Table(id))
     }
@@ -709,7 +737,7 @@ impl Tables {
         for mut table in tables {
             if table.reused || table.answers.len() >= KEPT_ANSWERS {
                 table.reused = false;
-                inner.index.insert((table.goal, table.bare), inner.tables.len() as u32);
+                inner.index.insert((table.goal, table.kind), inner.tables.len() as u32);
                 inner.answers += table.answers.len();
                 inner.tables.push(table);
             }
@@ -775,7 +803,7 @@ impl Tables {
         }
         let complete = |tables: &Tables, key: Triple| {
             let mut inner = tables.inner.borrow_mut();
-            let id = inner.index.get(&(key, false)).copied()?;
+            let id = inner.index.get(&(key, Kind::Answers)).copied()?;
             inner.tables[id as usize].reused = true;
             Some(id)
         };
@@ -805,7 +833,7 @@ impl Tables {
             };
             if let Some(effort) = attempt {
                 let mut bounded = Limits { control: &mut *limits.control, effort: effort.min(limits.effort) };
-                match self.solve(prover, general, false, &mut bounded) {
+                match self.solve(prover, general, Kind::Answers, &mut bounded) {
                     Ok(id) => {
                         self.stats.generalised += 1;
                         return Ok(of_subject(self, id));
@@ -836,7 +864,7 @@ impl Tables {
             return Err(Stop::Whole);
         }
         let before = self.work();
-        let solved = self.solve(prover, goal, false, limits);
+        let solved = self.solve(prover, goal, Kind::Answers, limits);
         let spent = self.work() - before + 1;
         if let Some(shape) = general.and_then(|general| self.shapes.get_mut(&general)) {
             shape.spent += spent;
@@ -867,12 +895,40 @@ impl Tables {
         if goal == [0; 3] {
             return Err(Stop::Whole);
         }
-        let known = self.inner.borrow().index.get(&(goal, true)).copied();
+        let known = self.inner.borrow().index.get(&(goal, Kind::Bare)).copied();
         let id = match known {
             Some(id) => id,
-            None => self.solve(prover, goal, true, limits)?,
+            None => self.solve(prover, goal, Kind::Bare, limits)?,
         };
         Ok(self.rows(id))
+    }
+
+    /// Nombre approché de réponses du but, sans les établir : de quoi ordonner des
+    /// jointures.
+    ///
+    /// Chaque règle qui peut répondre est suivie jusqu'à sa dernière prémisse-triplet :
+    /// les premières sont établies pour de bon — ce sont, dans l'ordre où elles sont
+    /// évaluées, les questions posées au schéma, et leurs tables resteront —, la
+    /// dernière est **comptée** parmi les faits acquis ([`Prover::count`]) au lieu d'être
+    /// parcourue. Le coût est celui du schéma, non celui des données.
+    ///
+    /// Le nombre rendu compte des preuves, non des faits : un fait conclu par deux
+    /// règles, ou déjà acquis, y figure à chaque fois ; ce qui ne se déduit que de faits
+    /// eux-mêmes déduits n'y figure pas. Si la table du but existe, c'est son nombre de
+    /// réponses, exact.
+    pub fn estimate<E>(&mut self, prover: &Prover<'_>, goal: Triple, limits: &mut Limits<'_, E>) -> Result<usize, Stop<E>> {
+        if goal == [0; 3] {
+            return Err(Stop::Whole);
+        }
+        let known = |tables: &Tables, kind: Kind| tables.inner.borrow().index.get(&(goal, kind)).copied();
+        if let Some(id) = known(self, Kind::Answers) {
+            return Ok(self.inner.borrow().tables[id as usize].answers.len());
+        }
+        let id = match known(self, Kind::Count) {
+            Some(id) => id,
+            None => self.solve(prover, goal, Kind::Count, limits)?,
+        };
+        Ok(self.inner.borrow().tables[id as usize].counts.iter().fold(0usize, |sum, &count| sum.saturating_add(count)))
     }
 
     /// Vrai si les règles concluent le triplet. Un fait acquis n'a pas à être conclu :
@@ -888,14 +944,14 @@ impl Tables {
 
     /// Mène la recherche d'un but qui n'a pas de table. À son terme, les tables qu'elle
     /// a ouvertes sont complètes ; interrompue, elle les abandonne.
-    fn solve<E>(&mut self, prover: &Prover<'_>, goal: Triple, bare: bool, limits: &mut Limits<'_, E>) -> Result<u32, Stop<E>> {
+    fn solve<E>(&mut self, prover: &Prover<'_>, goal: Triple, kind: Kind, limits: &mut Limits<'_, E>) -> Result<u32, Stop<E>> {
         let start = {
             let inner = self.inner.get_mut();
             debug_assert!(inner.stack.is_empty() && inner.start == inner.tables.len());
             inner.whole = false;
             inner.tables.len()
         };
-        let root = self.inner.get_mut().open(goal, bare);
+        let root = self.inner.get_mut().open(goal, kind);
         let outcome = self.run(prover, root, limits);
         let inner = self.inner.get_mut();
         inner.stack.clear();
@@ -971,18 +1027,84 @@ impl Tables {
         }
     }
 
+    /// Évalue une estimation : chaque façon de conclure est suivie jusqu'à sa dernière
+    /// prémisse-triplet, qui est comptée parmi les faits acquis au lieu d'être parcourue.
+    fn count<E>(&self, prover: &Prover<'_>, id: u32, goal: Triple, dirty: u64) -> Result<bool, Stop<E>> {
+        if dirty & way_bit(WAY_BITS - 1) != 0 {
+            // La case partagée est recomptée en entier.
+            if let Some(shared) = self.inner.borrow_mut().tables[id as usize].counts.get_mut(WAY_BITS - 1) {
+                *shared = 0;
+            }
+        }
+        let proved = Proved { inner: &self.inner, prover };
+        let mut layers: Vec<&dyn Source> = prover.facts.to_vec();
+        layers.push(&proved);
+        for (rank, way) in prover.proofs.ways.iter().enumerate() {
+            if dirty & way_bit(rank) == 0 {
+                continue;
+            }
+            let mut bindings: Bindings = [0; MAX_VARIABLES];
+            if !bind_head(&way.head, &goal, &mut bindings) {
+                continue;
+            }
+            let datatype = |variable: &u8| bindings[*variable as usize];
+            if way.datatypes.iter().any(|variable| datatype(variable) != 0 && !prover.datatypes.contains(&datatype(variable))) {
+                continue;
+            }
+            let fixed = instantiate(&way.head, &bindings).iter().all(|&term| term != 0);
+            {
+                let mut inner = self.inner.borrow_mut();
+                inner.way = rank.min(WAY_BITS - 1) as u8;
+                inner.own = None;
+            }
+            let total = Cell::new(0usize);
+            let counter = |pattern: &Triple| total.set(total.get().saturating_add(prover.count.map_or(0, |count| count(pattern))));
+            let search = Search {
+                terms: prover.terms,
+                layers: &layers,
+                excluded: None,
+                visited: &self.visited,
+                memo: None,
+                narrowed: Narrowed { layers: prover.facts.len(), premises: way.acquired, triple_terms: way.acquired_triple_terms, goal: Some(goal) },
+                counted: Some(&counter),
+            };
+            search.solve(&way.body, way.all, &mut bindings, &mut |_| {
+                total.set(total.get().saturating_add(1));
+                true
+            });
+            let mut inner = self.inner.borrow_mut();
+            if inner.whole {
+                return Err(Stop::Whole);
+            }
+            // Une règle dont le but fixe la tête ne conclut qu'un fait. Les règles au-delà
+            // de celles qui sont suivies une à une partagent la dernière case.
+            let slot = rank.min(WAY_BITS - 1);
+            let counted = if fixed { total.get().min(1) } else { total.get() };
+            let counts = &mut inner.tables[id as usize].counts;
+            counts[slot] = if slot == WAY_BITS - 1 { counts[slot].saturating_add(counted) } else { counted };
+        }
+        Ok(false)
+    }
+
     /// Évalue une table : chaque façon de conclure dont la tête correspond à son but,
     /// les prémisses lisant les faits acquis et les tables. Rend vrai si la table a
     /// gagné une réponse.
     fn evaluate<E>(&self, prover: &Prover<'_>, id: u32, allowed: u64, limits: &mut Limits<'_, E>) -> Result<bool, Stop<E>> {
-        let (goal, bare, dirty) = {
+        let (goal, kind, dirty) = {
             let mut inner = self.inner.borrow_mut();
             inner.current = id;
             inner.own = None;
             inner.evaluations += 1;
             let table = &mut inner.tables[id as usize];
-            (table.goal, table.bare, std::mem::take(&mut table.dirty))
+            if table.kind == Kind::Count && table.counts.is_empty() {
+                table.counts = vec![0; prover.proofs.ways.len().min(WAY_BITS)];
+            }
+            (table.goal, table.kind, std::mem::take(&mut table.dirty))
         };
+        let bare = kind == Kind::Bare;
+        if kind == Kind::Count {
+            return self.count(prover, id, goal, dirty);
+        }
         let proved = Proved { inner: &self.inner, prover };
         let mut layers: Vec<&dyn Source> = prover.facts.to_vec();
         layers.push(&proved);
@@ -1051,6 +1173,7 @@ impl Tables {
                         triple_terms: way.acquired_triple_terms,
                         goal: (!crate::mutation::is("backward:forward-order")).then_some(goal),
                     },
+                    counted: None,
                 };
                 search.solve(&way.body, way.all, &mut bindings, &mut |bindings| {
                     let fact = instantiate(&way.head, bindings);
@@ -1144,7 +1267,7 @@ mod tests {
         /// Réponses de la recherche de preuves, ou `None` s'il faut toute la fermeture.
         fn answer(&self, tables: &mut Tables, goal: Triple) -> Option<Vec<Triple>> {
             let facts: [&dyn Source; 2] = [&self.closure.explicit, &self.acquired];
-            let prover = Prover { proofs: &self.proofs, terms: &self.closure.table, facts: &facts, datatypes: &self.datatypes };
+            let prover = Prover { proofs: &self.proofs, terms: &self.closure.table, facts: &facts, datatypes: &self.datatypes, count: None };
             let mut control = |_: &Progress| Ok::<(), ()>(());
             match tables.answer(&prover, goal, &mut Limits { control: &mut control, effort: u64::MAX }) {
                 Ok(answers) => Some(answers.as_slice().to_vec()),
@@ -1239,7 +1362,7 @@ mod tests {
     fn an_interrupted_search_leaves_no_table() {
         let case = Case::new(UNIVERSITY, Regime::Rdfs);
         let facts: [&dyn Source; 2] = [&case.closure.explicit, &case.acquired];
-        let prover = Prover { proofs: &case.proofs, terms: &case.closure.table, facts: &facts, datatypes: &case.datatypes };
+        let prover = Prover { proofs: &case.proofs, terms: &case.closure.table, facts: &facts, datatypes: &case.datatypes, count: None };
         let goal = case.goal("?", "rdf:type", "ex:Personne");
         let mut tables = Tables::new();
         // Travail borné : la recherche renonce.
@@ -1317,7 +1440,7 @@ mod tests {
     fn literal_types_are_read_from_the_graph_or_left_out() {
         let case = Case::new("ex:a ex:nom \"Ada\" , \"Ada\"@fr . ex:nom rdfs:range ex:Nom . ex:b ex:age 7 .", Regime::Rdfs);
         let facts: [&dyn Source; 2] = [&case.closure.explicit, &case.acquired];
-        let prover = Prover { proofs: &case.proofs, terms: &case.closure.table, facts: &facts, datatypes: &case.datatypes };
+        let prover = Prover { proofs: &case.proofs, terms: &case.closure.table, facts: &facts, datatypes: &case.datatypes, count: None };
         let mut control = |_: &Progress| Ok::<(), ()>(());
         let mut tables = Tables::new();
         // Les chaînes du graphe sont des chaînes : la règle n'a besoin que des faits acquis.
@@ -1329,6 +1452,55 @@ mod tests {
         let mut bare = |goal: Triple| tables.answer_bare(&prover, goal, &mut Limits { control: &mut control, effort: u64::MAX }).map(|answers| answers.len());
         assert_eq!(bare(strings), Ok(0));
         assert_eq!(bare(case.goal("?", "rdf:type", "ex:Nom")), Ok(2));
+    }
+
+    #[test]
+    fn estimates_count_the_last_premise_instead_of_reading_it() {
+        // Le même schéma, sur des données de deux tailles ; rend les triplets visités.
+        let visited = |size: usize| -> u64 {
+            let mut graph = String::from(
+                "ex:Etudiant rdfs:subClassOf ex:Personne . ex:Doctorant rdfs:subClassOf ex:Etudiant . ex:suit rdfs:domain ex:Etudiant .
+                 ex:encadre rdfs:subPropertyOf ex:connait . ",
+            );
+            for rank in 0..size {
+                graph.push_str(&format!("ex:d{rank} a ex:Doctorant . ex:e{rank} ex:suit ex:cours{} . ex:d{rank} ex:encadre ex:e{rank} . ", rank % 7));
+            }
+            let case = Case::new(&graph, Regime::Rdfs);
+            let facts: [&dyn Source; 2] = [&case.closure.explicit, &case.acquired];
+            let count = |&[s, p, o]: &Triple| case.closure.explicit.count(s, p, o);
+            let prover =
+                Prover { proofs: &case.proofs, terms: &case.closure.table, facts: &facts, datatypes: &case.datatypes, count: Some(&count) };
+            let mut control = |_: &Progress| Ok::<(), ()>(());
+            let mut tables = Tables::new();
+            let mut estimate = |tables: &mut Tables, s: &str, p: &str, o: &str| {
+                tables.estimate(&prover, case.goal(s, p, o), &mut Limits { control: &mut control, effort: u64::MAX })
+            };
+            // Les doctorants sont des étudiants, donc des personnes : comptés par leur
+            // classe. Ceux qui ne sont étudiants que par ce qu'ils suivent ne sont pas
+            // comptés parmi les personnes — il y faudrait une preuve à deux étages — ;
+            // parmi les étudiants, ils le sont.
+            assert_eq!(estimate(&mut tables, "?", "rdf:type", "ex:Personne"), Ok(size));
+            assert_eq!(estimate(&mut tables, "?", "rdf:type", "ex:Etudiant"), Ok(2 * size));
+            let visited = tables.stats().visited;
+            assert_eq!(estimate(&mut tables, "?", "ex:connait", "?"), Ok(size));
+            assert_eq!(estimate(&mut tables, "ex:d7", "ex:connait", "?"), Ok(1));
+            assert_eq!(estimate(&mut tables, "?", "ex:connait", "ex:d7"), Ok(0));
+            // « Toutes les ressources » pose au schéma une question qui demande la
+            // fermeture — toutes les classes — : pas d'estimation, non plus que pour le
+            // but sans position liée.
+            assert_eq!(estimate(&mut tables, "?", "rdf:type", "rdfs:Resource"), Err(Stop::Whole));
+            assert_eq!(estimate(&mut tables, "?", "?", "?"), Err(Stop::Whole));
+            // Quand la table d'un but existe, son estimation est le nombre de ses réponses.
+            let people = case.goal("?", "rdf:type", "ex:Personne");
+            assert_eq!(case.answer(&mut tables, people).map(|answers| answers.len()), Some(2 * size));
+            assert_eq!(estimate(&mut tables, "?", "rdf:type", "ex:Personne"), Ok(2 * size));
+            visited
+        };
+        // Quatre fois plus de données, pas un triplet visité de plus pour estimer les
+        // membres des classes : une estimation ne coûte que les questions posées au schéma.
+        let (small, large) = (visited(300), visited(1200));
+        assert_eq!(small, large);
+        assert!(small < 200, "{small}");
     }
 
     #[test]
@@ -1393,7 +1565,7 @@ mod tests {
         let proofs = Proofs::new(&rules);
         assert_eq!(proofs.acquired_premises(), (vec!["partie"], vec!["vu"]));
         let facts: [&dyn Source; 1] = [&explicit];
-        let prover = Prover { proofs: &proofs, terms: &terms, facts: &facts, datatypes: &[] };
+        let prover = Prover { proofs: &proofs, terms: &terms, facts: &facts, datatypes: &[], count: None };
         let mut control = |_: &Progress| Ok::<(), ()>(());
         let mut tables = Tables::new();
         // 10 n'est l'objet que d'un fait déduit — le lien lu à l'envers : « vu » doit
