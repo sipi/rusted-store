@@ -1,6 +1,6 @@
 # I2. Inférence RDFS — état de l'art
 
-> Chantier « inférence », document 2/7. Les textes qui font foi, les résultats sur lesquels la version simple
+> Chantier « inférence », document 2/8. Les textes qui font foi, les résultats sur lesquels la version simple
 > s'appuie, les techniques que la version optimisée emploiera, et ce que les chantiers annoncés (Datalog,
 > OWL 2, SWRL, règles `CONSTRUCT`) imposent dès maintenant à l'architecture.
 
@@ -121,6 +121,8 @@ La version simple est la première ligne. Les suivantes sont la matière de la v
 est comparée, triplet pour triplet et réponse pour réponse, à la version simple. La saturation semi-naïve et
 la maintenance d'une matérialisation en mémoire sont réalisées : leur état de l'art — comptage, DRed,
 algorithme arrière/avant — est en [I6.3](06-maintenance-incrementale.md#i63-état-de-lart--tenir-à-jour-une-matérialisation).
+Le chaînage arrière l'est aussi, au choix de l'exploitant : son état de l'art — résolution SLD, ensembles
+magiques, tables — est en [I8.3](08-chainage-arriere.md#i83-état-de-lart--répondre-à-la-demande).
 
 Parmi les magasins connus : Apache Jena offre des raisonneurs RDFS à base de règles, avant, arrière ou
 hybrides ; Eclipse RDF4J un inférenceur RDFS par matérialisation ; GraphDB matérialise selon des jeux de
@@ -143,8 +145,8 @@ externe comme référence : les suites du W3C et les contrôles internes en tien
 D'où trois choix structurants de [I4](04-architecture-et-specifications-techniques.md) : les règles sont des
 données ; un régime est un objet (axiomes, règles, crochets sur les termes, conditions de réponse) et non une
 branche de code ; la jonction avec SPARQL se fait par une **vue** du graphe actif, interrogée motif par motif,
-derrière laquelle peuvent se tenir une fermeture en mémoire (aujourd'hui), des index matérialisés ou un
-chaînage arrière (demain).
+derrière laquelle peuvent se tenir une fermeture en mémoire (la version simple), des index matérialisés, ou
+un chaînage arrière — c'est fait depuis la troisième étape de la version optimisée ([I8](08-chainage-arriere.md)).
 
 ## I2.6 Mesurer : LUBM
 

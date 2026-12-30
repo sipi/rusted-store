@@ -1,6 +1,6 @@
 # I7. Inférence — sauvegarde des triplets déduits
 
-> Chantier « inférence », document 7/7 : deuxième étape de la **version optimisée**. Elle s'appuie sur la
+> Chantier « inférence », document 7/8 : deuxième étape de la **version optimisée**. Elle s'appuie sur la
 > première ([I6](06-maintenance-incrementale.md)), dont elle garde le moteur, le dépôt et le vocabulaire.
 
 ## I7.1 Objet
@@ -38,7 +38,7 @@ Avancement de la version optimisée :
 |---|---|---|
 | 1 | Tenue à jour des triplets déduits, en mémoire | [I6](06-maintenance-incrementale.md) |
 | **2** | **Sauvegarde des triplets déduits : plus de calcul au redémarrage** | ce document |
-| 3 | Chaînage arrière : répondre sans fermeture | à faire |
+| 3 | Chaînage arrière : répondre sans fermeture | [I8](08-chainage-arriere.md) |
 | 4 | Requêtes nommées, réécriture des requêtes d'après le schéma | à faire |
 
 ## I7.2 Exigences
@@ -479,8 +479,10 @@ recalculée ; laisser une requête attardée remplacer un fichier plus récent ;
 l'en-tête ; ne pas comparer l'empreinte de la théorie ; croire une position que le journal ne relie plus ; ne
 pas rejouer le journal ; ne pas vérifier la somme de contrôle ; écrire après une lecture en échec. Bilan à la
 livraison de l'étape : 265 mutations, toutes détectées. La consolidation en ajoute une douzième — relire le
-fichier d'une autre construction du logiciel —, et une au dépôt des fermetures ; bilan courant : 267
-mutations, toutes détectées ([`mesures/mutations.md`](mesures/mutations.md)).
+fichier d'une autre construction du logiciel —, et une au dépôt des fermetures ; bilan à la consolidation :
+267 mutations, toutes détectées. Le catalogue a grandi depuis
+([I8.6](08-chainage-arriere.md#i86-vérification)) : [`mesures/mutations.md`](mesures/mutations.md) donne le
+bilan courant.
 
 Deux campagnes ont laissé **la même survivante** : ne pas comparer la clé de l'en-tête. La première fois,
 l'essai rangeait bien un fichier sous le nom d'un autre, mais les deux graphes avaient des triplets déduits

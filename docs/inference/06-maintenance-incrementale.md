@@ -1,6 +1,6 @@
 # I6. Inférence — tenue à jour des triplets déduits
 
-> Chantier « inférence », document 6/7 : première étape de la **version optimisée**. Les documents I1 à I5
+> Chantier « inférence », document 6/8 : première étape de la **version optimisée**. Les documents I1 à I5
 > décrivent la version simple, qui reste dans le code et sert de référence à celle-ci.
 
 ## I6.1 Objet
@@ -26,7 +26,7 @@ La version optimisée se fera en quatre étapes, chacune livrée et relue sépar
 |---|---|---|
 | **1** | **Tenue à jour des triplets déduits, en mémoire** | ce document |
 | 2 | Sauvegarde des triplets déduits : plus de calcul au redémarrage | [I7](07-sauvegarde-des-triplets-deduits.md) |
-| 3 | Chaînage arrière : répondre sans fermeture | à faire |
+| 3 | Chaînage arrière : répondre sans fermeture | [I8](08-chainage-arriere.md) |
 | 4 | Requêtes nommées, réécriture des requêtes d'après le schéma | à faire |
 
 ## I6.2 Exigences
@@ -448,9 +448,10 @@ graphe, ce que la maintenance tolère — elle le confronte aux règles et ne tr
 été redéfinie pour porter aussi sur l'état d'arrivée — un triplet qui quitte un graphe alors qu'un autre le
 garde est alors compté comme retiré — et l'essai des graphes fusionnés la détecte.
 
-Bilan courant : 254 mutations, toutes détectées ([`mesures/mutations.md`](mesures/mutations.md)) — 198 par
-les tests unitaires de `rusted-inference`, 28 par les essais de la jonction SPARQL, 14 par les propriétés,
-5 par les essais du dépôt, 9 par les scénarios ; la campagne dure six minutes.
+Bilan à la livraison de cette étape : 254 mutations, toutes détectées — 198 par les tests unitaires de
+`rusted-inference`, 28 par les essais de la jonction SPARQL, 14 par les propriétés, 5 par les essais du
+dépôt, 9 par les scénarios ; la campagne durait six minutes. Le catalogue a grandi depuis :
+[`mesures/mutations.md`](mesures/mutations.md) donne le bilan courant.
 
 **Intégration continue.** Les tests jouent les scénarios sous le moteur par défaut ; une étape les rejoue
 sous le moteur de référence. Le travail `tenue` des campagnes joue `bench/maintenance.py` et échoue au
@@ -593,7 +594,8 @@ cette étape passent toujours, parmi les 483 d'aujourd'hui, et les suites du W3C
   ordre choisi d'après le fait à prouver ferait mieux.
 - **Deux tiers des triplets déduits sous `rdfs`** — `rdf:type rdfs:Resource`, triplets sur les littéraux —
   se répondraient par calcul au lieu d'être stockés et maintenus ([I5.6](05-planification.md#i56-feuille-de-route)).
-  C'est la matière du chaînage arrière (étape 3).
+  C'était la matière du chaînage arrière (étape 3), livré depuis ([I8](08-chainage-arriere.md)) : sous ce
+  moteur-là aucun triplet déduit n'est gardé ; sous celui-ci, tous le restent.
 - Le journal n'est pas imputé au plafond de mémoire de l'inférence ; il est borné à part (une trentaine de
   mégaoctets).
 - Les replis sont comptés (`Store::entailment_activity`) mais le serveur ne les expose pas.
