@@ -241,11 +241,11 @@ Ces points ne font échouer aucun test mais s'écartent des spécifications ou l
 
 `cargo test --workspace` exécute 591 tests, dont les suites W3C ci-dessus (deux tests, un par mode de
 stockage, sans objet si elles ne sont pas téléchargées) ; deux tests de plus, ignorés par défaut, sont des
-campagnes de deux minutes chacune (`cargo test -p rusted-storage --lib -- --ignored`) : en mode disque,
-transactions aléatoires, réouvertures et pannes d'écriture simulées, sur 60 graines ; en mode mémoire, pannes
-d'écriture simulées — tous les plans d'au plus quatre pannes sur une suite de neuf pas, puis 600 graines de
-pannes tirées au hasard. L'intégration continue exécute les premiers, suites du W3C téléchargées, à chaque pull
-request, et les campagnes chaque semaine (README, « Intégration continue ») :
+campagnes de deux à trois minutes chacune (`cargo test -p rusted-storage --lib -- --ignored`) : en mode
+disque, transactions aléatoires, réouvertures et pannes d'écriture simulées, sur 60 graines ; en mode mémoire,
+pannes d'écriture simulées — tous les plans d'au plus quatre pannes sur une suite de neuf pas, puis 600
+graines de pannes tirées au hasard. L'intégration continue exécute les premiers, suites du W3C téléchargées, à
+chaque pull request, et les campagnes chaque semaine (README, « Intégration continue ») :
 
 | Crate | Tests | Objet |
 |---|---:|---|

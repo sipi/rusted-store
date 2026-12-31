@@ -311,7 +311,7 @@ scripts/inference-mutations.sh                             # altérations de l'i
 ```
 
 Sans les suites du W3C, `cargo test` passe et signale que les tests de conformité sont sans objet. Deux tests
-de plus, ignorés par défaut, sont des campagnes de deux minutes chacune
+de plus, ignorés par défaut, sont des campagnes de deux à trois minutes chacune
 (`cargo test -p rusted-storage --lib -- --ignored`) : en mode disque, transactions aléatoires, réouvertures et
 pannes d'écriture simulées, sur 60 graines ; en mode mémoire, pannes d'écriture simulées — tous les plans d'au
 plus quatre pannes sur une suite de neuf pas, puis 600 graines de pannes tirées au hasard.
