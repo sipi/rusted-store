@@ -845,7 +845,10 @@ tableau, dès qu'il déclare dégradée une mesure de temps.
 - les écarts de 2 à 3 % relevés à l'étape (I7.7) : la mesure ci-dessus les rend attribuables au placement du
   code, sans l'établir pour eux ;
 - la mise en forme et les lints (`rustfmt`, `clippy`), que l'intégration continue ne joue pas ;
-- **les erreurs d'écriture du stockage en mode mémoire.** Ce mode n'a pas de point d'injection de pannes,
-  à la différence du mode disque : aucun essai n'y fait échouer une écriture du journal ou d'un point de
-  contrôle. Un défaut de cette famille a été corrigé pendant l'étape, lu dans le code (I7.6). Une passe
-  d'essais sur ces chemins reste à faire, à part : elle touche au stockage, non à l'inférence.
+- **les erreurs d'écriture du stockage en mode mémoire.** Ce mode n'avait pas de point d'injection de
+  pannes, à la différence du mode disque : aucun essai n'y faisait échouer une écriture du journal ou d'un
+  point de contrôle. Un défaut de cette famille a été corrigé pendant l'étape, lu dans le code (I7.6). La
+  passe d'essais sur ces chemins a été faite depuis, à part — elle touche au stockage, non à l'inférence :
+  ce qu'elle a établi et changé est au
+  [document 4, § 4.4.6](../04-architecture-et-specifications-techniques.md#446-persistance), ses essais au
+  [rapport de conformité](../conformite.md#8-tests-propres-au-projet).
