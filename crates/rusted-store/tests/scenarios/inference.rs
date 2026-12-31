@@ -658,7 +658,12 @@ fn the_memory_of_entailed_triples_is_capped() {
     let roomy = store_with(&data);
     assert_eq!(count(&roomy, Entailment::Rdfs, "?s rdf:type rdfs:Resource . ?s ex:p ?o"), 400);
     let (used, limit) = roomy.entailment_memory();
-    assert!(used > 20_000 && used < limit, "{used}");
+    if engine() == EntailmentEngine::Backward {
+        // Le moteur arrière ne garde rien : ce qu'il a prouvé est rendu avec la requête.
+        assert!(used < 20_000, "{used}");
+    } else {
+        assert!(used > 20_000 && used < limit, "{used}");
+    }
     // Une modification rend périmés les triplets déduits : ils sont recalculés, non accumulés.
     roomy.update(&format!("{PREFIXES}INSERT DATA {{ ex:s0 ex:p ex:autre }}")).unwrap();
     assert_eq!(count(&roomy, Entailment::Rdfs, "?s rdf:type rdfs:Resource . ?s ex:p ?o"), 401);
@@ -693,9 +698,14 @@ fn the_deadline_covers_the_computation() {
     // du graphe vide, quelques centaines de triplets.
     let kept = store.entailment_memory().0;
     assert!(kept < 64_000, "{kept}");
-    // Sans échéance, le calcul aboutit et sa fermeture est gardée.
+    // Sans échéance, le calcul aboutit et sa fermeture est gardée — sauf sous le moteur
+    // arrière, qui ne garde rien de ses preuves.
     assert!(ask(&store, Entailment::Rdfs, "ASK { ex:c0 rdfs:subClassOf ex:c40 }"));
-    assert!(store.entailment_memory().0 > 100 * kept);
+    if engine() == EntailmentEngine::Backward {
+        assert!(store.entailment_memory().0 < 64_000);
+    } else {
+        assert!(store.entailment_memory().0 > 100 * kept);
+    }
 }
 
 /// CI-P1 : le calcul des triplets déduits se fait dans le fil de la requête qui les
@@ -755,7 +765,9 @@ fn concurrent_computations_of_the_same_closure_leave_one() {
     let alone = store_with(&data);
     assert_eq!(count(&alone, Entailment::Rdfs, pattern), 151);
     let kept = alone.entailment_memory();
-    assert_eq!((alone.entailment_stats().len(), alone.entailment_activity().computed), (1, 1));
+    // Ce qui est établi pour le graphe : sa fermeture, ou — sous le moteur arrière — son relevé.
+    let established = |store: &Store| store.entailment_activity().computed + store.entailment_proofs().surveyed;
+    assert_eq!((alone.entailment_stats().len(), established(&alone)), (1, 1));
     let mut overlapped = false;
     for _attempt in 0..5 {
         let store = store_with(&data);
@@ -772,11 +784,13 @@ fn concurrent_computations_of_the_same_closure_leave_one() {
         // rendu leur part du plafond.
         assert_eq!(store.entailment_stats().len(), 1);
         assert_eq!(store.entailment_memory(), kept);
-        let computed = store.entailment_activity().computed;
+        let computed = established(&store);
         assert!((1..=READERS as u64).contains(&computed), "{computed} calculs");
         overlapped |= computed > 1;
     }
-    assert!(overlapped, "aucun calcul concurrent en cinq essais : l'essai n'a rien montré");
+    // Un relevé se dresse en quelques dizaines de microsecondes : sous le moteur arrière,
+    // il n'est pas exigé que deux requêtes s'y soient croisées.
+    assert!(overlapped || engine() == EntailmentEngine::Backward, "aucun calcul concurrent en cinq essais : l'essai n'a rien montré");
 }
 
 /// Un écrivain fait entrer le vocabulaire RDFS, terme après terme, dans un graphe que
@@ -1317,4 +1331,91 @@ fn readers_see_whole_states_while_closures_are_maintained() {
         let activity = store.entailment_activity();
         assert!(activity.updated > 0 && activity.abandoned == 0, "{activity:?}");
     }
+}
+
+/// EF-INF-ARR-01, -02, -04, -07 : le moteur arrière ne garde aucun triplet déduit. Ses
+/// réponses sont celles de la référence, motif par motif ; d'un graphe il ne tient qu'un
+/// relevé ; une écriture ne lui coûte rien ; et la fermeture entière n'est calculée que
+/// pour la requête dont un motif la demande toute, puis rendue.
+#[test]
+fn the_backward_engine_keeps_no_entailed_triple() {
+    const DATA: &str = "ex:Etudiant rdfs:subClassOf ex:Personne . ex:suit rdfs:domain ex:Etudiant ; rdfs:range ex:Cours .
+        ex:encadre rdfs:subPropertyOf ex:connait . ex:ada a ex:Etudiant . ex:bob ex:suit ex:algebre . ex:eve ex:encadre ex:ada .";
+    let store = store_under(EntailmentEngine::Backward, DATA, StoreOptions::default());
+    let reference = store_under(EntailmentEngine::Reference, DATA, StoreOptions::default());
+    let selective = [
+        "SELECT ?x WHERE { ?x rdf:type ex:Personne }",
+        "SELECT ?c WHERE { ex:bob rdf:type ?c }",
+        "SELECT ?x ?y WHERE { ?x ex:connait ?y }",
+        "SELECT ?x ?c WHERE { ?x ex:suit ?c . ?c rdf:type ex:Cours . ?x rdf:type ex:Personne }",
+        "SELECT ?c WHERE { ?c rdfs:subClassOf ex:Personne }",
+        "SELECT ?p ?o WHERE { ex:jamaisVu ?p ?o }",
+    ];
+    let alike = |queries: &[&str], context: &str| {
+        for regime in [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf] {
+            for query in queries {
+                assert_eq!(rows(&store, regime, query), rows(&reference, regime, query), "{context}, {regime:?} : {query}");
+            }
+        }
+    };
+    alike(&selective, "au départ");
+    assert_eq!(rows(&store, Entailment::Rdfs, selective[0]), ["ex:ada", "ex:bob"]);
+    // Aucun de ces motifs ne demande la fermeture : rien n'a été calculé, et il ne reste
+    // des trois régimes qu'un relevé chacun — sans triplet déduit — et leurs bases.
+    let proofs = store.entailment_proofs();
+    assert_eq!((proofs.surveyed, proofs.escalated), (3, 0), "{proofs:?}");
+    assert!(proofs.proved > 10, "{proofs:?}");
+    assert_eq!(store.entailment_activity(), rusted_store::EntailmentActivity::default());
+    let stats = store.entailment_stats();
+    assert_eq!(stats.len(), 3);
+    assert!(stats.iter().all(|survey| survey.proved && survey.current && survey.derived == 0 && survey.rounds == 0), "{stats:?}");
+    let kept = store.entailment_memory().0;
+    assert!(kept > 0 && kept < 64_000, "{kept} octets imputés");
+
+    // Tous les triplets : il y faut la fermeture. Elle est calculée pour la requête…
+    let everything = ["SELECT ?s ?p ?o WHERE { ?s ?p ?o }", "SELECT ?x WHERE { ?x rdf:type rdfs:Resource }"];
+    for (rank, query) in everything.iter().enumerate() {
+        assert_eq!(rows(&store, Entailment::Rdfs, query), rows(&reference, Entailment::Rdfs, query), "{query}");
+        assert_eq!(store.entailment_proofs().escalated, rank as u64 + 1);
+    }
+    // … et rendue avec elle : la mémoire est celle d'avant, et rien n'a été recompté.
+    assert_eq!(store.entailment_memory().0, kept);
+    assert_eq!(store.entailment_proofs().surveyed, 3);
+    assert_eq!(store.entailment_activity(), rusted_store::EntailmentActivity::default());
+
+    // Une écriture : rien à tenir à jour. Les réponses suivent, données comme schéma,
+    // ajouts comme retraits ; chaque état interrogé a son relevé.
+    for (rank, change) in [
+        "INSERT DATA { ex:zoe ex:suit ex:logique }",
+        "INSERT DATA { ex:Personne rdfs:subClassOf ex:Agent . ex:connait rdfs:domain ex:Personne }",
+        "DELETE DATA { ex:suit rdfs:domain ex:Etudiant }",
+        "DELETE DATA { ex:ada a ex:Etudiant }",
+        "INSERT { ?x a ex:Inscrit } WHERE { ?x ex:suit ?c }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for store in [&*store, &*reference] {
+            store.update_with(&format!("{PREFIXES}{change}"), &rusted_store::UpdateOptions { entailment: Some(Entailment::Rdfs), ..Default::default() }).unwrap();
+        }
+        alike(&selective, change);
+        alike(&["SELECT ?x WHERE { ?x rdf:type ex:Agent }", "SELECT ?x WHERE { ?x rdf:type ex:Inscrit }"], change);
+        assert_eq!(store.entailment_proofs().surveyed, 3 * (rank as u64 + 2), "{change}");
+    }
+    assert_eq!(rows(&store, Entailment::Rdfs, "SELECT ?x WHERE { ?x rdf:type ex:Inscrit }"), ["ex:bob", "ex:zoe"]);
+    assert_eq!(store.entailment_activity(), rusted_store::EntailmentActivity::default());
+    assert!(store.entailment_memory().0 < 64_000);
+
+    // Un graphe incohérent est refusé, par la même contradiction que sous la référence.
+    for store in [&*store, &*reference] {
+        store.update(&format!("{PREFIXES}INSERT DATA {{ ex:nom rdfs:range rdf:langString . ex:ada ex:nom \"Ada\" }}")).unwrap();
+    }
+    let refusal = |store: &Store| match store.query_with(&format!("{PREFIXES}{}", selective[0]), &under(Entailment::Rdfs)) {
+        Err(Error::Evaluation(EvalError::Inconsistent(message))) => message,
+        other => panic!("refus attendu, obtenu {other:?}"),
+    };
+    assert_eq!(refusal(&store), refusal(&reference));
+    assert!(refusal(&store).contains("\"Ada\""), "{}", refusal(&store));
+    // ρdf ne connaît pas les types de données : il répond.
+    assert_eq!(rows(&store, Entailment::RhoDf, selective[0]), rows(&reference, Entailment::RhoDf, selective[0]));
 }

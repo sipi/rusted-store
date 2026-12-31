@@ -792,6 +792,33 @@ impl Dictionary {
         (self.triples.len() / 3) as u64
     }
 
+    /// Parcourt les chaînes publiées depuis la marque `from`, dans l'ordre de leur
+    /// création : chacune est présentée avec son identifiant et son texte. Rend la marque
+    /// où un parcours ultérieur reprendra ; `from` vaut zéro, ou une marque déjà rendue.
+    ///
+    /// Le dictionnaire ne fait que croître : relire depuis la dernière marque, c'est
+    /// lire ce qui y est entré depuis. Une chaîne qu'un écrivain a nommée sans l'avoir
+    /// publiée n'est pas présentée ; aucun état publié ne l'emploie.
+    ///
+    /// En mode disque, une lecture qui échoue arme le verrou de défaillance du stockage
+    /// (voir [`DiskContext::health`]) ; le parcours s'arrête et rend `from`.
+    pub fn scan_strings(&self, from: u64, visit: &mut dyn FnMut(u64, &str)) -> u64 {
+        match &self.disk {
+            None => {
+                let mut next = from;
+                while let Some(text) = self.try_str(next) {
+                    visit(next, text);
+                    next += 1;
+                }
+                next
+            }
+            Some(disk) => disk.strings.scan_from(from, visit).unwrap_or_else(|error| {
+                disk.context.fail(&error);
+                from
+            }),
+        }
+    }
+
     /// Texte d'une chaîne publiée, dans les deux modes de stockage.
     ///
     /// En mode disque, une lecture qui échoue arme le verrou de défaillance du

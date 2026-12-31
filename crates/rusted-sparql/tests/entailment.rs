@@ -886,3 +886,125 @@ fn maintained_answers_are_recomputed_answers() {
     assert!(refused > cases as u64 && compared > 50 * cases as u64 && old_states > cases as u64, "{refused} refus, {compared} comparaisons");
     println!("{updated} fermetures mises à jour, {built} recalculées, {forgotten} abandonnées, {refused} refus, {compared} comparaisons");
 }
+
+/// Requêtes dont les motifs ont toutes les formes : sujet, prédicat, objet liés ou non ;
+/// jointures, où un motif est relu pour chaque solution du précédent ; termes absents du
+/// graphe ; vocabulaire RDFS ; un graphe nommé, une fusion de graphes.
+const SHAPES: [&str; 24] = [
+    "SELECT ?s WHERE { ?s rdf:type :c0 }",
+    "SELECT ?s ?o WHERE { ?s :p1 ?o }",
+    "SELECT ?p ?o WHERE { :i0 ?p ?o }",
+    "SELECT ?s ?p WHERE { ?s ?p :c1 }",
+    "SELECT ?c WHERE { :i1 rdf:type ?c }",
+    "SELECT ?p WHERE { :i2 ?p :i3 }",
+    "SELECT (COUNT(*) AS ?n) WHERE { :i2 rdf:type :c3 }",
+    "SELECT ?s ?c WHERE { ?s :p0 ?o . ?s rdf:type ?c }",
+    "SELECT ?s ?p ?t WHERE { ?s rdf:type :c2 . ?s ?p ?t }",
+    "SELECT ?a ?c WHERE { ?a :p0 ?b . ?b :p1 ?c . ?c rdf:type :c0 }",
+    "SELECT ?x ?y WHERE { ?x rdfs:subClassOf ?y }",
+    "SELECT ?x WHERE { ?x rdfs:subClassOf :c2 }",
+    "SELECT ?x WHERE { ?x rdfs:subPropertyOf :p2 }",
+    "SELECT ?x ?y WHERE { ?x rdfs:subPropertyOf ?y . ?s ?x ?o }",
+    "SELECT ?p ?o WHERE { :jamais ?p ?o }",
+    "SELECT ?o WHERE { rdf:_7 rdf:type ?o }",
+    "SELECT ?p ?o WHERE { rdf:_1 ?p ?o }",
+    "SELECT ?s WHERE { ?s rdf:type rdf:Property }",
+    "SELECT ?s WHERE { ?s rdf:type <http://www.w3.org/2001/XMLSchema#string> }",
+    "SELECT ?s ?o WHERE { ?s rdfs:member ?o }",
+    "SELECT ?l ?c WHERE { ?s :p1 ?l . ?l rdf:type ?c }",
+    "SELECT ?s WHERE { GRAPH :g { ?s rdf:type rdfs:Class } }",
+    "SELECT ?s ?c FROM :g FROM :h WHERE { ?s rdf:type ?c . ?c rdfs:subClassOf :c1 }",
+    "SELECT ?g ?s WHERE { GRAPH ?g { ?s rdf:type :c0 } }",
+];
+
+/// La réponse du moteur arrière : aucune fermeture, des preuves à la demande.
+fn proved(snapshot: &Snapshot, text: &str, regime: Entailment, journal: &Journal) -> Result<Vec<String>, String> {
+    let cache = At { journal, version: snapshot.version() };
+    let budget = Arc::new(Budget::new(1 << 30));
+    let options = EntailmentOptions { regime, cache: Some(&cache), engine: EntailmentEngine::Backward, budget: Some(&budget), ..EntailmentOptions::default() };
+    let outcome = answer(snapshot, text, options);
+    // Rien n'est gardé d'une requête : ni tables, ni fermeture calculée pour elle.
+    drop(cache);
+    let kept: u64 = journal.closures.lock().unwrap().values().map(|(_, closure)| closure.bytes()).sum();
+    let bases = journal.bases.lock().unwrap().len() as u64;
+    assert!(budget.used() <= kept + bases * 64_000, "{} octets imputés après la requête, {kept} tenus par les relevés", budget.used());
+    outcome
+}
+
+/// CA-INF-25 : au fil d'écritures quelconques, les réponses du moteur arrière — qui ne
+/// calcule aucune fermeture — sont celles de la référence : mêmes lignes, mêmes refus,
+/// mêmes messages. Sous chaque régime, pour des motifs de toutes formes, un graphe seul
+/// comme une fusion de graphes, l'état courant comme un état ancien.
+#[test]
+fn proved_answers_are_recomputed_answers() {
+    let regimes = [Entailment::Rdfs, Entailment::RhoDf, Entailment::Rdf];
+    let (mut refused, mut compared, mut old_states, mut rows, mut surveys) = (0u64, 0u64, 0u64, 0u64, 0usize);
+    for seed in 0..cases() {
+        let mut random = Random::new(seed + 0x0BAC_0000);
+        let profile = [Profile::Free, Profile::Rdf11, Profile::RhoDf][(seed % 3) as usize];
+        let size = 16 + random.below(30);
+        let mut pool = random_graph(&mut random, profile, size);
+        // De quoi rendre le graphe incohérent de temps à autre, de plusieurs façons à la
+        // fois — c'est alors la même contradiction qui doit être désignée.
+        if profile != Profile::RhoDf {
+            pool.extend(rusted_inference::testing::turtle(
+                "ex:p0 rdfs:range rdf:langString . ex:i0 ex:p0 \"a\" . ex:c0 a xsd:string , rdf:langString . ex:i1 ex:p1 \"\\uFFFE\" .
+                 ex:i2 ex:p2 \"\\uFFFF\" . ex:i3 ex:p3 <<( ex:i0 ex:p1 \"\\u0000\" )>> . xsd:string rdfs:subClassOf ex:c1 . ex:c1 rdfs:subClassOf rdf:langString .",
+            ));
+        }
+        let storage = Storage::new();
+        let journal = Journal::observing(&storage);
+        let mut blank_nodes = BlankNodeMap::default();
+        let mut previous: Option<Snapshot> = None;
+        // Une graine sur deux, tous les termes sont au dictionnaire dès le départ ; sinon
+        // ils y entrent au fil des écritures, et le relevé doit les y trouver à mesure.
+        if seed % 2 == 0 {
+            let mut tx = storage.transaction();
+            for triple in &pool {
+                let quad = {
+                    let mut interner = tx.interner();
+                    [
+                        interner.subject(&triple.subject, &mut blank_nodes),
+                        interner.iri(triple.predicate.as_str()),
+                        interner.term(&triple.object, &mut blank_nodes),
+                        interner.iri("http://example.org/autre"),
+                    ]
+                };
+                tx.insert(quad);
+            }
+            tx.commit().expect("validation");
+        }
+        for step in 0..10 {
+            for _ in 0..1 + random.below(3) {
+                random_transaction(&storage, &pool, &mut blank_nodes, &mut random);
+            }
+            let snapshot = storage.snapshot();
+            for regime in regimes {
+                let mut queries = vec![*random.pick(&[ALL, ALL_IN_G, ALL_IN_G_AND_H])];
+                queries.extend((0..5).map(|_| *random.pick(&SHAPES)));
+                for query in queries {
+                    let expected = recomputed(&snapshot, query, regime);
+                    let actual = proved(&snapshot, query, regime, &journal);
+                    assert_eq!(actual, expected, "graine {seed}, étape {step}, {regime:?} : {query}");
+                    refused += u64::from(expected.is_err());
+                    rows += expected.map_or(0, |rows| rows.len() as u64);
+                    compared += 1;
+                }
+            }
+            // Une requête attardée sur l'état précédent.
+            if let Some(old) = previous.as_ref().filter(|_| random.chance(40)) {
+                let (regime, query) = (*random.pick(&regimes), *random.pick(&SHAPES));
+                let expected = recomputed(old, query, regime);
+                assert_eq!(proved(old, query, regime, &journal), expected, "graine {seed}, étape {step}, état ancien : {query}");
+                old_states += 1;
+            }
+            previous = Some(snapshot);
+        }
+        surveys += journal.built();
+        assert_eq!(journal.updated(), 0, "un relevé ne se met pas à jour : il se refait");
+    }
+    let cases = cases();
+    assert!(refused > 5 * cases && compared > 150 * cases && old_states > cases, "{refused} refus, {compared} comparaisons");
+    assert!(rows > 1000 * cases && surveys as u64 > 20 * cases, "{rows} lignes, {surveys} relevés");
+    println!("{compared} comparaisons, {rows} lignes, {refused} refus, {old_states} états anciens, {surveys} relevés");
+}

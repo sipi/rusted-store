@@ -71,7 +71,7 @@ Inférence (« rusted help entailment ») :
   --entailment-inconsistent <conduite>
                              face à un graphe incohérent : refuse (par défaut) ou ignore
   --entailment-engine <moteur>
-                             incremental (par défaut) ou reference
+                             incremental (par défaut), reference ou backward
   --entailment-save <on|off> garde les triplets déduits sur disque, dans le dossier du
                              magasin, pour le redémarrage suivant (défaut : on)
 "
@@ -133,7 +133,12 @@ Options des commandes query, update, dump et serve :
                              changé. « reference » : ils sont recalculés de zéro après
                              chaque modification, par l'algorithme le plus simple — les
                              réponses sont les mêmes, plus lentement ; c'est le moyen de
-                             comparer les deux.
+                             comparer les deux. « backward » : aucun triplet déduit n'est
+                             gardé, ni en mémoire ni sur disque ; ceux qui répondent à un
+                             motif sont prouvés à la demande. Rien à calculer d'avance, à
+                             tenir à jour ni à relire ; en échange chaque requête paie ses
+                             preuves, et celle qui demande tous les triplets déduits les
+                             fait calculer pour elle seule.
   --entailment-save <on|off>
                              « on » (par défaut) : les triplets déduits d'un magasin
                              durable sont sauvegardés dans son dossier, et relus après
@@ -596,7 +601,7 @@ fn entailment_options(arguments: &Arguments) -> Result<EntailmentSettings, Failu
         None => None,
         Some(name) => match EntailmentEngine::parse(name) {
             Some(engine) => Some(engine),
-            None => return usage(format!("valeur invalide pour --entailment-engine : {name} (incremental ou reference)")),
+            None => return usage(format!("valeur invalide pour --entailment-engine : {name} (incremental, reference ou backward)")),
         },
     };
     let save = match arguments.value("entailment-save")? {
@@ -824,6 +829,17 @@ fn query(raw: &[String]) -> Result<(), Failure> {
     if arguments.flag("entailment-stats") {
         for stats in store.entailment_stats() {
             let graphs: Vec<String> = stats.graphs.iter().map(ToString::to_string).collect();
+            let graphs = if graphs.is_empty() { "un graphe vide".to_owned() } else { graphs.join(" + ").replace("DEFAULT", "le graphe par défaut") };
+            if stats.proved {
+                // Moteur arrière : pas de fermeture, le relevé du graphe.
+                eprintln!(
+                    "inférence {} sur {graphs} : aucun triplet déduit gardé, preuves à la demande ; relevé en {:.6} s, {}",
+                    stats.regime,
+                    stats.duration.as_secs_f64(),
+                    mebibytes(stats.bytes)
+                );
+                continue;
+            }
             // Une fermeture relue du disque n'a rien calculé : ni tours, ni point fixe.
             let cost = if stats.reloaded {
                 format!("relus du disque en {:.3} s", stats.duration.as_secs_f64())
@@ -831,13 +847,25 @@ fn query(raw: &[String]) -> Result<(), Failure> {
                 format!("{} tours, {:.3} s", stats.rounds, stats.duration.as_secs_f64())
             };
             eprintln!(
-                "inférence {} sur {} : {} triplets déduits, plus {} de la base du régime ; {}, {}",
+                "inférence {} sur {graphs} : {} triplets déduits, plus {} de la base du régime ; {}, {}",
                 stats.regime,
-                if graphs.is_empty() { "un graphe vide".to_owned() } else { graphs.join(" + ").replace("DEFAULT", "le graphe par défaut") },
                 stats.derived,
                 stats.base,
                 cost,
                 mebibytes(stats.bytes)
+            );
+        }
+        let proofs = store.entailment_proofs();
+        if proofs.surveyed > 0 {
+            let plural = |count: u64| if count > 1 { "s" } else { "" };
+            eprintln!(
+                "moteur arrière : {} motif{} prouvé{} à la demande, {} fermeture{} calculée{} pour la requête",
+                proofs.proved,
+                plural(proofs.proved),
+                plural(proofs.proved),
+                proofs.escalated,
+                plural(proofs.escalated),
+                plural(proofs.escalated)
             );
         }
     }

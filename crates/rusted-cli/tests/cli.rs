@@ -868,15 +868,27 @@ fn entailment() {
     // Plafond de mémoire des triplets déduits.
     let capped = work.fails(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-memory", "1K", query], 1);
     assert!(capped.contains("plafond de mémoire de l'inférence"), "{capped}");
-    // Les deux moteurs d'inférence rendent les mêmes réponses.
+    // Les trois moteurs d'inférence rendent les mêmes réponses.
     let everything = "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o";
     let under = |engine: &str| work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-engine", engine, everything]);
     let incremental = under("incremental");
     assert!(incremental.lines().count() > 100);
     assert_eq!(under("reference"), incremental);
+    assert_eq!(under("backward"), incremental);
     assert_eq!(work.ok(&["query", "--data", "livres.ttl", "--entailment", "rdfs", everything]), incremental);
     let unknown = work.fails(&["query", "--data", "livres.ttl", "--entailment-engine", "magique", query], 2);
-    assert!(unknown.contains("incremental ou reference"), "{unknown}");
+    assert!(unknown.contains("incremental, reference ou backward"), "{unknown}");
+    // Le moteur arrière dit ce qu'il a fait : un motif sélectif est prouvé, sans
+    // fermeture ; tous les triplets la demandent, pour la requête.
+    let told = |text: &str| -> String {
+        let output = work.run(&["query", "--data", "livres.ttl", "--entailment", "rdfs", "--entailment-engine", "backward", "--entailment-stats", text]);
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let selective = told(query);
+    assert!(selective.contains("aucun triplet déduit gardé, preuves à la demande") && !selective.contains(" tours, "), "{selective}");
+    assert!(selective.contains("moteur arrière : 1 motif prouvé à la demande, 0 fermeture calculée pour la requête"), "{selective}");
+    assert!(told(everything).contains(", 1 fermeture calculée pour la requête"));
 
     // Magasin durable : mise à jour sous inférence, export avec et sans triplets déduits.
     work.ok(&["load", "--location", "store", "livres.ttl"]);
@@ -999,6 +1011,10 @@ fn entailment_save() {
         assert!(rows == 2 && reloaded(&stats), "{mode} : {stats}");
         // Le moteur de référence, et --entailment-save off, ne relisent pas.
         assert!(computed(&ask(&["--entailment-engine", "reference"]).1), "{mode}");
+        // Le moteur arrière ne lit pas le fichier, et n'y touche pas : il prouve.
+        let (rows, stats) = ask(&["--entailment-engine", "backward"]);
+        assert!(rows == 2 && stats.contains("preuves à la demande") && !computed(&stats) && !reloaded(&stats), "{mode} : {stats}");
+        assert_eq!(closures(), ["closure-99b48319f7c73c61.bin"], "{mode}");
         assert!(computed(&ask(&["--entailment-save", "off"]).1), "{mode}");
         // Une écriture par une commande qui ignore l'inférence : le journal du magasin
         // dit à la requête suivante ce qui a changé depuis le fichier.

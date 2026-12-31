@@ -11,12 +11,15 @@
 //! * le contrôle d'une fermeture par les conditions sémantiques normatives
 //!   ([`semantics`]) ;
 //! * la maintenance d'une fermeture quand le graphe change ([`maintain`]), sans la
-//!   recalculer.
+//!   recalculer ;
+//! * la recherche de preuves à la demande ([`backward`]), qui répond à un motif sans
+//!   fermeture du tout.
 //!
 //! La conception est décrite dans `docs/inference/`.
 
 #![forbid(unsafe_code)]
 
+pub mod backward;
 pub mod consistency;
 pub mod datatype;
 pub mod engine;

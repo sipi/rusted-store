@@ -34,7 +34,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Liaisons des variables d'une règle ; `0` : non liée.
-type Bindings = [Term; MAX_VARIABLES];
+pub(crate) type Bindings = [Term; MAX_VARIABLES];
 
 /// Nombre de triplets visités entre deux appels à la fonction de contrôle.
 const CONTROL_PERIOD: u64 = 8192;
@@ -43,7 +43,7 @@ const CONTROL_PERIOD: u64 = 8192;
 /// de la bibliothèque standard, conçu pour résister à des clés hostiles, coûterait une
 /// part sensible du temps des retraits ; les clés sont ici des identifiants internes.
 #[derive(Default, Clone, Copy)]
-struct TripleHasher {
+pub(crate) struct TripleHasher {
     hash: u64,
 }
 
@@ -79,10 +79,10 @@ impl Hasher for TripleHasher {
 }
 
 /// Ensemble de faits d'une table de travail.
-type Facts = HashSet<Triple, BuildHasherDefault<TripleHasher>>;
+pub(crate) type Facts = HashSet<Triple, BuildHasherDefault<TripleHasher>>;
 
 /// Octets qu'un fait occupe dans une table de travail, à peu de chose près.
-const FACT_BYTES: usize = 32;
+pub(crate) const FACT_BYTES: usize = 32;
 
 /// Ensemble de triplets déduits, modifiable.
 pub trait Derived: Source {
@@ -118,9 +118,9 @@ struct Trigger {
 
 /// Un motif de tête d'une règle, et le corps qui l'établit.
 #[derive(Clone, Debug)]
-struct Conclusion {
-    head: Pattern,
-    body: Vec<Premise>,
+pub(crate) struct Conclusion {
+    pub(crate) head: Pattern,
+    pub(crate) body: Vec<Premise>,
 }
 
 /// Règles préparées pour la maintenance : lues de la prémisse vers la tête (un fait
@@ -129,7 +129,7 @@ struct Conclusion {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     triggers: Vec<Trigger>,
-    conclusions: Vec<Conclusion>,
+    pub(crate) conclusions: Vec<Conclusion>,
 }
 
 impl Program {
@@ -156,7 +156,7 @@ impl Program {
 
 /// Lie la variable à la valeur, ou vérifie qu'elle la vaut déjà.
 #[inline]
-fn unify(bindings: &mut Bindings, variable: u8, value: Term) -> bool {
+pub(crate) fn unify(bindings: &mut Bindings, variable: u8, value: Term) -> bool {
     let slot = &mut bindings[variable as usize];
     if *slot == 0 {
         *slot = value;
@@ -184,7 +184,7 @@ fn resolve(atom: Atom, bindings: &Bindings) -> Term {
 }
 
 #[inline]
-fn instantiate(pattern: &Pattern, bindings: &Bindings) -> Triple {
+pub(crate) fn instantiate(pattern: &Pattern, bindings: &Bindings) -> Triple {
     [resolve(pattern.s, bindings), resolve(pattern.p, bindings), resolve(pattern.o, bindings)]
 }
 
@@ -227,7 +227,7 @@ struct MemoSlot {
 ///
 /// Les réponses ne valent que tant que les faits consultés ne changent pas :
 /// [`Memo::clear`] les oublie toutes.
-struct Memo {
+pub(crate) struct Memo {
     slots: RefCell<Vec<MemoSlot>>,
     epoch: Cell<u32>,
 }
@@ -276,16 +276,44 @@ impl Memo {
 }
 
 /// Recherche des façons de satisfaire des prémisses parmi des faits.
-struct Search<'a> {
-    terms: &'a dyn Terms,
+pub(crate) struct Search<'a> {
+    pub(crate) terms: &'a dyn Terms,
     /// Les faits : des couches, dont l'union est consultée.
-    layers: &'a [&'a dyn Source],
+    pub(crate) layers: &'a [&'a dyn Source],
     /// Faits tenus pour absents.
-    excluded: Option<&'a Facts>,
+    pub(crate) excluded: Option<&'a Facts>,
     /// Triplets visités.
-    visited: &'a Cell<u64>,
+    pub(crate) visited: &'a Cell<u64>,
     /// Recherches retenues, quand les faits ne changent pas d'une recherche à l'autre.
-    memo: Option<&'a Memo>,
+    pub(crate) memo: Option<&'a Memo>,
+    /// Ce que certaines prémisses n'ont à chercher que parmi les premières couches.
+    pub(crate) narrowed: Narrowed,
+    /// Pour une estimation : la dernière prémisse-triplet à établir n'est pas parcourue,
+    /// son motif est remis à cette fonction, qui compte ce qui y correspond.
+    pub(crate) counted: Option<&'a dyn Fn(&Triple)>,
+}
+
+/// Prémisses d'une recherche qui n'ont pas à consulter toutes les couches de faits.
+///
+/// Le chaînage arrière ([`crate::backward`]) range en dernier la couche des faits
+/// qu'il prouve à la demande, et sait de certaines prémisses qu'elle ne leur apprendrait
+/// rien. Partout ailleurs toutes les couches sont consultées : [`Narrowed::NOTHING`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Narrowed {
+    /// Nombre de couches, comptées depuis la première, que ces prémisses consultent.
+    pub(crate) layers: usize,
+    /// Prémisses établies parmi ces seules couches (un bit par rang dans la règle).
+    pub(crate) premises: u8,
+    /// Prémisses dont seule la recherche parmi les objets termes-triplets s'y borne.
+    pub(crate) triple_terms: u8,
+    /// Le but en cours, quand lire une prémisse pose un but : l'ordre d'évaluation des
+    /// prémisses en tient compte ([`Search::score`]).
+    pub(crate) goal: Option<Triple>,
+}
+
+impl Narrowed {
+    /// Toutes les prémisses consultent toutes les couches.
+    pub(crate) const NOTHING: Narrowed = Narrowed { layers: 0, premises: 0, triple_terms: 0, goal: None };
 }
 
 impl Search<'_> {
@@ -295,21 +323,24 @@ impl Search<'_> {
         self.excluded.is_none_or(|excluded| !excluded.contains(triple))
     }
 
-    fn scan(&self, s: Term, p: Term, o: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
-        self.layers.iter().all(|layer| layer.scan(s, p, o, &mut |triple| !self.admits(&triple) || visit(triple)))
+    fn scan(&self, layers: &[&dyn Source], s: Term, p: Term, o: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        layers.iter().all(|layer| layer.scan(s, p, o, &mut |triple| !self.admits(&triple) || visit(triple)))
     }
 
     /// Comme [`Search::scan`], pour une recherche que la suite répétera sans doute :
     /// ses réponses sont prises au mémo, ou y sont notées si elles sont peu nombreuses.
-    fn scan_remembered(&self, s: Term, p: Term, o: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
-        let (Some(memo), None) = (self.memo, self.excluded) else { return self.scan(s, p, o, visit) };
+    fn scan_remembered(&self, layers: &[&dyn Source], s: Term, p: Term, o: Term, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+        // Le mémo ne retient que des recherches faites parmi toutes les couches.
+        let (Some(memo), None, true) = (self.memo, self.excluded, layers.len() == self.layers.len()) else {
+            return self.scan(layers, s, p, o, visit);
+        };
         if let Some((answers, len)) = memo.get(&[s, p, o]) {
             self.visited.set(self.visited.get() + len as u64);
             return answers[..len].iter().all(|&triple| visit(triple));
         }
         let mut answers = [[0; 3]; MEMO_ANSWERS];
         let mut len = 0;
-        let completed = self.scan(s, p, o, &mut |triple| {
+        let completed = self.scan(layers, s, p, o, &mut |triple| {
             if len < MEMO_ANSWERS {
                 answers[len] = triple;
             }
@@ -324,12 +355,12 @@ impl Search<'_> {
     }
 
     /// Triplets dont l'objet est un terme-triplet.
-    fn scan_triple_term_objects(&self, visit: &mut dyn FnMut(Triple) -> bool) -> bool {
+    fn scan_triple_term_objects(&self, layers: &[&dyn Source], visit: &mut dyn FnMut(Triple) -> bool) -> bool {
         match self.terms.triple_terms() {
             Some((low, high)) => {
-                self.layers.iter().all(|layer| layer.scan_objects(low, high, &mut |triple| !self.admits(&triple) || visit(triple)))
+                layers.iter().all(|layer| layer.scan_objects(low, high, &mut |triple| !self.admits(&triple) || visit(triple)))
             }
-            None => self.scan(0, 0, 0, &mut |triple| self.terms.kind(triple[2]) != Kind::Triple || visit(triple)),
+            None => self.scan(layers, 0, 0, 0, &mut |triple| self.terms.kind(triple[2]) != Kind::Triple || visit(triple)),
         }
     }
 
@@ -338,7 +369,18 @@ impl Search<'_> {
     /// lié le moins.
     fn score(&self, premises: &[Premise], remaining: u8, pattern: &Pattern, bindings: &Bindings) -> u32 {
         let bound = |atom: Atom| resolve(atom, bindings) != 0;
-        let mut score = 4 * u32::from(bound(pattern.s)) + u32::from(bound(pattern.p)) + 2 * u32::from(bound(pattern.o));
+        let (s, p, o) = (u32::from(bound(pattern.s)), u32::from(bound(pattern.p)), u32::from(bound(pattern.o)));
+        let mut score = if let Some(goal) = self.narrowed.goal {
+            // Chaînage arrière : une prémisse pose un but. Celle qui repose le but en
+            // cours ne coûte rien, sa table est ouverte : elle passe d'abord. Sinon un
+            // but est d'autant plus étroit qu'il a de positions liées ; à nombre égal, le
+            // prédicat d'abord — sans lui, toutes les règles répondent —, puis l'objet,
+            // le plus souvent une question posée au schéma.
+            let asked = instantiate(pattern, bindings);
+            64 * u32::from(asked == goal) + 8 * (s + p + o) + 4 * p + 2 * o + s
+        } else {
+            4 * s + p + 2 * o
+        };
         if !bound(pattern.o) && self.object_constraint(premises, remaining, pattern, bindings).is_some() {
             score += 2;
         }
@@ -383,7 +425,7 @@ impl Search<'_> {
     ///
     /// L'ordre d'évaluation est choisi à chaque pas : d'abord les inspections dont
     /// l'entrée est liée, qui ne coûtent rien ; puis la prémisse-triplet la mieux liée.
-    fn solve(
+    pub(crate) fn solve(
         &self,
         premises: &[Premise],
         remaining: u8,
@@ -475,18 +517,39 @@ impl Search<'_> {
             debug_assert!(false, "inspection d'une variable que rien ne lie");
             return true;
         };
-        self.solve_triple(premises, remaining & !(1 << index), &pattern, bindings, found)
+        if let Some(count) = self.counted {
+            // Estimation : les premières prémisses sont établies — ce sont les questions
+            // posées au schéma — ; la dernière est comptée, sans être parcourue.
+            let left = premises.iter().enumerate().filter(|&(other, premise)| pending(other) && matches!(premise, Premise::Triple(_))).count();
+            if left == 1 {
+                count(&instantiate(&pattern, bindings));
+                return true;
+            }
+        }
+        self.solve_triple(premises, index, remaining & !(1 << index), &pattern, bindings, found)
     }
 
-    /// Établit une prémisse-triplet, puis les prémisses `rest`.
+    /// Établit la prémisse-triplet de rang `index`, puis les prémisses `rest`.
     fn solve_triple(
         &self,
         premises: &[Premise],
+        index: usize,
         rest: u8,
         pattern: &Pattern,
         bindings: &mut Bindings,
         found: &mut dyn FnMut(&Bindings) -> bool,
     ) -> bool {
+        // Les couches que cette prémisse consulte : toutes, sauf si elle est de celles
+        // qui n'ont rien à apprendre des dernières ([`Narrowed`]).
+        let narrowed = &self.layers[..self.narrowed.layers.min(self.layers.len())];
+        let bit = 1u8 << index;
+        let (layers, triple_term_layers) = if self.narrowed.premises & bit != 0 {
+            (narrowed, narrowed)
+        } else if self.narrowed.triple_terms & bit != 0 {
+            (self.layers, narrowed)
+        } else {
+            (self.layers, self.layers)
+        };
         let [s, p, o] = instantiate(pattern, bindings);
         let saved = *bindings;
         let mut matched = |triple: Triple, rest: u8, bindings: &mut Bindings| -> bool {
@@ -501,11 +564,11 @@ impl Search<'_> {
                 Some(ObjectConstraint::Contains { term, appears }) => {
                     let rest = rest & !(1 << appears);
                     // Le terme cherché est l'objet lui-même…
-                    if !self.scan(s, p, term, &mut |triple| matched(triple, rest, bindings)) {
+                    if !self.scan(layers, s, p, term, &mut |triple| matched(triple, rest, bindings)) {
                         return false;
                     }
                     // … ou figure dans un objet qui est un terme-triplet.
-                    return self.scan_triple_term_objects(&mut |triple| {
+                    return self.scan_triple_term_objects(triple_term_layers, &mut |triple| {
                         let candidate = (s == 0 || triple[0] == s)
                             && (p == 0 || triple[1] == p)
                             && triple[2] != term
@@ -514,7 +577,7 @@ impl Search<'_> {
                     });
                 }
                 Some(ObjectConstraint::TripleTerm) => {
-                    return self.scan_triple_term_objects(&mut |triple| {
+                    return self.scan_triple_term_objects(triple_term_layers, &mut |triple| {
                         let candidate = (s == 0 || triple[0] == s) && (p == 0 || triple[1] == p);
                         !candidate || matched(triple, rest, bindings)
                     });
@@ -525,9 +588,9 @@ impl Search<'_> {
         // Un prédicat écrit dans la règle, un sujet ou un objet connu : une question posée
         // au schéma, la même pour tous les faits de même prédicat ou de même classe.
         if matches!(pattern.p, Atom::Const(_)) && (s != 0 || o != 0) {
-            return self.scan_remembered(s, p, o, &mut |triple| matched(triple, rest, bindings));
+            return self.scan_remembered(layers, s, p, o, &mut |triple| matched(triple, rest, bindings));
         }
-        self.scan(s, p, o, &mut |triple| matched(triple, rest, bindings))
+        self.scan(layers, s, p, o, &mut |triple| matched(triple, rest, bindings))
     }
 
     /// Appelle `conclude` pour chaque tête que le fait permet d'établir avec les autres
@@ -785,7 +848,7 @@ impl Maintenance<'_> {
     /// ne sont pas déjà des faits.
     fn propose<D: Derived, E>(&self, derived: &D, fact: &Triple, fresh: &mut Fresh, watch: &mut Watch<'_, E>) -> Result<(), E> {
         let layers: [&dyn Source; 3] = [self.explicit, self.axioms, derived];
-        let search = Search { terms: self.terms, layers: &layers, excluded: None, visited: &watch.visited, memo: Some(&watch.memo) };
+        let search = Search { terms: self.terms, layers: &layers, excluded: None, visited: &watch.visited, memo: Some(&watch.memo), narrowed: Narrowed::NOTHING, counted: None };
         for trigger in &self.program.triggers {
             search.fire(trigger, fact, &mut |head| {
                 // Le fait lui-même (toute propriété est sous-propriété d'elle-même) est connu.
@@ -1045,7 +1108,7 @@ impl<D: Derived> Deletion<'_, D> {
         // Les faits déjà réfutés comptent : celui qui s'appuyait sur deux faits réfutés
         // doit être examiné quel que soit l'ordre dans lequel ils le sont. Ces faits-là
         // ne changent pas de tout le traitement des retraits.
-        let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: Some(memo) };
+        let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: Some(memo), narrowed: Narrowed::NOTHING, counted: None };
         for trigger in &maintenance.program.triggers {
             search.fire(trigger, fact, &mut |head| {
                 if self.derived.contains(&head) && !self.asserted(&head) {
@@ -1066,7 +1129,7 @@ impl<D: Derived> Deletion<'_, D> {
             }
             let Deletion { maintenance, proved, checked, delayed, .. } = self;
             let layers: [&dyn Source; 1] = [&*proved];
-            let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: None };
+            let search = Search { terms: maintenance.terms, layers: &layers, excluded: None, visited, memo: None, narrowed: Narrowed::NOTHING, counted: None };
             for trigger in &maintenance.program.triggers {
                 search.fire(trigger, &fact, &mut |head| {
                     if !checked.contains(&head) {
@@ -1085,7 +1148,7 @@ impl<D: Derived> Deletion<'_, D> {
     fn load(&self, frame: &mut Frame, visited: &Cell<u64>) {
         let maintenance = self.maintenance;
         let layers: [&dyn Source; 4] = [maintenance.explicit, maintenance.axioms, self.former, self.derived];
-        let search = Search { terms: maintenance.terms, layers: &layers, excluded: Some(&self.disproved), visited, memo: None };
+        let search = Search { terms: maintenance.terms, layers: &layers, excluded: Some(&self.disproved), visited, memo: None, narrowed: Narrowed::NOTHING, counted: None };
         let fact = frame.fact;
         let (mut skipped, mut taken) = (0, 0);
         let mut premises = std::mem::take(&mut frame.premises);

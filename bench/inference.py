@@ -34,6 +34,8 @@ import lubm  # noqa: E402
 
 REGIMES = ["simple", "rdfs", "rhodf"]
 STATS = re.compile(r"inférence (\S+) sur .* : (\d+) triplets déduits, plus (\d+) de la base du régime ; (\d+) tours, ([0-9.]+) s, ([0-9.]+) Mio")
+# Moteur arrière : il n'y a pas de fermeture, mais le relevé du graphe.
+SURVEY = re.compile(r"inférence (\S+) sur .* : aucun triplet déduit gardé, preuves à la demande ; relevé en ([0-9.]+) s, ([0-9.]+) Mio")
 
 
 def run(command, **more):
@@ -107,6 +109,14 @@ def measure(options, log):
                  "--entailment-stats"] + engine + ["ASK { ?s ?p ?o }"]
             )
             found = STATS.search(done.stderr)
+            survey = SURVEY.search(done.stderr)
+            if done.returncode == 0 and survey and not found:
+                closures[regime] = {
+                    "derived": 0, "base": 0, "rounds": 0, "seconds": float(survey.group(2)),
+                    "mebibytes": float(survey.group(3)), "process_seconds": seconds,
+                }
+                log(f"relevé {regime} : {closures[regime]}")
+                continue
             if done.returncode != 0 or not found:
                 raise SystemExit(f"fermeture {regime} impossible : {done.stderr}")
             closures[regime] = {
@@ -205,7 +215,7 @@ def main(argv=None):
     parser.add_argument("--storage", choices=["memory", "disk"], default="memory")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--memory", default="3G", help="plafond de la mémoire des triplets déduits")
-    parser.add_argument("--engine", choices=["incremental", "reference"], help="moteur d'inférence (par défaut : celui de l'exécutable)")
+    parser.add_argument("--engine", choices=["incremental", "reference", "backward"], help="moteur d'inférence (par défaut : celui de l'exécutable)")
     parser.add_argument("--binary", default="target/release/rusted")
     parser.add_argument("--report", help="fichier Markdown à écrire (par défaut : la sortie standard)")
     options = parser.parse_args(argv)

@@ -503,3 +503,119 @@ fn maintained_closures_are_recomputed_closures() {
     assert!(inserted as u64 > 50 * cases && deleted as u64 > 50 * cases, "{inserted} entrées, {deleted} sorties");
     assert!(kept as u64 > 50 * cases, "{kept} triplets déduits gardés après un retrait");
 }
+
+/// Amorce d'une fermeture : les axiomes de sa théorie et ceux de ses `rdf:_n`.
+fn seed_of(closure: &GraphClosure) -> TripleSet {
+    let mut seed = closure.theory.seed.clone();
+    for index in 0..closure.table.len() {
+        let term = index as u64 + 1;
+        if let Entry::Iri(iri) = closure.table.entry(term) {
+            if container_membership_index(iri).is_some() {
+                seed.extend(closure.theory.membership_axioms(term));
+            }
+        }
+    }
+    TripleSet::from_triples(seed)
+}
+
+/// Les faits de la fermeture qui correspondent au but et ne sont pas acquis, triés.
+fn concluded(closure: &GraphClosure, seed: &TripleSet, [s, p, o]: Ids) -> Vec<Ids> {
+    let mut found: Vec<Ids> = Vec::new();
+    closure.derived.scan(s, p, o, &mut |triple| {
+        if !seed.contains(&triple) {
+            found.push(triple);
+        }
+        true
+    });
+    found.sort_unstable();
+    found
+}
+
+/// CA-INF-24 : la recherche de preuves rend, pour tout but, ce que la fermeture de
+/// référence contient — triplet pour triplet, témoins et triplets généralisés compris —,
+/// ou dit qu'il faut toute la fermeture. Sous chaque régime, chaque forme de graphe et
+/// chaque façon de généraliser les buts ; les tables servant d'un but au suivant.
+#[test]
+fn proved_answers_are_the_closure() {
+    use rusted_inference::backward::{Generalise, Limits, Proofs, Prover, Stop, Tables};
+    let cases = cases().div_ceil(2);
+    let (mut compared, mut whole, mut answers, mut by_shape) = (0u64, 0u64, 0u64, [[0u64; 2]; 8]);
+    let mut by_regime = [[[0u64; 2]; 8]; 3];
+    for seed in 0..cases {
+        for (rank, profile) in [Profile::Free, Profile::Rdf11, Profile::RhoDf].into_iter().enumerate() {
+            let mut random = Random::new(seed * 11 + rank as u64 + 0xA22_1E2E);
+            let size = 10 + random.below(36);
+            let graph = random_graph(&mut random, profile, size);
+            for regime in [Regime::Rdf, Regime::Rdfs, Regime::RhoDf] {
+                let closure = closure(&graph, regime);
+                let acquired = seed_of(&closure);
+                let proofs = Proofs::new(&closure.theory.rules);
+                let datatypes: Vec<u64> = closure.theory.datatypes.iter().map(|&(_, term)| term).collect();
+                let facts: [&dyn Source; 2] = [&closure.explicit, &acquired];
+                let prover = Prover { proofs: &proofs, terms: &closure.table, facts: &facts, datatypes: &datatypes, count: None };
+                let terms = rusted_inference::entail::terms_of(&closure.table, &closure.sources());
+                let generalise = [Generalise::Adaptive, Generalise::Never, Generalise::Always][((seed + rank as u64) % 3) as usize];
+                let mut tables = Tables::new().generalising(generalise);
+                for _ in 0..40 {
+                    let mut goal = [0u64; 3];
+                    let shape = random.below(8);
+                    for (position, term) in goal.iter_mut().enumerate() {
+                        if shape & (1 << position) != 0 {
+                            *term = *random.pick(&terms);
+                        }
+                    }
+                    // Une fois sur trois, un but dont on sait qu'il a des réponses.
+                    if random.chance(33) && !closure.derived.is_empty() {
+                        let known = closure.derived.iter().nth(random.below(closure.derived.len())).unwrap_or([0; 3]);
+                        for (position, term) in goal.iter_mut().enumerate() {
+                            if *term != 0 {
+                                *term = known[position];
+                            }
+                        }
+                    }
+                    let mut control = |_: &rusted_inference::engine::Progress| Ok::<(), ()>(());
+                    let outcome = tables.answer(&prover, goal, &mut Limits { control: &mut control, effort: u64::MAX });
+                    match outcome {
+                        Ok(found) => {
+                            let expected = concluded(&closure, &acquired, goal);
+                            if found.as_slice() != expected.as_slice() {
+                                let describe = |triples: &[Ids]| -> String {
+                                    triples.iter().map(|&triple| format!("  {}\n", closure.table.describe_triple(triple))).collect()
+                                };
+                                let missing: Vec<Ids> = expected.iter().copied().filter(|triple| !found.as_slice().contains(triple)).collect();
+                                let extra: Vec<Ids> = found.as_slice().iter().copied().filter(|triple| !expected.contains(triple)).collect();
+                                panic!(
+                                    "graine {seed}, {profile:?}, {regime:?}, {generalise:?}, but {goal:?}\ngraphe :\n{}manquent :\n{}en trop :\n{}",
+                                    show(&graph),
+                                    describe(&missing),
+                                    describe(&extra)
+                                );
+                            }
+                            compared += 1;
+                            answers += found.len() as u64;
+                            by_shape[shape][0] += 1;
+                            by_regime[regime as usize - 1][shape][0] += 1;
+                        }
+                        Err(Stop::Whole) => {
+                            whole += 1;
+                            by_shape[shape][1] += 1;
+                            by_regime[regime as usize - 1][shape][1] += 1;
+                        }
+                        Err(stop) => panic!("recherche interrompue : {stop:?}"),
+                    }
+                }
+            }
+        }
+    }
+    // Le but entièrement libre demande toujours la fermeture ; les autres, rarement.
+    assert_eq!(by_shape[0][0], 0);
+    assert!(compared > 150 * cases && answers > 100 * cases, "{compared} buts comparés, {answers} réponses");
+    assert!(whole * 3 < compared, "{whole} buts ont demandé toute la fermeture, sur {}", compared + whole);
+    // Un but dont le sujet est lié la demande rarement, sous tous les régimes — et ces
+    // graphes-ci font tout pour : le vocabulaire RDFS y est sujet et objet.
+    for regime in by_regime {
+        let [solved, asked] = [1, 3, 5, 7].map(|shape| regime[shape]).iter().fold([0, 0], |sum, shape| [sum[0] + shape[0], sum[1] + shape[1]]);
+        assert!(asked * 10 < solved, "sujet lié : {asked} fermetures demandées pour {solved} buts résolus");
+    }
+    println!("{compared} buts comparés, {answers} réponses, {whole} fermetures demandées ; par forme (résolus, fermeture) : {by_shape:?}");
+}

@@ -425,6 +425,7 @@ impl Inference {
                     updates: measures.updates,
                     reloaded: measures.reloaded,
                     current: *version == snapshot.version(),
+                    proved: closure.is_survey(),
                 }
             })
             .collect();
@@ -453,8 +454,9 @@ impl CommitObserver for Inference {
 
     fn committed(&self, version: u64, changes: Option<Vec<Change>>) {
         let mut cache = self.lock();
-        if self.engine == EntailmentEngine::Reference {
-            // Moteur de référence : rien n'est gardé d'un état à l'autre.
+        if self.engine != EntailmentEngine::Incremental {
+            // Moteur de référence : rien n'est gardé d'un état à l'autre. Moteur arrière :
+            // le relevé d'un graphe vaut pour un état, et se refait sans rien calculer.
             if !inference::mutation::is("cache:stale") {
                 cache.closures.clear();
             }

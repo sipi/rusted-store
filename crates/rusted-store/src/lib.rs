@@ -64,7 +64,9 @@ pub use rusted_sparql::{
     parse_query, parse_query_within, parse_update, parse_update_within,
 };
 pub use rusted_sparql::algebra::UpdateOperation;
-pub use rusted_sparql::{Activity as EntailmentActivity, Entailment, EntailmentEngine, OnInconsistent};
+pub use rusted_sparql::{
+    Activity as EntailmentActivity, Entailment, EntailmentEngine, OnInconsistent, ProofActivity as EntailmentProofs,
+};
 /// Inférence entre graphes, hors du magasin : régimes, types de données reconnus,
 /// test « un graphe en entraîne un autre » ([`inference::entails`]).
 pub use rusted_inference as inference;
@@ -256,7 +258,10 @@ pub struct StoreOptions {
     /// [`EntailmentEngine::Incremental`] : après une modification, ils sont mis à jour à
     /// partir de ce qu'elle a changé. [`EntailmentEngine::Reference`] les recalcule de
     /// zéro après chaque modification, par l'algorithme le plus simple : les réponses
-    /// sont les mêmes, et c'est à lui que l'autre est comparé.
+    /// sont les mêmes, et c'est à lui que les autres sont comparés.
+    /// [`EntailmentEngine::Backward`] n'en garde aucun : ceux qui répondent à un motif
+    /// sont prouvés à la demande, et rien n'est à calculer d'avance, à tenir à jour ni à
+    /// sauvegarder ([`StoreOptions::entailment_save`] est alors sans effet).
     pub entailment_engine: EntailmentEngine,
     /// Magasin durable, moteur incrémental : garde les triplets déduits sur disque,
     /// dans le répertoire du magasin, pour ne pas les recalculer après un redémarrage
@@ -444,6 +449,11 @@ pub struct EntailmentStats {
     /// d'avant ses dernières modifications, et sera mise à jour à la prochaine requête
     /// qui la demandera.
     pub current: bool,
+    /// Vrai sous le moteur arrière ([`EntailmentEngine::Backward`]) : ce n'est pas une
+    /// fermeture mais le **relevé** d'un graphe. `derived` n'y compte que les axiomes
+    /// propres au graphe, ceux de ses `rdf:_n` ; les autres triplets déduits ne sont
+    /// gardés nulle part, ils sont prouvés à la demande. `duration` est la durée du relevé.
+    pub proved: bool,
 }
 
 /// Préfixes proposés par défaut aux sorties Turtle et TriG.
@@ -1160,6 +1170,14 @@ impl Store {
     /// modifie peu à la fois ne devrait presque jamais recalculer.
     pub fn entailment_activity(&self) -> EntailmentActivity {
         self.inference.budget.activity()
+    }
+
+    /// Ce que le moteur arrière ([`EntailmentEngine::Backward`]) a fait depuis l'ouverture
+    /// du magasin : relevés de graphes, motifs dont les triplets déduits ont été prouvés
+    /// à la demande, fermetures entières calculées pour une requête qui en demandait une.
+    /// Tout est nul sous les autres moteurs.
+    pub fn entailment_proofs(&self) -> EntailmentProofs {
+        self.inference.budget.proofs()
     }
 
     /// Relit dès maintenant les triplets déduits sauvegardés ([`StoreOptions::entailment_save`]),

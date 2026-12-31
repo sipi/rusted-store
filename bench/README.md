@@ -446,6 +446,27 @@ python3 bench/restart.py --universities 20 --runs 3 --storage disk --storage-mem
 Rapport versionné : [`docs/inference/mesures/sauvegarde.md`](../docs/inference/mesures/sauvegarde.md). Les
 durées n'ont de sens que si la machine n'est pas suspendue pendant la mesure.
 
+**Moteur arrière** (`backward.py`). Le moteur arrière (`--entailment-engine backward`) ne garde aucun triplet
+déduit et prouve à la demande ceux qu'un motif demande ; le script le mesure face au moteur incrémental, là
+où ils diffèrent. *Une commande* : `rusted query` dans un processus neuf, sous `rdfs` — sans inférence ;
+moteur incrémental qui calcule, puis qui relit son fichier ; moteur arrière. *Un serveur* : chaque requête
+sous `rdfs` et sous `rhodf`, le serveur en régime ; les questions prouvées sujet par sujet, et celles qui
+demandent toute la fermeture ; la mémoire résidente. *Écrire, puis interroger* : la suite d'écritures de
+`maintenance.py`, suivie chaque fois d'une requête sélective et d'une requête qui lit une relation entière.
+
+C'est aussi un contrôle de justesse : chaque requête doit rendre le même nombre de lignes sous les deux
+moteurs, et, à la fin de la suite d'écritures, tout ce que rendent les deux serveurs est comparé par la même
+empreinte que ci-dessus ; le script échoue au premier écart.
+
+```sh
+python3 bench/backward.py --universities 1
+python3 bench/backward.py --universities 5 --runs 3 --storage disk --report rapport.md
+```
+
+Rapport versionné : [`docs/inference/mesures/chainage-arriere.md`](../docs/inference/mesures/chainage-arriere.md).
+`inference.py` accepte aussi `--engine backward` : son premier tableau donne alors le relevé de chaque graphe
+à la place du calcul d'une fermeture.
+
 ## Vérifier le banc lui-même
 
 ```sh

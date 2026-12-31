@@ -1,6 +1,6 @@
 # I3. Inférence RDFS — contraintes techniques
 
-> Chantier « inférence », document 3/7. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
+> Chantier « inférence », document 3/8. Le cadre dans lequel l'architecture ([I4](04-architecture-et-specifications-techniques.md))
 > doit tenir : contraintes héritées, compatibilité, objectifs, limites assumées, moyens de vérification. Les
 > contraintes générales du projet restent celles de [`03-contraintes-techniques.md`](../03-contraintes-techniques.md).
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | CT-01, CT-02 | Rust stable (version minimale 1.89), **aucune dépendance externe** | Pas de raisonneur ni de moteur Datalog tiers : le moteur de règles est écrit dans le dépôt. |
 | — | `#![forbid(unsafe_code)]` dans toutes les *crates* | S'applique à la nouvelle *crate* `rusted-inference`. |
-| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à deux méthodes d'accès près, qui ne font que lire : `Snapshot::shared_state` (l'identité d'un instantané) et `TermDict::local_iri` (le nom local qu'une requête a donné à une IRI). |
+| CD-C1 | Le mode mémoire ne change pas ; `Scan::next` (index à niveaux) n'est pas modifié | L'inférence ne touche pas à `rusted-storage`, à deux méthodes d'accès près, qui ne font que lire : `Snapshot::shared_state` (l'identité d'un instantané) et `TermDict::local_iri` (le nom local qu'une requête a donné à une IRI). La version optimisée y a ajouté ce que ses étapes décrivent — numéros d'état, observateur des validations, positions du journal ([I6.4](06-maintenance-incrementale.md#i64-architecture), [I7.4](07-sauvegarde-des-triplets-deduits.md#i74-architecture)) — et, pour le moteur arrière, une troisième méthode de lecture : `Dictionary::scan_strings`, qui parcourt les chaînes du dictionnaire depuis une marque ([I8.4](08-chainage-arriere.md#le-relevé-dun-graphe)). |
 | — | Banc en Python, bibliothèque standard seule | Le générateur de type LUBM est écrit ainsi. |
 
 ## I3.2 Compatibilité
@@ -83,7 +83,7 @@
 | CI-V6 | Mutations (CA-INF-06) | Que les tests voient chaque règle, chaque axiome, chaque condition de réponse. |
 | CI-V7 | Exemples des normes | Les exemples de *Entailment Regimes* (§ 1.2, 3.1, 3.2, 3.4, 3.5, 9, 10) sont des tests, à la lettre. |
 | CI-V8 | Banc avant/après | CI-C1. |
-| CI-V9 | La version simple comme oracle ([I6.6](06-maintenance-incrementale.md#i66-vérification)) | Que la version optimisée rend ce que rend la version simple : mêmes triplets, mêmes réponses, mêmes refus, à chaque état d'un magasin que l'on modifie. |
+| CI-V9 | La version simple comme oracle ([I6.6](06-maintenance-incrementale.md#i66-vérification), [I7.6](07-sauvegarde-des-triplets-deduits.md#i76-vérification), [I8.6](08-chainage-arriere.md#i86-vérification)) | Que la version optimisée rend ce que rend la version simple : mêmes triplets, mêmes réponses, mêmes refus, à chaque état d'un magasin que l'on modifie — qu'elle tienne les triplets déduits à jour, les relise, ou les prouve à la demande. |
 
 Les graphes aléatoires sont tirés sur un petit vocabulaire (quelques classes, propriétés, individus,
 littéraux, nœuds anonymes, plus le vocabulaire RDFS lui-même, y compris en sujet et en objet), pour que les
@@ -134,7 +134,7 @@ confrontation a fait écrire.
 | CI-V5 | Les neuf propriétés de `crates/rusted-inference/tests/properties.rs`. | — |
 | CI-V6 | `scripts/inference-mutations.sh` ; travail `mutations` des campagnes. Depuis la consolidation, la campagne joue aussi les scénarios en mode disque. | — |
 | CI-V7 | `entailment_regimes_introductory_example` (§ 1.2), `blank_nodes_are_skolem_constants` (§ 3.1), `answers_from_axiomatic_triples_are_finite` (§ 3.2), `boolean_queries` (§ 3.4), `aggregates_count_entailed_solutions` (§ 3.5), `each_graph_is_closed_separately` (§ 9), `property_paths` (§ 10). | — |
-| CI-V9 | `maintained_closures_are_recomputed_closures`, `maintained_answers_are_recomputed_answers`, `maintained_stores_answer_like_recomputing_stores`. | — |
+| CI-V9 | `maintained_closures_are_recomputed_closures`, `maintained_answers_are_recomputed_answers`, `maintained_stores_answer_like_recomputing_stores` ; pour le moteur arrière, `proved_answers_are_the_closure`, `proved_answers_are_recomputed_answers`, `the_backward_engine_keeps_no_entailed_triple`. | — |
 
 **Ce qui manquait.** Quatre contraintes n'avaient aucun test : l'indépendance à l'ordre des règles (CI-J3),
 les deux contraintes de concurrence CI-P1 et CI-P2, et le cloisonnement des *crates* (CI-C4). Une cinquième,

@@ -1,6 +1,6 @@
 # I4. Inférence RDFS — architecture et spécifications techniques
 
-> Chantier « inférence », document 4/7. Comment la version simple est construite, et pourquoi elle est
+> Chantier « inférence », document 4/8. Comment la version simple est construite, et pourquoi elle est
 > correcte et complète. Ce que la tenue à jour des triplets déduits y a changé — sections I4.7 « Mises à
 > jour », I4.8 et I4.9 — est signalé sur place et décrit en [I6](06-maintenance-incrementale.md). Les exigences sont en [I1](01-specifications-fonctionnelles.md), les textes de
 > référence en [I2](02-etat-de-l-art.md), les contraintes en [I3](03-contraintes-techniques.md).
@@ -435,7 +435,7 @@ affectations, comme le demande la norme.
 | `GRAPH ?g { … }` | une vue par graphe nommé du jeu de données |
 | `DESCRIBE` : clause `WHERE` | comme ci-dessus |
 | `DESCRIBE` : triplets de la description | triplets explicites |
-| Estimations du planificateur | triplets explicites, plus le nombre de triplets déduits de la vue |
+| Estimations du planificateur | triplets explicites, plus le nombre de triplets déduits de la vue — exact sous une fermeture, estimé sous le moteur arrière ([I8.4](08-chainage-arriere.md#estimations-du-planificateur)) |
 | `COPY`, `MOVE`, `ADD`, `dump`, Graph Store | triplets explicites |
 
 ### Régime `d`
@@ -496,7 +496,7 @@ pub enum OnInconsistent { Refuse, Ignore }
 StoreOptions  { entailment: Entailment,                         // défaut : Simple
                 entailment_memory: u64,                         // défaut : 1 Gio
                 entailment_inconsistent: OnInconsistent,        // défaut : Refuse
-                entailment_engine: EntailmentEngine, … }        // défaut : Incremental (I6.4, « Façade »)
+                entailment_engine: EntailmentEngine, … }        // Incremental (défaut ; I6.4), Reference, Backward (I8.4)
 QueryOptions  { entailment: Option<Entailment>,                 // None : celui du magasin
                 entailment_inconsistent: Option<OnInconsistent>, … }
 UpdateOptions { entailment: Option<Entailment>, entailment_inconsistent: Option<OnInconsistent>, … }
@@ -514,7 +514,7 @@ rusted_store::inference::entails(premises, conclusion, regime, &recognized) -> V
 |---|---|
 | `rusted query --entailment rdfs …`, `rusted update --entailment rdfs …` | régime de la requête ; `--entailment-stats` affiche le coût de l'inférence |
 | `rusted serve --entailment rdfs [--entailment-memory 2G] [--entailment-inconsistent ignore]` | régime par défaut du service |
-| `rusted … --entailment-engine incremental\|reference` | moteur d'inférence : tenue à jour des triplets déduits (par défaut), ou recalcul après chaque écriture |
+| `rusted … --entailment-engine incremental\|reference\|backward` | moteur d'inférence : tenue à jour des triplets déduits (par défaut), recalcul après chaque écriture, ou aucun triplet déduit gardé — des preuves à la demande ([I8](08-chainage-arriere.md)) |
 | `rusted dump --entailment rdfs …` | export des triplets explicites et déduits |
 | `rusted entail [--regime rdfs] [--recognize IRI]… PRÉMISSES CONCLUSION` | « S entraîne E » entre deux fichiers |
 | `rusted entail --location RÉP --entailment rdfs --check [--graph IRI]` | cohérence d'un graphe du magasin |
@@ -600,7 +600,7 @@ rejoue les tests sous chacune et signale celles qu'aucun test ne fait échouer.
 | Évolution | Point d'appui dans cette version |
 |---|---|
 | **Matérialisation incrémentale** | Le moteur lit une superposition de sources : la fermeture peut devenir un index persistant ; la maintenance remplace le recalcul. **Réalisé pour la mémoire** ([I6](06-maintenance-incrementale.md)) : semi-naïve à l'ajout ; au retrait, l'algorithme arrière/avant — ni DRed ni comptage, pour les raisons données en I6.3. La version simple reste la référence des tests. L'index persistant reste à faire. |
-| **Chaînage arrière** | La vue est interrogée motif par motif : elle peut répondre par recherche de preuves au lieu de lire une fermeture. |
+| **Chaînage arrière** | La vue est interrogée motif par motif : elle peut répondre par recherche de preuves au lieu de lire une fermeture. **Réalisé** ([I8](08-chainage-arriere.md)) : un troisième moteur, au choix de l'exploitant ; la vue y gagne une couche qui prouve à la demande, sur les mêmes règles ; il ne reste d'un graphe qu'un relevé — ses `rdf:_n`, son verdict de cohérence —, dressé sans fermeture. |
 | **Réécriture de requêtes préparées et de requêtes nommées** | La jonction est au niveau du motif de base : une réécriture remplace un `Step::Triple` par une union de motifs d'après le schéma fermé. Une requête préparée (`prepare_query`) la reçoit à la préparation ; les requêtes nommées, enregistrées dans le magasin, sont une fonction nouvelle. Invalidation quand le schéma change. |
 | **Datalog, règles `CONSTRUCT`** | `Rule` est déjà un type de données ; un analyseur produit des `Rule`. Les règles `CONSTRUCT` dont le corps est un motif de base se ramènent à des `Rule` ; les autres seront évaluées par le moteur SPARQL dans la boucle de point fixe. La stratification (négation) est à prévoir. |
 | **OWL 2 RL** | Table de règles ; prémisses sur listes (`Premise` à étendre) ; conclusions « faux » (le module `consistency` devient une famille de règles). |

@@ -21,7 +21,7 @@ pub mod update;
 pub use algebra::{Complexity, Query, QueryDataset, QueryForm, Update};
 pub use entailment::{
     Activity, Budget, Closure, ClosureCache, ClosureKey, Earlier, Entailment, EntailmentEngine, EntailmentOptions,
-    OnInconsistent,
+    OnInconsistent, ProofActivity,
 };
 pub use error::EvalError;
 pub use eval::{ServiceError, ServiceHandler, ServiceResults};
