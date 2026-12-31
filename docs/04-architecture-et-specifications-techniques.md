@@ -254,6 +254,26 @@ wal-<seq>.log        journal des transactions postérieures
 - Un point de contrôle est écrit quand le journal dépasse 64 Mio, quand une transaction modifie plus de 2²⁰ quads
   (elle est alors validée par le point de contrôle lui-même, sans passer par le journal), ou à la demande
   (`Store::checkpoint`, `rusted checkpoint`).
+- **Erreurs d'écriture** (disque plein, support défaillant ; EF-STO-12). Une écriture de fichier qui échoue fait
+  échouer la transaction ou le point de contrôle en cours, et eux seuls : l'état publié ne change pas, les
+  lectures continuent, et l'écriture suivante a lieu sans réouverture.
+  - *Journal* : l'enregistrement s'écrit à la position que le magasin tient pour la longueur du journal, et le
+    journal y est ramené après un échec — ce que le système avait écrit de l'enregistrement disparaît.
+  - *Point de contrôle* : le fichier `checkpoint.tmp` inachevé est supprimé aussitôt, car il occupe la place qui a
+    peut-être manqué. Une transaction qui passe par un point de contrôle — journal au-delà de son seuil, ou plus
+    de 2²⁰ quads modifiés — échoue avec lui, même si le journal aurait pu la porter.
+  - *Réouverture exigée* : dans deux cas, le magasin refuse en outre d'écrire jusqu'à sa réouverture, et le dit à
+    chaque écriture. Le journal n'a pas pu être ramené à sa longueur — le refus est alors une précaution, celle du
+    mode disque, sur un support qui vient de refuser deux opérations de suite : l'écriture suivante recouvrirait
+    ce qui est resté. Ou le point de contrôle est en place sans que le journal qui le suit ait pu être créé — la
+    transaction qui a entraîné ce point de contrôle y figure, et elle est acquittée.
+  - *Limites* : une transaction refusée dont l'enregistrement a été écrit en entier, n'a pas pu être synchronisé,
+    puis n'a pas pu être retiré du journal, est retrouvée à la réouverture que le magasin exige alors. Les chaînes
+    qu'une transaction refusée a ajoutées au dictionnaire partent avec l'écriture suivante, comme celles d'une
+    transaction abandonnée : tant que la place manque pour elles, les écritures suivantes échouent aussi, même
+    courtes ; un point de contrôle les prend, un redémarrage les oublie. Ces règles portent sur les erreurs que le
+    système rend au processus : l'arrêt de la machine entre une erreur et la réouverture n'est pas simulé par les
+    essais.
 
 ## 4.5 Moteur SPARQL (`rusted-sparql`)
 

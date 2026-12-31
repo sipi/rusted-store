@@ -109,6 +109,7 @@ Hors périmètre : JSON-LD, RDFa (non révisés pour RDF 1.2 par le groupe de tr
 | EF-STO-09 | Mode purement en mémoire (sans répertoire de données). | P1 |
 | EF-STO-10 | Statistiques : nombre de quads, de graphes, de termes, occupation mémoire estimée. | P2 |
 | EF-STO-11 | Point de contrôle (*checkpoint*) et compactage déclenchables explicitement. | P2 |
+| EF-STO-12 | **Erreurs d'écriture** (mode persistant) : sur un disque plein ou une erreur d'écriture, la transaction ou le point de contrôle en cours échoue, et lui seul ; le magasin reste dans l'état de la dernière transaction acquittée, continue de servir les lectures, et accepte les écritures suivantes sans réouverture, hors les cas où il exige d'être rouvert (document 4, § 4.4.6). *Ajoutée avec les essais d'erreurs d'écriture du mode mémoire ; le mode disque a la sienne, EF-DSK-DUR-05 ([`disque/01-…`](disque/01-specifications-fonctionnelles.md)).* | P1 |
 
 ### 1.3.4 SPARQL 1.2 — requêtes (EF-SQ)
 
@@ -237,6 +238,7 @@ couvertes par des tests ; les résultats de conformité et de performance sont p
 | EF-IO-11 Annonce de version en écriture | Non réalisé | Aucune directive de version n'est écrite (elle est facultative). |
 | — Écriture RDF/XML | Non prévu | RDF/XML est un format de lecture : il n'est proposé ni par le serveur (406), ni par la ligne de commande, ni par l'API (`RdfFormat::supports_writing`). |
 | EF-STO-11 Compactage | Réalisé | `Store::optimize` ; la commande `rusted optimize`, ajoutée avec le mode disque, n'agit que sur un magasin de ce mode. Sans appel explicite, les suppressions en attente sont fusionnées dès qu'elles dépassent le quart des quads du magasin. |
+| EF-STO-12 Erreurs d'écriture | Réalisé | Exigence ajoutée après ces lots, avec les essais d'erreurs d'écriture du mode mémoire. Deux limites (document 4, § 4.4.6) : une transaction refusée dont l'enregistrement est resté entier dans un journal qui n'a pas pu être rétabli reparaît à la réouverture que le magasin exige alors ; les termes d'une transaction refusée partent avec l'écriture suivante, qui échoue aussi tant que la place manque pour eux. |
 | EF-SQ-17 `SERVICE` | Réalisé | Vers `http://` seulement, sur autorisation explicite (`allow_network`). |
 | EF-SQ-19 Graphe par défaut « union » | Non réalisé | |
 | EF-SQ-20 Garde-fous | Réalisé | Délai d'évaluation ; plafond de mémoire de travail par requête et par mise à jour, de l'analyse à l'évaluation, `SERVICE` et `LOAD` compris (document 4, § 4.5.9) ; bornes de taille des requêtes (document 3, § 3.4). L'annulation se fait par l'échéance ; il n'y a pas d'annulation à la demande. Le plafond est une estimation, étalonnée sur la mémoire réellement allouée ; il ne couvre ni les chargements hors SPARQL, ni les opérations de gestion de graphes (`COPY`, `MOVE`, `ADD`, `CLEAR GRAPH`, `DROP GRAPH`), ni les fusions de niveaux de l'index qu'une écriture peut déclencher. |

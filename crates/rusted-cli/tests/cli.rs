@@ -301,15 +301,15 @@ fn spawn_server(work: &Workspace, arguments: &[&str]) -> RunningServer {
 
 /// Comme [`spawn_server`] ; rend aussi ce que le serveur a écrit avant d'annoncer son adresse.
 fn spawn_server_with_banner(work: &Workspace, arguments: &[&str]) -> (RunningServer, Vec<String>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rusted"))
-        .args(["serve", "--bind", "127.0.0.1:0"])
-        .args(arguments)
-        .current_dir(&work.0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rusted"));
+    command.args(["serve", "--bind", "127.0.0.1:0"]).args(arguments);
+    await_server(work, command)
+}
+
+/// Lance `command`, qui exécute `rusted serve`, et attend que le serveur annonce son adresse.
+fn await_server(work: &Workspace, mut command: Command) -> (RunningServer, Vec<String>) {
+    let mut child =
+        command.current_dir(&work.0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut banner = Vec::new();
     let url = loop {
@@ -388,6 +388,113 @@ fn serving_over_http() {
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     assert_eq!(work.ok(&["dump", "--location", "store"]).lines().count(), 5);
+}
+
+/// Commande qui exécute `rusted` sous une taille de fichier limitée à `blocks` blocs — de
+/// 512 octets pour un interpréteur POSIX, de 1 024 pour d'autres. Le signal que le système
+/// envoie au dépassement est ignoré : l'écriture qui dépasse échoue alors par une erreur,
+/// comme sur un disque plein, après que le système en a écrit le début.
+#[cfg(target_os = "linux")]
+fn rusted_under_file_size_limit(blocks: u32) -> Command {
+    let script = format!("trap '' XFSZ; ulimit -c 0; ulimit -f {blocks} && exec \"$0\" \"$@\"");
+    let mut command = Command::new("sh");
+    command.args(["-c", &script, env!("CARGO_BIN_EXE_rusted")]);
+    command
+}
+
+/// De vraies erreurs d'écriture, en mode mémoire. Le serveur tourne sous une taille de
+/// fichier limitée : la mise à jour qui ferait dépasser cette taille au journal est
+/// refusée, et elle seule — le journal retrouve sa longueur, le magasin répond toujours,
+/// la mise à jour suivante est acquittée, et le magasin rouvert après un arrêt sans
+/// ménagement contient ce qui a été acquitté. De même pour un point de contrôle trop
+/// grand, que ce soit celui d'une transaction trop grosse pour le journal ou celui que
+/// demande `rusted checkpoint` : il échoue, ne laisse rien, et le suivant aboutit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_error_fails_the_write_alone() {
+    const COUNT: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }";
+    let work = Workspace::new();
+    work.ok(&["load", "--location", "store", "data.ttl"]);
+    // Fichiers du magasin, et taille de chacun.
+    let files = || -> Vec<(String, u64)> {
+        let mut files: Vec<(String, u64)> = std::fs::read_dir(work.0.join("store"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.metadata().unwrap().len()))
+            .collect();
+        files.sort();
+        files
+    };
+    // Mise à jour de `side`² triplets sur 2 × `side` termes : son enregistrement du journal
+    // pèse 24 octets par triplet, ses chaînes presque rien.
+    let product = |name: &str, side: usize| -> String {
+        let subjects: String = (0..side).map(|i| format!("<http://e/{name}{i}> ")).collect();
+        let objects: String = (0..side).map(|i| format!("{i} ")).collect();
+        format!("INSERT {{ ?a <http://e/{name}> ?b }} WHERE {{ VALUES ?a {{ {subjects}}} VALUES ?b {{ {objects}}} }}")
+    };
+
+    // Le journal : 128 Kio au plus (256 Kio si les blocs en font 1 024).
+    let mut command = rusted_under_file_size_limit(256);
+    command.args(["serve", "--bind", "127.0.0.1:0", "--location", "store"]);
+    let (mut server, _) = await_server(&work, command);
+    let post = |path: &str, media_type: &str, body: &str| {
+        let response = http_request(
+            "POST",
+            &format!("{}/{path}", server.url),
+            &[("Content-Type", media_type), ("Accept", "text/csv")],
+            Some(body.as_bytes()),
+        )
+        .unwrap();
+        (response.status, String::from_utf8_lossy(&response.body).into_owned())
+    };
+    let before = files();
+    // 22 500 triplets : un enregistrement de 540 ko, dont le système écrit le début.
+    let (status, message) = post("update", "application/sparql-update", &product("a", 150));
+    assert_eq!(status, 500, "{message}");
+    assert!(message.contains("erreur d'entrée-sortie"), "{message}");
+    assert_eq!(files(), before, "le journal n'a pas retrouvé sa longueur");
+    assert_eq!(post("sparql", "application/sparql-query", COUNT), (200, "n\r\n5\r\n".to_owned()));
+    // La mise à jour suivante est acquittée, et son enregistrement suit le dernier valide.
+    assert_eq!(post("update", "application/sparql-update", "INSERT DATA { <http://e/s> <http://e/p> 1 }").0, 204);
+    assert_eq!(post("sparql", "application/sparql-query", COUNT), (200, "n\r\n6\r\n".to_owned()));
+    // Une seconde fois : le refus ne tient pas à un état laissé par le premier.
+    assert_eq!(post("update", "application/sparql-update", &product("b", 150)).0, 500);
+    assert_eq!(post("update", "application/sparql-update", "INSERT DATA { <http://e/s> <http://e/p> 2 }").0, 204);
+    // 1 102 500 triplets, plus de 2²⁰ : la transaction ne passe pas par le journal, elle
+    // est validée par un point de contrôle — qui dépasse la limite, lui aussi. Son fichier
+    // inachevé ne reste pas : sur un disque plein, il tiendrait la place des écritures
+    // suivantes.
+    let before = files();
+    let (status, message) = post("update", "application/sparql-update", &product("d", 1050));
+    assert_eq!(status, 500, "{message}");
+    assert!(message.contains("erreur d'entrée-sortie"), "{message}");
+    assert_eq!(files(), before, "le point de contrôle refusé a laissé un fichier");
+    assert_eq!(post("update", "application/sparql-update", "INSERT DATA { <http://e/s> <http://e/p> 3 }").0, 204);
+    assert_eq!(post("sparql", "application/sparql-query", COUNT), (200, "n\r\n8\r\n".to_owned()));
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let count = || work.ok(&["query", "--location", "store", "--results-format", "csv", COUNT]);
+    assert_eq!(count(), "n\r\n8\r\n");
+
+    // Le point de contrôle : 3 600 triplets de plus, soit un fichier de 90 ko, sous une
+    // limite de 8 Kio (16 Kio si les blocs en font 1 024). Le journal, lui, est court.
+    work.ok(&["update", "--location", "store", &product("c", 60)]);
+    work.ok(&["checkpoint", "--location", "store"]);
+    work.ok(&["update", "--location", "store", "INSERT DATA { <http://e/s> <http://e/p> 4 }"]);
+    let before = files();
+    // Le point de contrôle en place, que le suivant égalera, dépasse la limite.
+    assert!(before.iter().any(|(name, size)| name == "checkpoint.bin" && *size > 64 << 10), "{before:?}");
+    let output =
+        rusted_under_file_size_limit(16).args(["checkpoint", "--location", "store"]).current_dir(&work.0).output().unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("erreur d'entrée-sortie"), "{message}");
+    // Ni fichier inachevé, ni fichier changé ; et le magasin s'ouvre comme avant.
+    assert_eq!(files(), before);
+    assert_eq!(count(), "n\r\n3609\r\n");
+    work.ok(&["checkpoint", "--location", "store"]);
+    assert_ne!(files(), before);
+    assert_eq!(count(), "n\r\n3609\r\n");
 }
 
 /// Lignes triées d'un export.
