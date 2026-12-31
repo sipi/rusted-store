@@ -1,8 +1,9 @@
 # Campagnes longues : ce qui n'est pas joué à chaque pull request.
 #
-#   reprise   la campagne aléatoire de reprise après incident du mode disque
-#             (transactions aléatoires, réouvertures, pannes d'écriture simulées) —
-#             le test que `cargo test` ignore par défaut ;
+#   reprise   les deux campagnes du stockage que `cargo test` ignore par défaut : la
+#             reprise après incident du mode disque (transactions aléatoires,
+#             réouvertures, pannes d'écriture simulées), et les pannes d'écriture du mode
+#             mémoire (tous les plans d'au plus quatre pannes, puis des pannes au hasard) ;
 #   justesse  rusted-store, dans ses deux modes de stockage, face à Oxigraph : mêmes
 #             données, mêmes requêtes et mêmes mises à jour — écrites ou tirées au
 #             hasard —, résultats comparés (volet « justesse » du banc, bench/README.md) ;
@@ -17,7 +18,8 @@
 #
 # Déclenchement : chaque lundi ; à la demande (onglet Actions, « Run workflow », où se
 # choisissent la graine et la conservation des pièces) ; sur les pull requests qui touchent
-# à ce fichier, à l'installation de Rust, au banc ou à l'inférence.
+# à ce fichier, à l'installation de Rust, au banc, à l'inférence ou au journal du mode
+# mémoire.
 #
 # Taille et graine de la comparaison. Sur une pull request : passe rapide (500 requêtes et
 # 150 mises à jour aléatoires), graine fixe — un échec doit y tenir au changement proposé.
@@ -58,6 +60,7 @@ on:
       - crates/rusted-store/tests/scenarios/inference.rs
       - crates/rusted-store/tests/scenarios/inference/**
       - crates/rusted-storage/src/journal.rs
+      - crates/rusted-storage/src/persist.rs
       - crates/rusted-storage/src/storage.rs
 
 permissions:
@@ -76,7 +79,7 @@ env:
 
 jobs:
   reprise:
-    name: Reprise après incident (campagne aléatoire, mode disque)
+    name: Reprise après incident et pannes d'écriture (campagnes du stockage)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -88,22 +91,24 @@ jobs:
       - name: Rust, à la version du projet
         uses: ./.github/actions/rust
 
-      # Un test ignoré renommé ou supprimé donnerait « 0 passed » et un code de sortie nul :
-      # la campagne doit avoir eu lieu.
-      - name: Campagne
+      # Un test ignoré renommé ou supprimé manquerait au décompte sans changer le code de
+      # sortie : les deux campagnes doivent avoir eu lieu.
+      - name: Campagnes
+        env:
+          ATTENDUES: 2
         run: |
           code=0
           cargo test -p rusted-storage --lib --locked -- --ignored 2>&1 | tee "$RUNNER_TEMP/reprise.txt" || code=$?
-          reussis="$(awk '/^test result:/ { ok += $4 } END { printf "%d", ok }' "$RUNNER_TEMP/reprise.txt")"
-          bilan="$(awk '/^test result:/ { printf "réussie : %d ; en échec : %d ; durée : %s", $4, $6, $NF }' "$RUNNER_TEMP/reprise.txt")"
-          if [ "$code" -eq 0 ] && [ "$reussis" -eq 0 ]; then
-            bilan="aucune campagne exécutée : le test ignoré de rusted-storage est introuvable"
+          reussies="$(awk '/^test result:/ { ok += $4 } END { printf "%d", ok }' "$RUNNER_TEMP/reprise.txt")"
+          bilan="$(awk '/^test result:/ { printf "réussies : %d ; en échec : %d ; durée : %s", $4, $6, $NF }' "$RUNNER_TEMP/reprise.txt")"
+          if [ "$code" -eq 0 ] && [ "$reussies" -ne "$ATTENDUES" ]; then
+            bilan="$reussies campagne(s) exécutée(s) sur $ATTENDUES : un test ignoré de rusted-storage est introuvable, ou de trop"
             code=1
           fi
           if [ "$code" -eq 0 ]; then
-            echo "::notice title=Reprise après incident::$bilan"
+            echo "::notice title=Campagnes du stockage::$bilan"
           else
-            echo "::error title=Reprise après incident::${bilan:-campagne non exécutée}"
+            echo "::error title=Campagnes du stockage::${bilan:-campagnes non exécutées}"
           fi
           exit "$code"
 
