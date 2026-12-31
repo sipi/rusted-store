@@ -21,15 +21,31 @@
 //! * **Reprise** — charger le point de contrôle, rejouer le journal de même numéro et
 //!   s'arrêter au premier enregistrement incomplet ou altéré : c'est la trace d'une
 //!   écriture interrompue, dont la transaction n'avait pas été acquittée.
+//! * **Erreurs d'écriture** — une écriture de fichier qui échoue (disque plein, support
+//!   défaillant) fait échouer la transaction ou le point de contrôle en cours, et eux
+//!   seuls : le journal est ramené à sa longueur d'avant, le fichier temporaire du
+//!   point de contrôle est supprimé, l'état publié ne change pas, et l'écriture
+//!   suivante a lieu comme si de rien n'était. Dans deux cas, le magasin refuse en
+//!   outre d'écrire jusqu'à sa réouverture : le journal n'a pas pu être ramené à sa
+//!   longueur ; ou un point de contrôle est en place sans que le journal qui le suit
+//!   ait pu être créé — la transaction qui a entraîné ce point de contrôle y figure, et
+//!   elle est acquittée. Les lectures continuent dans tous les cas. Le journal s'écrit
+//!   à la position que le magasin tient pour sa longueur, sans curseur à ramener.
+//!   Deux limites, que les essais montrent. Une transaction refusée dont
+//!   l'enregistrement, écrit en entier, n'a pas pu être retiré du journal est retrouvée
+//!   à la réouverture. Et les chaînes qu'une transaction refusée a ajoutées au
+//!   dictionnaire partent avec l'écriture suivante : il faut de la place pour elles
+//!   aussi.
 
 use crate::dict::{DictWriter, Dictionary};
+use crate::disk::io::write_all_at;
 use crate::id::{self, Id};
 use crate::journal::{self, JournalPosition, JournalState};
 use crate::lsm::Key;
 use crate::state::State;
 use crate::storage::{Change, CommitHook, JournalFiles, Storage, StorageError};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"RSTDCKPT";
@@ -466,11 +482,106 @@ pub(crate) fn check_change(change: &Change) -> Result<(), StorageError> {
     }
 }
 
+// ----- pannes d'écriture simulées ----------------------------------------------------
+
+/// Opération de fichier qui écrit le journal ou un point de contrôle. Chacune peut
+/// échouer, sur un disque plein ou un support défaillant ; les essais les font échouer
+/// tour à tour (voir [`Faults`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Operation {
+    /// Création d'un fichier de journal, à l'ouverture ou après un point de contrôle.
+    JournalCreate,
+    /// Écriture de l'en-tête de ce journal.
+    JournalHeader,
+    /// Synchronisation de ce journal, en-tête écrit.
+    JournalHeaderSync,
+    /// Écriture de l'enregistrement d'une transaction.
+    JournalWrite,
+    /// Synchronisation du journal après cet enregistrement.
+    JournalSync,
+    /// Retour du journal à sa dernière longueur valide.
+    JournalTruncate,
+    /// Création du fichier temporaire d'un point de contrôle.
+    CheckpointCreate,
+    /// Écriture dans ce fichier.
+    CheckpointWrite,
+    /// Synchronisation de ce fichier.
+    CheckpointSync,
+    /// Renommage de ce fichier, qui installe le point de contrôle.
+    CheckpointRename,
+}
+
+/// Point d'injection de pannes d'écriture.
+///
+/// Chaque opération de fichier qui écrit le journal ou un point de contrôle s'annonce
+/// ici avant d'avoir lieu. Hors des essais, le type est vide et l'annonce ne fait rien.
+/// Dans les essais de ce module, un plan partagé avec le magasin ([`open_with`]) désigne
+/// les opérations qui échouent.
+#[derive(Clone, Default)]
+pub(crate) struct Faults {
+    #[cfg(test)]
+    plan: std::sync::Arc<std::sync::Mutex<tests::Plan>>,
+}
+
+impl Faults {
+    /// Erreur si `operation` doit échouer.
+    #[inline(always)]
+    fn check(&self, _operation: Operation) -> io::Result<()> {
+        #[cfg(test)]
+        if self.plan.lock().unwrap_or_else(|e| e.into_inner()).refuses(_operation) {
+            return Err(io::Error::other(tests::SIMULATED));
+        }
+        Ok(())
+    }
+
+    /// Erreur si l'écriture `operation` de `bytes` doit échouer. Elle en laisse alors la
+    /// première moitié dans le fichier, par `write` : une écriture interrompue n'est pas
+    /// une écriture qui n'a pas eu lieu.
+    #[inline(always)]
+    fn interrupt(
+        &self,
+        operation: Operation,
+        bytes: &[u8],
+        write: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Err(error) = self.check(operation) {
+            write(&bytes[..bytes.len() / 2])?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 // ----- point de contrôle -------------------------------------------------------------
 
+/// Fichier d'un point de contrôle en cours d'écriture : chacune de ses écritures peut
+/// échouer (voir [`Faults`]).
+struct CheckpointFile<'a> {
+    file: File,
+    faults: &'a Faults,
+}
+
+impl Write for CheckpointFile<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.faults.interrupt(Operation::CheckpointWrite, buffer, |half| self.file.write_all(half))?;
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Écrit un point de contrôle ; renvoie sa somme de contrôle.
-fn write_checkpoint_file(path: &Path, sequence: u64, dictionary: &Dictionary, state: &State) -> io::Result<u32> {
-    let file = File::create(path)?;
+fn write_checkpoint_file(
+    path: &Path,
+    sequence: u64,
+    dictionary: &Dictionary,
+    state: &State,
+    faults: &Faults,
+) -> io::Result<u32> {
+    faults.check(Operation::CheckpointCreate)?;
+    let file = CheckpointFile { file: File::create(path)?, faults };
     let mut out = BufWriter::with_capacity(1 << 20, CrcWriter { inner: file, crc: !0 });
     out.write_all(CHECKPOINT_MAGIC)?;
     out.write_all(&FORMAT_VERSION.to_le_bytes())?;
@@ -495,7 +606,8 @@ fn write_checkpoint_file(path: &Path, sequence: u64, dictionary: &Dictionary, st
     let mut writer = out.into_inner().map_err(|e| e.into_error())?;
     let crc = !writer.crc;
     writer.inner.write_all(&crc.to_le_bytes())?;
-    writer.inner.sync_all()?;
+    faults.check(Operation::CheckpointSync)?;
+    writer.inner.file.sync_all()?;
     Ok(crc)
 }
 
@@ -607,6 +719,8 @@ struct Persistence {
     /// Verrou du répertoire, relâché à la fermeture du fichier.
     _lock: File,
     wal: File,
+    /// Longueur du journal, ses enregistrements valides compris et rien d'autre : c'est
+    /// là que s'écrit le suivant.
     wal_len: u64,
     sequence: u64,
     watermark: Watermark,
@@ -614,10 +728,13 @@ struct Persistence {
     /// [`crate::journal`]).
     seed: u64,
     digest: u64,
-    /// Après un point de contrôle dont le journal n'a pas pu être créé, le magasin
-    /// refuse d'écrire jusqu'à sa réouverture : ce qu'il écrirait encore irait dans
-    /// l'ancien journal, que la réouverture ignore.
+    /// Raison pour laquelle le magasin refuse d'écrire jusqu'à sa réouverture. Après un
+    /// point de contrôle dont le journal n'a pas pu être créé, ce qu'il écrirait encore
+    /// irait dans l'ancien journal, que la réouverture ignore. Après une écriture du
+    /// journal qui n'a pas pu être effacée, le fichier n'est plus celui que le magasin
+    /// croit avoir : seule la réouverture dira ce qu'il contient.
     poisoned: Option<String>,
+    faults: Faults,
 }
 
 fn sync_directory(directory: &Path) {
@@ -627,14 +744,18 @@ fn sync_directory(directory: &Path) {
     }
 }
 
-fn create_wal(directory: &Path, sequence: u64) -> io::Result<File> {
+fn create_wal(directory: &Path, sequence: u64, faults: &Faults) -> io::Result<File> {
+    faults.check(Operation::JournalCreate)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(directory.join(wal_name(sequence)))?;
-    file.write_all(&wal_header(sequence))?;
+    let header = wal_header(sequence);
+    faults.interrupt(Operation::JournalHeader, &header, |half| file.write_all(half))?;
+    file.write_all(&header)?;
+    faults.check(Operation::JournalHeaderSync)?;
     file.sync_all()?;
     sync_directory(directory);
     Ok(file)
@@ -652,13 +773,20 @@ impl Persistence {
         let crc = crc32(&record[8..]);
         record[..4].copy_from_slice(&length.to_le_bytes());
         record[4..8].copy_from_slice(&crc.to_le_bytes());
-        let written = self.wal.write_all(&record).and_then(|()| {
-            if self.options.sync { self.wal.sync_data() } else { Ok(()) }
-        });
+        let written = self.write_record(&record);
         if let Err(error) = written {
-            // Efface l'enregistrement partiel : la transaction n'est pas validée.
-            let _ = self.wal.set_len(self.wal_len);
-            let _ = self.wal.seek(SeekFrom::Start(self.wal_len));
+            // Efface l'enregistrement, partiel ou complet : la transaction n'est pas
+            // validée.
+            if self.erase_record().is_err() {
+                // Le journal garde ce qui vient d'y être écrit, sur un support qui a
+                // refusé deux opérations de suite. Le magasin cesse d'y écrire et le dit,
+                // comme le mode disque. C'est une précaution : l'écriture suivante,
+                // positionnée, recouvrirait ces octets. Elle a un prix : si c'est
+                // l'enregistrement entier qui est resté — écrit, mais non synchronisé —,
+                // la réouverture qu'elle exige le rejoue, et le magasin retrouve une
+                // transaction qu'il a refusée.
+                self.poisoned = Some(format!("le journal n'a pas pu être rétabli après une erreur d'écriture ({error})"));
+            }
             return Err(error.into());
         }
         self.wal_len += record.len() as u64;
@@ -667,18 +795,51 @@ impl Persistence {
         Ok(())
     }
 
+    /// Écrit `record` à la suite du dernier enregistrement valide du journal, et le
+    /// synchronise si le magasin le demande. L'écriture est positionnée : elle ne dépend
+    /// pas de ce qu'une écriture en échec a laissé derrière elle.
+    fn write_record(&mut self, record: &[u8]) -> io::Result<()> {
+        let (wal, offset) = (&self.wal, self.wal_len);
+        self.faults.interrupt(Operation::JournalWrite, record, |half| write_all_at(wal, half, offset))?;
+        write_all_at(wal, record, offset)?;
+        if self.options.sync {
+            self.faults.check(Operation::JournalSync)?;
+            self.wal.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Ramène le journal à sa dernière longueur valide.
+    fn erase_record(&mut self) -> io::Result<()> {
+        self.faults.check(Operation::JournalTruncate)?;
+        self.wal.set_len(self.wal_len)
+    }
+
     fn write_checkpoint(&mut self, dictionary: &Dictionary, state: &State) -> Result<(), StorageError> {
         let sequence = self.sequence + 1;
         let watermark = Watermark::of(dictionary);
         let temporary = self.directory.join(CHECKPOINT_TMP);
-        let crc = write_checkpoint_file(&temporary, sequence, dictionary, state)?;
-        fs::rename(&temporary, self.directory.join(CHECKPOINT_FILE))?;
+        let installed = write_checkpoint_file(&temporary, sequence, dictionary, state, &self.faults).and_then(|crc| {
+            self.faults.check(Operation::CheckpointRename)?;
+            fs::rename(&temporary, self.directory.join(CHECKPOINT_FILE))?;
+            Ok(crc)
+        });
+        let crc = match installed {
+            Ok(crc) => crc,
+            Err(error) => {
+                // L'ancien point de contrôle et son journal restent en vigueur. Le
+                // fichier inachevé ne sert à rien, et il occupe la place qui a peut-être
+                // manqué : il n'attend pas la réouverture pour disparaître.
+                let _ = fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        };
         sync_directory(&self.directory);
         // À partir d'ici le point de contrôle fait foi : il contient l'état `state`, et
         // l'ancien journal est caduc — ce qui y serait encore écrit serait perdu à la
         // réouverture. Les positions partent désormais du début du journal qui le suit,
         // d'un condensé qui désigne ce point de contrôle.
-        let created = create_wal(&self.directory, sequence);
+        let created = create_wal(&self.directory, sequence, &self.faults);
         let previous = std::mem::replace(&mut self.sequence, sequence);
         self.wal_len = WAL_HEADER_LEN;
         self.watermark = watermark;
@@ -780,6 +941,12 @@ pub fn is_memory_store(directory: &Path) -> bool {
 /// Ouvre (ou crée) un magasin persistant dans `directory` : restaure le dernier point
 /// de contrôle, rejoue le journal, puis journalise toute transaction validée.
 pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, StorageError> {
+    open_with(directory, options, Faults::default())
+}
+
+/// Comme [`open`] ; les écritures du magasin ouvert s'annoncent à `faults`, par où les
+/// essais les font échouer.
+pub(crate) fn open_with(directory: &Path, options: PersistOptions, faults: Faults) -> Result<Storage, StorageError> {
     fs::create_dir_all(directory)?;
     let lock = lock_directory(directory)?;
     if directory.join(crate::disk::manifest::FILE_NAME).exists() {
@@ -810,17 +977,17 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
             let (valid, digest) = replay_wal(&bytes, sequence, seed, &dictionary, &mut dict_writer, &mut state)?;
             drop(bytes);
             if valid == 0 {
-                (create_wal(directory, sequence)?, WAL_HEADER_LEN, seed)
+                (create_wal(directory, sequence, &faults)?, WAL_HEADER_LEN, seed)
             } else {
-                let mut file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
-                // Coupe la fin incomplète pour que les ajouts suivants se raccordent.
+                let file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+                // Coupe la fin incomplète : le journal ne garde que ce qui a été rejoué.
+                faults.check(Operation::JournalTruncate)?;
                 file.set_len(valid)?;
-                file.seek(SeekFrom::Start(valid))?;
                 (file, valid, digest)
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            (create_wal(directory, sequence)?, WAL_HEADER_LEN, seed)
+            (create_wal(directory, sequence, &faults)?, WAL_HEADER_LEN, seed)
         }
         Err(error) => return Err(error.into()),
     };
@@ -854,6 +1021,7 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
         seed,
         digest,
         poisoned: None,
+        faults,
     })));
     Ok(storage)
 }
@@ -862,8 +1030,11 @@ pub fn open(directory: &Path, options: PersistOptions) -> Result<Storage, Storag
 pub(crate) mod tests {
     use super::*;
     use crate::dict::BlankNodeMap;
+    use crate::journal::{JournalChanges, JournalPosition};
+    use crate::lsm::tests::Rng;
     use crate::state::{GraphSelector, QuadIds};
     use rusted_model::{BlankNode, Direction, Literal, NamedNode, Quad, Subject, Term, Triple};
+    use std::collections::{BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -873,11 +1044,24 @@ pub(crate) mod tests {
 
     impl TempDir {
         pub(crate) fn new(label: &str) -> Self {
+            let parent = std::env::temp_dir();
+            let _ = fs::create_dir_all(&parent);
+            Self::under(&parent, label).unwrap()
+        }
+
+        /// Comme [`TempDir::new`], dans un système de fichiers en mémoire quand il y en a
+        /// un (`/dev/shm`, sous Linux) : y synchroniser un fichier ne coûte rien. Pour les
+        /// campagnes qui ouvrent des milliers de magasins et n'attendent rien du support.
+        fn in_memory(label: &str) -> Self {
+            Self::under(Path::new("/dev/shm"), label).unwrap_or_else(|_| Self::new(label))
+        }
+
+        fn under(parent: &Path, label: &str) -> io::Result<Self> {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rusted-persist-{label}-{}-{unique}", std::process::id()));
+            let path = parent.join(format!("rusted-persist-{label}-{}-{unique}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            fs::create_dir(&path)?;
+            Ok(Self(path))
         }
     }
 
@@ -931,12 +1115,9 @@ pub(crate) mod tests {
         ]
     }
 
-    /// Contenu décodé d'un magasin, trié : indépendant des identifiants.
-    pub(crate) fn content(storage: &Storage) -> Vec<String> {
-        let snapshot = storage.snapshot();
-        let dictionary = snapshot.dictionary();
-        let mut lines: Vec<String> = snapshot
-            .state()
+    /// Contenu décodé d'un état, trié : indépendant des identifiants.
+    fn decoded(dictionary: &Dictionary, state: &State) -> Vec<String> {
+        let mut lines: Vec<String> = state
             .quads()
             .map(|[s, p, o, g]| {
                 format!(
@@ -948,9 +1129,17 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        for graph in snapshot.state().graph_names() {
+        for graph in state.graph_names() {
             lines.push(format!("graphe {:?}", dictionary.decode_graph(graph).unwrap()));
         }
+        lines.sort();
+        lines
+    }
+
+    /// Contenu décodé d'un magasin, trié : indépendant des identifiants.
+    pub(crate) fn content(storage: &Storage) -> Vec<String> {
+        let snapshot = storage.snapshot();
+        let lines = decoded(snapshot.dictionary(), snapshot.state());
         // Les permutations doivent rendre le même contenu que l'index principal.
         let state = snapshot.state();
         assert_eq!(state.scan(GraphSelector::Default, 0, 0, 0).count(), state.default_graph_len());
@@ -962,7 +1151,6 @@ pub(crate) mod tests {
                 assert_eq!(state.scan(GraphSelector::AnyNamed, s, p, o).filter(|q| q[3] == g).count(), 1);
             }
         }
-        lines.sort();
         lines
     }
 
@@ -1341,5 +1529,895 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 1);
         drop(storage);
         assert_eq!(content(&open(&dir.0, fast()).unwrap()), expected);
+    }
+
+    // ----- erreurs d'écriture ----------------------------------------------------------
+    //
+    // Le journal et les points de contrôle s'écrivent par dix opérations de fichier
+    // ([`Operation`]), dont chacune peut échouer. Les essais qui suivent les font échouer
+    // par le point d'injection [`Faults`], une par une puis ensemble, et vérifient ce que
+    // le magasin en dit, ce qu'il garde, et ce que la réouverture retrouve.
+
+    /// Message d'une panne simulée.
+    pub(crate) const SIMULATED: &str = "écriture refusée (panne simulée)";
+
+    /// Plan des pannes d'écriture d'un magasin : le sort de ses prochaines opérations de
+    /// fichier, et le relevé de celles qui ont eu lieu.
+    #[derive(Default)]
+    pub(crate) struct Plan {
+        /// Sort des prochaines opérations, dans l'ordre : vrai pour un échec.
+        script: VecDeque<bool>,
+        /// Opérations qui échouent chaque fois, le script épuisé.
+        always: Vec<Operation>,
+        /// Le script épuisé, une opération sur `.1` échoue, au hasard.
+        random: Option<(Rng, u64)>,
+        /// Opérations annoncées, dans l'ordre, et sort de chacune.
+        trace: Vec<(Operation, bool)>,
+    }
+
+    impl Plan {
+        pub(crate) fn refuses(&mut self, operation: Operation) -> bool {
+            let refused = match self.script.pop_front() {
+                Some(refused) => refused,
+                None => {
+                    self.always.contains(&operation)
+                        || self.random.as_mut().is_some_and(|(rng, one_in)| rng.below(*one_in) == 0)
+                }
+            };
+            self.trace.push((operation, refused));
+            refused
+        }
+    }
+
+    impl Faults {
+        fn plan(&self) -> std::sync::MutexGuard<'_, Plan> {
+            self.plan.lock().unwrap()
+        }
+
+        /// Fixe le sort des prochaines opérations ; les suivantes aboutissent.
+        fn scripted(script: &[bool]) -> Faults {
+            let faults = Faults::default();
+            faults.plan().script = script.iter().copied().collect();
+            faults
+        }
+
+        /// Fait échouer ces opérations, chaque fois qu'elles se présentent.
+        fn refuse(&self, operations: &[Operation]) {
+            self.plan().always = operations.to_vec();
+        }
+
+        /// Fait échouer une opération sur `one_in`, au hasard.
+        fn refuse_randomly(&self, seed: u64, one_in: u64) {
+            self.plan().random = Some((Rng(seed | 1), one_in));
+        }
+
+        /// Plus aucune panne.
+        fn calm(&self) {
+            let mut plan = self.plan();
+            plan.script.clear();
+            plan.always.clear();
+            plan.random = None;
+        }
+
+        /// Nombre d'opérations annoncées jusqu'ici.
+        fn mark(&self) -> usize {
+            self.plan().trace.len()
+        }
+
+        /// Opérations annoncées depuis `mark`, et sort de chacune.
+        fn since(&self, mark: usize) -> Vec<(Operation, bool)> {
+            self.plan().trace[mark..].to_vec()
+        }
+    }
+
+    /// Vrai pour les trois opérations qui créent un journal.
+    fn creates_journal(operation: Operation) -> bool {
+        matches!(operation, Operation::JournalCreate | Operation::JournalHeader | Operation::JournalHeaderSync)
+    }
+
+    /// Fichier et longueur du journal à la position `state`.
+    fn at(state: &JournalState) -> (u64, u64) {
+        (state.position.file, state.position.offset)
+    }
+
+    fn refused(trace: &[(Operation, bool)]) -> Vec<Operation> {
+        trace.iter().filter(|(_, refused)| *refused).map(|(operation, _)| *operation).collect()
+    }
+
+    /// Ce qu'un client a rencontré, d'un bout à l'autre d'un essai.
+    #[derive(Debug, Default)]
+    struct Seen {
+        /// Opérations refusées au moins une fois.
+        refused: BTreeSet<Operation>,
+        /// Écritures acquittées ; écritures refusées par une panne.
+        acknowledged: usize,
+        refused_writes: usize,
+        /// Points de contrôle demandés : écrits ; refusés par une panne, rien n'étant
+        /// installé.
+        checkpoints: usize,
+        refused_checkpoints: usize,
+        /// Points de contrôle en place sans leur journal : à la suite d'une écriture, qui
+        /// est acquittée ; à la suite d'une demande, qui échoue.
+        acknowledged_without_journal: usize,
+        requested_without_journal: usize,
+        /// Journaux qui n'ont pas pu être rétablis après une écriture refusée ; et parmi
+        /// eux, ceux qui gardaient l'enregistrement entier — la réouverture l'a rejoué.
+        unrestored: usize,
+        found_again: usize,
+        /// Écritures et points de contrôle refusés par un magasin à rouvrir.
+        turned_away: usize,
+        /// Ouvertures abouties ; ouvertures refusées par une panne.
+        openings: usize,
+        refused_openings: usize,
+        /// Opérations de fichier annoncées avant que les pannes cessent.
+        operations: usize,
+    }
+
+    impl Seen {
+        /// Le bilan, en clair.
+        fn summary(&self) -> String {
+            format!(
+                "{} écritures acquittées, {} refusées ; {} points de contrôle écrits, {} refusés ; \
+                 {} ouvertures, {} refusées ; {} points de contrôle en place sans leur journal ; \
+                 {} journaux non rétablis, dont {} gardaient une transaction refusée ; \
+                 {} demandes écartées par un magasin à rouvrir ; {} opérations de fichier",
+                self.acknowledged,
+                self.refused_writes,
+                self.checkpoints,
+                self.refused_checkpoints,
+                self.openings,
+                self.refused_openings,
+                self.acknowledged_without_journal + self.requested_without_journal,
+                self.unrestored,
+                self.found_again,
+                self.turned_away,
+                self.operations
+            )
+        }
+
+        fn add(&mut self, other: Seen) {
+            self.refused.extend(other.refused);
+            self.acknowledged += other.acknowledged;
+            self.refused_writes += other.refused_writes;
+            self.checkpoints += other.checkpoints;
+            self.refused_checkpoints += other.refused_checkpoints;
+            self.acknowledged_without_journal += other.acknowledged_without_journal;
+            self.requested_without_journal += other.requested_without_journal;
+            self.unrestored += other.unrestored;
+            self.found_again += other.found_again;
+            self.turned_away += other.turned_away;
+            self.openings += other.openings;
+            self.refused_openings += other.refused_openings;
+            self.operations += other.operations;
+        }
+    }
+
+    /// Un client du magasin face aux pannes d'écriture. Il écrit, demande des points de
+    /// contrôle, rouvre ; il tient le compte de ce qui lui a été acquitté, et vérifie à
+    /// chaque pas que le magasin dit des pannes rencontrées ce qu'il doit en dire, qu'il
+    /// montre ce qui a été acquitté, et que ses fichiers sont ceux qu'ils doivent être.
+    struct Client {
+        /// Ce qui désigne l'essai dans un message d'échec.
+        label: String,
+        dir: TempDir,
+        options: PersistOptions,
+        faults: Faults,
+        storage: Option<Storage>,
+        blank_nodes: BlankNodeMap,
+        /// Tirage du contenu des transactions.
+        rng: Rng,
+        next_quad: usize,
+        /// Contenu acquitté, et numéros de ses quads.
+        content: Vec<String>,
+        present: BTreeSet<usize>,
+        /// Vrai si le magasin doit refuser d'écrire jusqu'à sa réouverture.
+        must_reopen: bool,
+        /// Position que la réouverture doit retrouver, quand elle est connue.
+        position: Option<JournalPosition>,
+        /// Position publiée qu'un point de contrôle demandé, en place sans son journal, a
+        /// rendue caduque.
+        stale: Option<JournalPosition>,
+        /// Transaction refusée dont l'enregistrement est resté entier dans le journal :
+        /// le contenu qu'elle aurait publié, et ses quads.
+        written_anyway: Option<(Vec<String>, BTreeSet<usize>)>,
+        seen: Seen,
+    }
+
+    impl Client {
+        fn new(label: String, options: PersistOptions, faults: Faults) -> Client {
+            let mut client = Client {
+                label,
+                dir: TempDir::in_memory("pannes"),
+                options,
+                faults,
+                storage: None,
+                blank_nodes: BlankNodeMap::default(),
+                rng: Rng(0x5EED_1234),
+                next_quad: 0,
+                content: Vec::new(),
+                present: BTreeSet::new(),
+                must_reopen: false,
+                position: None,
+                stale: None,
+                written_anyway: None,
+                seen: Seen::default(),
+            };
+            client.open();
+            client
+        }
+
+        fn storage(&self) -> &Storage {
+            self.storage.as_ref().expect("magasin ouvert")
+        }
+
+        /// Ouvre le magasin, autant de fois qu'il le faut : une ouverture qui rencontre une
+        /// panne échoue, et ne laisse rien qui gêne la suivante. Le magasin ouvert contient
+        /// ce qui a été acquitté, à la position où il a été laissé.
+        fn open(&mut self) {
+            let label = &self.label;
+            let mut attempts = 0;
+            let storage = loop {
+                let mark = self.faults.mark();
+                let outcome = open_with(&self.dir.0, self.options, self.faults.clone());
+                let refused = refused(&self.faults.since(mark));
+                self.seen.refused.extend(&refused);
+                match outcome {
+                    Ok(storage) => {
+                        assert!(refused.is_empty(), "{label} : ouverture aboutie malgré {refused:?}");
+                        break storage;
+                    }
+                    Err(error) => {
+                        assert!(!refused.is_empty(), "{label} : ouverture refusée sans panne : {error}");
+                        assert!(error.to_string().contains(SIMULATED), "{label} : {error}");
+                        self.seen.refused_openings += 1;
+                        attempts += 1;
+                        assert!(attempts < 500, "{label} : le magasin ne s'ouvre plus");
+                    }
+                }
+            };
+            self.seen.openings += 1;
+            let journal = storage.snapshot().journal().expect("magasin durable");
+            if let Some((content, present)) = self.written_anyway.take() {
+                // L'enregistrement de la transaction refusée était entier dans le journal,
+                // et rien n'avait pu l'en retirer : la réouverture l'a rejoué. C'est pour
+                // cela que le magasin exigeait d'être rouvert.
+                self.content = content;
+                self.present = present;
+                self.seen.found_again += 1;
+            }
+            assert_eq!(content(&storage), self.content, "{label} : contenu à l'ouverture");
+            if let Some(position) = self.position {
+                assert_eq!(journal.position, position, "{label} : position à l'ouverture");
+            }
+            if let Some(stale) = self.stale.take() {
+                // La position que le magasin publiait encore ne désigne plus rien.
+                assert!(!journal.covers(&stale), "{label} : {stale:?} reconnue par {journal:?}");
+                assert_eq!(storage.journal_changes(&stale, &journal, usize::MAX), JournalChanges::Lost, "{label}");
+            }
+            self.position = Some(journal.position);
+            self.must_reopen = false;
+            self.blank_nodes = BlankNodeMap::default();
+            self.storage = Some(storage);
+            self.check_files();
+        }
+
+        fn reopen(&mut self) {
+            self.storage = None;
+            self.open();
+        }
+
+        /// Les fichiers d'un magasin qui n'attend pas sa réouverture : son verrou, son
+        /// journal, long de ce que dit sa position, et le point de contrôle que ce journal
+        /// complète. Ni fichier temporaire, ni journal d'un autre numéro.
+        fn check_files(&self) {
+            let label = &self.label;
+            assert!(!self.dir.0.join(CHECKPOINT_TMP).exists(), "{label} : fichier temporaire laissé");
+            if self.must_reopen {
+                return;
+            }
+            let position = self.storage().snapshot().journal().unwrap().position;
+            let mut names: Vec<String> = fs::read_dir(&self.dir.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let mut expected = vec![LOCK_FILE.to_owned(), wal_name(position.file)];
+            if position.file > 0 {
+                expected.insert(1, CHECKPOINT_FILE.to_owned());
+            }
+            assert_eq!(names, expected, "{label} : fichiers du répertoire");
+            let length = fs::metadata(self.dir.0.join(wal_name(position.file))).unwrap().len();
+            assert_eq!(length, position.offset, "{label} : longueur du journal");
+        }
+
+        /// Ce que le magasin doit montrer après chaque pas : ce qui a été acquitté. Et ce
+        /// que ses fichiers doivent en dire au même instant.
+        fn check_content(&self) {
+            assert_eq!(content(self.storage()), self.content, "{} : contenu", self.label);
+            self.check_files();
+            self.check_crash();
+        }
+
+        /// Ce qu'un arrêt du processus laisserait maintenant : les fichiers, copiés puis
+        /// ouverts ailleurs, rendent ce qui a été acquitté, à la même position — plus la
+        /// transaction refusée dont l'enregistrement n'a pas pu être retiré du journal,
+        /// s'il y en a une.
+        fn check_crash(&self) {
+            let label = &self.label;
+            let copy = TempDir::in_memory("arret");
+            copy_directory(&self.dir.0, &copy.0);
+            let storage = open(&copy.0, self.options)
+                .unwrap_or_else(|error| panic!("{label} : fichiers illisibles : {error}"));
+            let expected = self.written_anyway.as_ref().map_or(&self.content, |(content, _)| content);
+            assert_eq!(&content(&storage), expected, "{label} : contenu des fichiers");
+            if let Some(position) = self.position {
+                assert_eq!(storage.snapshot().journal().unwrap().position, position, "{label} : position des fichiers");
+            }
+        }
+
+        /// Écrit une transaction — ou l'abandonne, si `rollback`. Selon les pannes qu'elle
+        /// rencontre, elle est acquittée ou refusée, et le magasin exige ou non d'être
+        /// rouvert.
+        fn write(&mut self, rollback: bool) {
+            let label = self.label.clone();
+            let storage = self.storage.as_ref().expect("magasin ouvert");
+            let before = storage.snapshot().journal().unwrap();
+            let mark = self.faults.mark();
+            let mut present = self.present.clone();
+            let mut tx = storage.transaction();
+            for _ in 0..1 + self.rng.below(3) {
+                let ids = encode(&mut tx, &quad(self.next_quad), &mut self.blank_nodes);
+                tx.insert(ids);
+                present.insert(self.next_quad);
+                self.next_quad += 1;
+            }
+            // Un quad de sujet anonyme ne se désigne plus après une réouverture.
+            let removable: Vec<usize> = present.iter().copied().filter(|n| n % 5 != 0).collect();
+            if removable.len() > 3 && self.rng.below(3) == 0 {
+                let n = removable[self.rng.below(removable.len() as u64) as usize];
+                let ids = encode(&mut tx, &quad(n), &mut self.blank_nodes);
+                tx.remove(ids);
+                present.remove(&n);
+            }
+            if self.rng.below(4) == 0 {
+                let graph = tx.interner().iri("http://example.org/vide");
+                if !tx.create_graph(graph) {
+                    tx.drop_graph(graph);
+                }
+            }
+            if rollback {
+                // Les chaînes et les nœuds anonymes de la transaction restent dans le
+                // dictionnaire : le prochain enregistrement du journal les portera.
+                tx.rollback();
+                assert!(self.faults.since(mark).is_empty(), "{label} : un abandon n'écrit rien");
+                self.check_content();
+                return;
+            }
+            let dictionary = tx.dictionary();
+            let planned = decoded(dictionary, tx.state());
+            let quads = planned.iter().filter(|line| !line.starts_with("graphe ")).count();
+            assert_eq!(quads, present.len(), "{label} : quads de la transaction");
+
+            let outcome = tx.commit();
+            let trace = self.faults.since(mark);
+            let refused = refused(&trace);
+            self.seen.refused.extend(&refused);
+            let checkpointed = trace.first().is_some_and(|(operation, _)| *operation == Operation::CheckpointCreate);
+            let after = storage.snapshot().journal().unwrap();
+            let acknowledged = if self.must_reopen {
+                // Le magasin attend sa réouverture : il refuse, sans rien tenter.
+                let message = outcome.expect_err(&label).to_string();
+                assert!(message.contains("rouvert") && trace.is_empty(), "{label} : {message} {trace:?}");
+                self.seen.turned_away += 1;
+                false
+            } else if refused.is_empty() {
+                outcome.unwrap_or_else(|error| panic!("{label} : écriture refusée sans panne : {error}"));
+                true
+            } else if checkpointed && creates_journal(refused[0]) {
+                // Le point de contrôle est en place, et il contient la transaction : elle
+                // est acquittée. Sans journal où écrire la suite, le magasin n'écrira plus.
+                outcome.unwrap_or_else(|error| panic!("{label} : transaction du point de contrôle refusée : {error}"));
+                self.must_reopen = true;
+                self.seen.acknowledged_without_journal += 1;
+                true
+            } else {
+                let message = outcome.expect_err(&label).to_string();
+                assert!(message.contains(SIMULATED), "{label} : {message}");
+                self.seen.refused_writes += 1;
+                if refused.contains(&Operation::JournalTruncate) {
+                    // Le journal n'a pas retrouvé sa longueur.
+                    self.must_reopen = true;
+                    self.seen.unrestored += 1;
+                    if refused == [Operation::JournalSync, Operation::JournalTruncate] {
+                        self.written_anyway = Some((planned.clone(), present.clone()));
+                        self.position = None;
+                    }
+                }
+                false
+            };
+            if acknowledged {
+                self.seen.acknowledged += 1;
+                self.content = planned;
+                self.present = present;
+                self.position = Some(after.position);
+                if checkpointed {
+                    // Le point de contrôle rend caduc le journal qu'il remplace.
+                    assert_eq!(at(&after), (before.position.file + 1, WAL_HEADER_LEN), "{label}");
+                    assert!(!after.covers(&before.position), "{label}");
+                } else {
+                    // Le journal porte un enregistrement de plus, et rien d'autre.
+                    assert_eq!(after.position.file, before.position.file, "{label}");
+                    assert!(after.position.offset > before.position.offset, "{label}");
+                    let changes = storage.journal_changes(&before.position, &after, usize::MAX);
+                    let one = matches!(&changes, JournalChanges::Changes(changes) if changes.len() == 1);
+                    assert!(one, "{label} : {changes:?}");
+                }
+            } else {
+                assert_eq!(after, before, "{label} : position après un refus");
+            }
+            self.check_content();
+        }
+
+        /// Demande un point de contrôle.
+        fn checkpoint(&mut self) {
+            let label = self.label.clone();
+            let storage = self.storage.as_ref().expect("magasin ouvert");
+            let before = storage.snapshot().journal().unwrap();
+            let mark = self.faults.mark();
+            let outcome = storage.checkpoint();
+            let trace = self.faults.since(mark);
+            let refused = refused(&trace);
+            self.seen.refused.extend(&refused);
+            let after = storage.snapshot().journal().unwrap();
+            if self.must_reopen {
+                let message = outcome.expect_err(&label).to_string();
+                assert!(message.contains("rouvert") && trace.is_empty(), "{label} : {message} {trace:?}");
+                assert_eq!(after, before, "{label}");
+                self.seen.turned_away += 1;
+            } else if refused.is_empty() {
+                assert!(outcome.unwrap_or_else(|error| panic!("{label} : point de contrôle refusé sans panne : {error}")));
+                assert_eq!(at(&after), (before.position.file + 1, WAL_HEADER_LEN), "{label}");
+                assert!(!after.covers(&before.position), "{label}");
+                self.position = Some(after.position);
+                self.seen.checkpoints += 1;
+            } else {
+                let message = outcome.expect_err(&label).to_string();
+                assert!(message.contains(SIMULATED), "{label} : {message}");
+                // La position publiée est celle d'avant, que le point de contrôle soit en
+                // place ou non.
+                assert_eq!(after, before, "{label}");
+                if creates_journal(refused[0]) {
+                    // Il est en place, sans son journal : la demande échoue pour dire que
+                    // le magasin n'écrira plus. La réouverture partira de lui, et la
+                    // position publiée ne désignera plus rien.
+                    self.must_reopen = true;
+                    self.stale = Some(before.position);
+                    self.position = None;
+                    self.seen.requested_without_journal += 1;
+                } else {
+                    self.seen.refused_checkpoints += 1;
+                }
+            }
+            self.check_content();
+        }
+
+        /// Fin de l'essai : les pannes cessent ; le magasin rouvert contient ce qui a été
+        /// acquitté, écrit de nouveau, et le garde.
+        fn finish(mut self) -> Seen {
+            self.faults.calm();
+            self.seen.operations = self.faults.mark();
+            self.reopen();
+            let acknowledged = self.seen.acknowledged;
+            self.write(false);
+            self.checkpoint();
+            self.write(false);
+            assert_eq!(self.seen.acknowledged, acknowledged + 2, "{} : écritures après les pannes", self.label);
+            self.reopen();
+            self.seen
+        }
+    }
+
+    /// Un pas d'un essai dirigé.
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Write,
+        Rollback,
+        Checkpoint,
+        Reopen,
+    }
+
+    /// Joue `steps` sous le plan `faults`. Un magasin qui exige d'être rouvert l'est au
+    /// pas suivant, après s'être vu demander une écriture de plus.
+    fn play(label: String, options: PersistOptions, faults: &Faults, steps: &[Step]) -> Seen {
+        let mut client = Client::new(label, options, faults.clone());
+        for step in steps {
+            if client.must_reopen {
+                client.write(false);
+                client.reopen();
+            }
+            match step {
+                Step::Write => client.write(false),
+                Step::Rollback => client.write(true),
+                Step::Checkpoint => client.checkpoint(),
+                Step::Reopen => client.reopen(),
+            }
+        }
+        client.finish()
+    }
+
+    /// Joue `steps` sous tous les plans de pannes d'au plus `depth` échecs : chaque
+    /// opération de fichier rencontrée échoue à son tour, seule, puis avec chacune de
+    /// celles qui la suivent, et ainsi de suite. Renvoie le nombre de plans joués.
+    fn explore(options: PersistOptions, steps: &[Step], depth: usize, seen: &mut Seen) -> usize {
+        let mut plans = vec![Vec::new()];
+        let mut played = 0;
+        while let Some(script) = plans.pop() {
+            let faults = Faults::scripted(&script);
+            let run = play(format!("plan {script:?}, sync {}", options.sync), options, &faults, steps);
+            played += 1;
+            // Le sort de chaque opération a été celui du plan, jusqu'à ce que les pannes
+            // cessent : le déroulement d'un essai ne dépend que de son plan.
+            let trace = &faults.since(0)[..run.operations];
+            assert!(trace.len() >= script.len(), "plan {script:?} : {} opérations", trace.len());
+            for (index, (_, refused)) in trace.iter().enumerate() {
+                assert_eq!(*refused, script.get(index).copied().unwrap_or(false), "plan {script:?}, opération {index}");
+            }
+            seen.add(run);
+            if script.iter().filter(|refused| **refused).count() < depth {
+                for index in script.len()..trace.len() {
+                    let mut next = script.clone();
+                    next.resize(index, false);
+                    next.push(true);
+                    plans.push(next);
+                }
+            }
+        }
+        played
+    }
+
+    const ALL_OPERATIONS: [Operation; 10] = [
+        Operation::JournalCreate,
+        Operation::JournalHeader,
+        Operation::JournalHeaderSync,
+        Operation::JournalWrite,
+        Operation::JournalSync,
+        Operation::JournalTruncate,
+        Operation::CheckpointCreate,
+        Operation::CheckpointWrite,
+        Operation::CheckpointSync,
+        Operation::CheckpointRename,
+    ];
+
+    /// Les pas de l'essai dirigé : chaque sorte d'écriture au moins une fois, de part et
+    /// d'autre d'un point de contrôle entraîné par la taille du journal — 400 octets : le
+    /// troisième ou le quatrième pas en écrit un —, d'un point de contrôle demandé et
+    /// d'une réouverture.
+    const STEPS: [Step; 9] = {
+        use Step::*;
+        [Write, Write, Write, Rollback, Write, Checkpoint, Write, Reopen, Write]
+    };
+
+    /// Joue [`STEPS`] sous tous les plans d'au plus `depth` pannes, avec et sans
+    /// synchronisation du journal. Renvoie le nombre de plans joués.
+    fn explore_steps(depth: usize, seen: &mut Seen) -> usize {
+        let mut played = 0;
+        for sync in [false, true] {
+            played += explore(PersistOptions { sync, checkpoint_wal_bytes: 400 }, &STEPS, depth, seen);
+        }
+        played
+    }
+
+    /// Chaque opération a échoué, et chaque suite d'une panne s'est présentée.
+    fn check_coverage(seen: &Seen) {
+        assert_eq!(seen.refused.iter().copied().collect::<Vec<_>>(), ALL_OPERATIONS, "opérations refusées");
+        assert!(seen.refused_writes > 0 && seen.refused_checkpoints > 0 && seen.refused_openings > 0, "{seen:?}");
+        assert!(seen.acknowledged_without_journal > 0 && seen.requested_without_journal > 0, "{seen:?}");
+        assert!(seen.unrestored > 0 && seen.found_again > 0 && seen.turned_away > 0, "{seen:?}");
+    }
+
+    #[test]
+    fn every_write_fault_leaves_what_was_acknowledged() {
+        let mut seen = Seen::default();
+        let played = explore_steps(2, &mut seen);
+        println!("{played} plans d'au plus deux pannes : {}", seen.summary());
+        check_coverage(&seen);
+    }
+
+    /// Un client sous des pannes tirées au hasard, pour chaque graine de `seeds` : `steps`
+    /// pas — écritures, abandons, points de contrôle, réouvertures — pendant lesquels les
+    /// pannes vont et viennent.
+    fn random_faults(seeds: std::ops::RangeInclusive<u64>, steps: usize) -> Seen {
+        let mut seen = Seen::default();
+        for seed in seeds {
+            let sync = seed % 2 == 0;
+            let options = PersistOptions { sync, checkpoint_wal_bytes: 300 + 100 * (seed % 5) };
+            let faults = Faults::default();
+            let mut client = Client::new(format!("graine {seed}"), options, faults.clone());
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut turned_away = 0;
+            for step in 0..steps {
+                client.label = format!("graine {seed}, pas {step}");
+                // Les pannes vont et viennent : aucune, puis une opération sur deux, sur
+                // quatre ou sur huit.
+                if rng.below(6) == 0 {
+                    match rng.below(4) {
+                        0 => faults.calm(),
+                        rate => faults.refuse_randomly(rng.next(), 1 << rate),
+                    }
+                }
+                // Un magasin à rouvrir reste lisible ; il est rouvert après quelques refus.
+                if client.must_reopen {
+                    turned_away += 1;
+                }
+                match rng.below(12) {
+                    _ if turned_away > 2 => {
+                        turned_away = 0;
+                        client.reopen();
+                    }
+                    0..=6 => client.write(false),
+                    7 => client.write(true),
+                    8 | 9 => client.checkpoint(),
+                    _ => {
+                        turned_away = 0;
+                        client.reopen();
+                    }
+                }
+            }
+            seen.add(client.finish());
+        }
+        seen
+    }
+
+    #[test]
+    fn random_write_faults_leave_what_was_acknowledged() {
+        let seen = random_faults(1..=24, 120);
+        println!("pannes au hasard, 24 graines : {}", seen.summary());
+        check_coverage(&seen);
+        assert!(seen.acknowledged > 500 && seen.refused_writes > 100 && seen.checkpoints > 50, "{seen:?}");
+        assert!(seen.refused_checkpoints > 20 && seen.refused_openings > 20 && seen.turned_away > 20, "{seen:?}");
+    }
+
+    /// Campagne longue, hors de la suite ordinaire :
+    /// `cargo test -p rusted-storage --lib write_faults_campaign -- --ignored`. Les mêmes
+    /// essais, plus loin : quatre pannes par plan au lieu de deux, et 600 graines au lieu
+    /// de 24.
+    #[test]
+    #[ignore = "campagne longue"]
+    fn write_faults_campaign() {
+        let mut seen = Seen::default();
+        let played = explore_steps(4, &mut seen);
+        println!("{played} plans d'au plus quatre pannes : {}", seen.summary());
+        check_coverage(&seen);
+        let seen = random_faults(100..=699, 120);
+        println!("pannes au hasard, 600 graines : {}", seen.summary());
+        check_coverage(&seen);
+    }
+
+    /// Écrit le quad de numéro `n` dans une transaction à lui.
+    fn write_quad(storage: &Storage, n: usize) -> Result<(), StorageError> {
+        let mut tx = storage.transaction();
+        let ids = encode(&mut tx, &quad(n), &mut BlankNodeMap::default());
+        tx.insert(ids);
+        tx.commit()
+    }
+
+    #[test]
+    fn a_refused_journal_write_leaves_the_journal_as_it_was() {
+        // L'écriture de l'enregistrement s'interrompt à mi-chemin ; ou bien il est écrit
+        // en entier, et c'est sa synchronisation qui échoue.
+        for operation in [Operation::JournalWrite, Operation::JournalSync] {
+            let dir = TempDir::new("journal-refuse");
+            let faults = Faults::default();
+            let options = PersistOptions { sync: true, ..PersistOptions::default() };
+            let storage = open_with(&dir.0, options, faults.clone()).unwrap();
+            let states = run_transactions(&storage, 3);
+            let journal = dir.0.join(wal_name(0));
+            let before = fs::read(&journal).unwrap();
+            let position = storage.snapshot().journal().unwrap();
+
+            faults.refuse(&[operation]);
+            let message = write_quad(&storage, 40).unwrap_err().to_string();
+            assert!(message.contains(SIMULATED), "{message}");
+            assert_eq!(refused(&faults.since(0)), [operation]);
+            // Le journal est celui d'avant, octet pour octet ; l'état publié aussi.
+            assert_eq!(fs::read(&journal).unwrap(), before, "{operation:?}");
+            assert_eq!(&content(&storage), states.last().unwrap());
+            assert_eq!(storage.snapshot().journal().unwrap(), position);
+
+            // La transaction suivante prend dans le journal la place de celle qui a échoué.
+            faults.calm();
+            write_quad(&storage, 41).unwrap();
+            let after = content(&storage);
+            assert_eq!(after.len(), states.last().unwrap().len() + 1);
+            let changes = storage.journal_changes(&position.position, &storage.snapshot().journal().unwrap(), usize::MAX);
+            assert!(matches!(&changes, JournalChanges::Changes(changes) if changes.len() == 1), "{changes:?}");
+            drop(storage);
+            assert_eq!(content(&open(&dir.0, options).unwrap()), after, "{operation:?}");
+        }
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_restored_stops_writes_until_reopening() {
+        let dir = TempDir::new("journal-non-retabli");
+        let faults = Faults::default();
+        let storage = open_with(&dir.0, fast(), faults.clone()).unwrap();
+        let states = run_transactions(&storage, 3);
+        let position = storage.snapshot().journal().unwrap();
+
+        // L'enregistrement s'interrompt à mi-chemin, et le journal ne se laisse pas
+        // ramener à sa longueur : il garde ce début d'enregistrement.
+        faults.refuse(&[Operation::JournalWrite, Operation::JournalTruncate]);
+        let message = write_quad(&storage, 40).unwrap_err().to_string();
+        assert!(message.contains(SIMULATED), "{message}");
+        assert_eq!(refused(&faults.since(0)), [Operation::JournalWrite, Operation::JournalTruncate]);
+        assert!(fs::metadata(dir.0.join(wal_name(0))).unwrap().len() > position.position.offset);
+        faults.calm();
+        // Le fichier n'est plus celui que le magasin croit avoir : il refuse d'écrire, sans
+        // rien tenter, et reste lisible.
+        let mark = faults.mark();
+        for n in [41, 42] {
+            let message = write_quad(&storage, n).unwrap_err().to_string();
+            assert!(message.contains("rouvert") && message.contains("rétabli"), "{message}");
+        }
+        let message = storage.checkpoint().unwrap_err().to_string();
+        assert!(message.contains("rouvert"), "{message}");
+        assert!(faults.since(mark).is_empty(), "un magasin à rouvrir ne tente aucune écriture");
+        assert_eq!(&content(&storage), states.last().unwrap());
+        assert_eq!(storage.snapshot().journal().unwrap(), position);
+        drop(storage);
+
+        // La réouverture écarte le début d'enregistrement, et le magasin écrit de nouveau.
+        let storage = open(&dir.0, fast()).unwrap();
+        assert_eq!(&content(&storage), states.last().unwrap());
+        assert_eq!(storage.snapshot().journal().unwrap(), position);
+        assert_eq!(fs::metadata(dir.0.join(wal_name(0))).unwrap().len(), position.position.offset);
+        write_quad(&storage, 43).unwrap();
+        let after = content(&storage);
+        drop(storage);
+        assert_eq!(content(&open(&dir.0, fast()).unwrap()), after);
+    }
+
+    /// La limite de ce qui précède : un enregistrement écrit en entier, dont la
+    /// synchronisation échoue, et que le journal ne se laisse pas retirer. La transaction
+    /// est refusée, et la réouverture la retrouve. Le magasin l'a signalé à sa façon : en
+    /// exigeant d'être rouvert.
+    #[test]
+    fn a_refused_transaction_whose_record_could_not_be_erased_comes_back() {
+        let dir = TempDir::new("journal-entier");
+        let faults = Faults::default();
+        let options = PersistOptions { sync: true, ..PersistOptions::default() };
+        let storage = open_with(&dir.0, options, faults.clone()).unwrap();
+        let states = run_transactions(&storage, 3);
+        faults.refuse(&[Operation::JournalSync, Operation::JournalTruncate]);
+        let message = write_quad(&storage, 41).unwrap_err().to_string();
+        assert!(message.contains(SIMULATED), "{message}");
+        faults.calm();
+        assert_eq!(&content(&storage), states.last().unwrap());
+        let message = write_quad(&storage, 42).unwrap_err().to_string();
+        assert!(message.contains("rouvert"), "{message}");
+        drop(storage);
+
+        let storage = open(&dir.0, options).unwrap();
+        let reopened = content(&storage);
+        assert_eq!(reopened.len(), states.last().unwrap().len() + 1);
+        assert!(states.last().unwrap().iter().all(|line| reopened.contains(line)));
+        // C'est bien la transaction refusée : la réécrire ne change rien.
+        write_quad(&storage, 41).unwrap();
+        assert_eq!(content(&storage), reopened);
+    }
+
+    /// Ce qui suit une transaction refusée, avant l'écriture suivante.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Nothing,
+        Checkpoint,
+        Reopening,
+    }
+
+    /// Les chaînes d'une transaction refusée restent dans le dictionnaire, comme celles
+    /// d'une transaction abandonnée, et partent avec l'écriture suivante : dans son
+    /// enregistrement du journal, ou dans un point de contrôle — qui en décharge alors le
+    /// journal. Si c'est la place qui a manqué, il en faut donc ensuite pour elles aussi.
+    /// Seule la réouverture les oublie : elles n'ont été écrites nulle part.
+    #[test]
+    fn the_strings_of_a_refused_transaction_leave_with_the_next_write() {
+        const LONG: u64 = 4096;
+        for then in [Then::Nothing, Then::Checkpoint, Then::Reopening] {
+            let dir = TempDir::new("chaines");
+            let faults = Faults::default();
+            let mut storage = open_with(&dir.0, fast(), faults.clone()).unwrap();
+            run_transactions(&storage, 3);
+            let before = content(&storage);
+            // La transaction refusée : un quad dont l'objet est un IRI de 4 Kio.
+            faults.refuse(&[Operation::JournalWrite]);
+            let mut tx = storage.transaction();
+            let mut ids = encode(&mut tx, &quad(1), &mut BlankNodeMap::default());
+            ids[2] = tx.interner().iri(&format!("http://example.org/{}", "x".repeat(LONG as usize)));
+            tx.insert(ids);
+            assert!(tx.commit().unwrap_err().to_string().contains(SIMULATED));
+            faults.calm();
+            let mut sequence = 0;
+            match then {
+                Then::Nothing => {}
+                Then::Checkpoint => {
+                    assert!(storage.checkpoint().unwrap());
+                    assert!(fs::metadata(dir.0.join(CHECKPOINT_FILE)).unwrap().len() > LONG);
+                    sequence = 1;
+                }
+                Then::Reopening => {
+                    drop(storage);
+                    storage = open(&dir.0, fast()).unwrap();
+                    assert_eq!(content(&storage), before);
+                }
+            }
+            // La transaction suivante n'apporte aucun terme : elle retire un quad.
+            let journal = dir.0.join(wal_name(sequence));
+            let length = fs::metadata(&journal).unwrap().len();
+            let mut tx = storage.transaction();
+            let ids = encode(&mut tx, &quad(1), &mut BlankNodeMap::default());
+            tx.remove(ids);
+            tx.commit().unwrap();
+            let record = fs::metadata(&journal).unwrap().len() - length;
+            if then == Then::Nothing {
+                assert!(record > LONG, "{then:?} : enregistrement de {record} octets");
+            } else {
+                assert!(record < LONG / 16, "{then:?} : enregistrement de {record} octets");
+            }
+            let after = content(&storage);
+            assert_eq!(after.len(), before.len() - 1);
+            drop(storage);
+            assert_eq!(content(&open(&dir.0, fast()).unwrap()), after, "{then:?}");
+        }
+    }
+
+    /// Une vraie erreur d'écriture, sans le point d'injection : le fichier temporaire du
+    /// point de contrôle est un lien vers `/dev/full`, où toute écriture échoue faute de
+    /// place. Le second tour écrit plus d'un mébioctet : l'erreur survient alors au milieu
+    /// de l'écriture, et non à sa fin.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checkpoint_on_a_full_device_fails_alone() {
+        use std::os::unix::fs::FileTypeExt;
+        assert!(fs::metadata("/dev/full").is_ok_and(|device| device.file_type().is_char_device()), "/dev/full manque");
+        for quads in [0, 60_000] {
+            let dir = TempDir::new("plein");
+            let storage = open(&dir.0, fast()).unwrap();
+            run_transactions(&storage, 4);
+            if quads > 0 {
+                let mut tx = storage.transaction();
+                let mut blank_nodes = BlankNodeMap::default();
+                for n in 1000..1000 + quads {
+                    let ids = encode(&mut tx, &quad(n), &mut blank_nodes);
+                    tx.insert(ids);
+                }
+                tx.commit().unwrap();
+            }
+            let count = |storage: &Storage| storage.snapshot().state().quads().count();
+            let before = count(&storage);
+            let position = storage.snapshot().journal().unwrap();
+
+            std::os::unix::fs::symlink("/dev/full", dir.0.join(CHECKPOINT_TMP)).unwrap();
+            let error = storage.checkpoint().unwrap_err();
+            assert!(matches!(&error, StorageError::Io(error) if error.kind() == io::ErrorKind::StorageFull), "{error}");
+            // Le lien a disparu avec l'échec ; rien d'autre n'a changé.
+            assert!(fs::symlink_metadata(dir.0.join(CHECKPOINT_TMP)).is_err(), "fichier temporaire laissé");
+            assert!(!dir.0.join(CHECKPOINT_FILE).exists());
+            assert_eq!(count(&storage), before);
+            assert_eq!(storage.snapshot().journal().unwrap(), position);
+
+            // Le magasin écrit toujours : dans son journal, puis dans un point de contrôle.
+            write_quad(&storage, 500).unwrap();
+            assert!(storage.checkpoint().unwrap());
+            write_quad(&storage, 501).unwrap();
+            assert_eq!(count(&storage), before + 2);
+            drop(storage);
+            let storage = open(&dir.0, fast()).unwrap();
+            assert_eq!(count(&storage), before + 2, "{quads} quads");
+            if quads == 0 {
+                // Les index du magasin rouvert s'accordent ; à 60 000 quads, cette
+                // vérification — un parcours par quad — serait trop longue.
+                content(&storage);
+            }
+        }
     }
 }
